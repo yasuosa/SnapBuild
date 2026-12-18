@@ -1,0 +1,250 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F8F8FA;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F4F4F5;
+  --bg-hover: #ECECEE;
+  --bg-stage: #F1F1F4;
+  --bg-stage-dot: #D4D4D8;
+  --border-subtle: #E6E6EA;
+  --border-default: #D4D4D8;
+  --border-strong: #A1A1AA;
+  --text-primary: #09090B;
+  --text-secondary: #52525B;
+  --text-muted: #71717A;
+  --text-disabled: #A1A1AA;
+  --action-primary-bg: #18181B;
+  --action-primary-fg: #FAFAFA;
+  --action-primary-hover: #27272A;
+  --accent-focus: #2563EB;
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --status-success: #16A34A;
+  --status-success-soft: #F0FDF4;
+  --status-warning: #D97706;
+  --status-warning-soft: #FFFBEB;
+  --status-danger: #DC2626;
+  --status-danger-soft: #FEF2F2;
+
+  /* 语法高亮变量（亮色） */
+  --hl-text: #18181B;
+  --hl-comment: #71717A;
+  --hl-keyword: #1D4ED8;
+  --hl-string: #047857;
+  --hl-number: #B45309;
+  --hl-title: #0369A1;
+  --hl-attr: #0F766E;
+  --hl-tag: #1D4ED8;
+  --hl-type: #0E7490;
+  --hl-punctuation: #52525B;
+}
+
+html.dark {
+  color-scheme: dark;
+  --bg-canvas: #09090B;
+  --bg-surface: #111113;
+  --bg-elevated: #18181B;
+  --bg-subtle: #1F1F23;
+  --bg-hover: #27272A;
+  --bg-stage: #0C0C0E;
+  --bg-stage-dot: #27272A;
+  --border-subtle: #232327;
+  --border-default: #2E2E34;
+  --border-strong: #3F3F46;
+  --text-primary: #FAFAFA;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
+  --text-disabled: #52525B;
+  --action-primary-bg: #FAFAFA;
+  --action-primary-fg: #09090B;
+  --action-primary-hover: #E4E4E7;
+  --accent-focus: #3B82F6;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --status-success: #22C55E;
+  --status-success-soft: rgba(34, 197, 94, 0.12);
+  --status-warning: #F59E0B;
+  --status-warning-soft: rgba(245, 158, 11, 0.12);
+  --status-danger: #EF4444;
+  --status-danger-soft: rgba(239, 68, 68, 0.12);
+
+  /* 语法高亮变量（深色） */
+  --hl-text: #E4E4E7;
+  --hl-comment: #71717A;
+  --hl-keyword: #60A5FA;
+  --hl-string: #34D399;
+  --hl-number: #FBBF24;
+  --hl-title: #38BDF8;
+  --hl-attr: #2DD4BF;
+  --hl-tag: #60A5FA;
+  --hl-type: #67E8F9;
+  --hl-punctuation: #A1A1AA;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    border-color: var(--border-subtle);
+  }
+
+  /* 锁定视口边界，所有滚动严格限制在独立工作区面板内，杜绝双滚动条 */
+  html,
+  body,
+  #root {
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family:
+      'Inter',
+      -apple-system,
+      BlinkMacSystemFont,
+      'Segoe UI',
+      'PingFang SC',
+      'Hiragino Sans GB',
+      'Microsoft YaHei',
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family:
+      'JetBrains Mono',
+      'Fira Code',
+      'Cascadia Code',
+      ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      Monaco,
+      Consolas,
+      monospace;
+  }
+}
+
+/* 细窄定制滚动条 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--border-default);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 点阵画布舞台 */
+.stage-dot-grid {
+  background-color: var(--bg-stage);
+  background-image: radial-gradient(var(--bg-stage-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 定制 highlight.js 深浅双主题样式 */
+.hljs {
+  color: var(--hl-text);
+  background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-link {
+  color: var(--hl-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-meta .hljs-string {
+  color: var(--hl-string);
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable.constant_ {
+  color: var(--hl-number);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-title.class_,
+.hljs-function .hljs-title {
+  color: var(--hl-title);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-attr,
+.hljs-selector-class {
+  color: var(--hl-attr);
+}
+
+.hljs-tag,
+.hljs-name,
+.hljs-selector-id {
+  color: var(--hl-tag);
+}
+
+.hljs-type,
+.hljs-built_in,
+.hljs-class .hljs-title,
+.hljs-meta {
+  color: var(--hl-type);
+}
+
+.hljs-punctuation,
+.hljs-operator {
+  color: var(--hl-punctuation);
+}
+
+.hljs-deletion {
+  color: var(--status-danger);
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}

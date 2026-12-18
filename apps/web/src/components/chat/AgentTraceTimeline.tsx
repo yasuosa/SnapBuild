@@ -1,0 +1,1019 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  FileCode2,
+  FolderSearch,
+  Loader2,
+  Plug,
+  Puzzle,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldX,
+  Sparkles,
+  Terminal,
+  XCircle,
+} from 'lucide-react';
+import type {
+  ApprovalDecision,
+  GenerationRunStatus,
+  GenerationStep,
+  SkillItem,
+} from '@snapbuild/shared';
+import { cn } from '../../lib/cn';
+
+interface AgentTraceTimelineProps {
+  isStreaming: boolean;
+  steps: GenerationStep[];
+  runningCallIds?: Record<string, boolean>;
+  activeSkills: string[];
+  skillsCatalog: SkillItem[];
+  reasoningText: string;
+  stepIndex?: number;
+  maxSteps?: number;
+  elapsedSec?: number;
+  runDurationMs?: number;
+  runStatus?: GenerationRunStatus;
+  versionNumber?: number;
+  isNoCodeCompleted?: boolean;
+  defaultCollapsed?: boolean;
+  onSelectFile?: (path: string, preferDiff?: boolean) => void;
+  onRetryGenerateCode?: () => void;
+}
+
+type RenderNode =
+  | { type: 'single'; step: GenerationStep }
+  | { type: 'readonly_group'; id: string; steps: GenerationStep[] };
+
+const READ_ONLY_TOOLS = new Set(['list_files', 'read_file', 'search_files', 'read_attachment']);
+const WRITE_TOOLS = new Set(['write_file', 'patch_file', 'delete_file', 'import_attachment']);
+const FALLBACK_TOOL_NAMES = new Set(['fallback', 'fallback_fast', 'protocol_extract']);
+
+function formatStreamBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function isFallbackStep(step: GenerationStep): boolean {
+  return step.kind === 'fallback' || FALLBACK_TOOL_NAMES.has(step.toolName);
+}
+
+function getFallbackBadgeText(toolName: string): string {
+  if (toolName === 'protocol_extract') return '兼容协议提取';
+  return '降级快速模式';
+}
+
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function getStringArg(args: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function getVerifyErrorCount(step: GenerationStep): number {
+  const fromArgs = step.argsPreview?.errorCount;
+  if (typeof fromArgs === 'number' && Number.isFinite(fromArgs) && fromArgs > 0) {
+    return fromArgs;
+  }
+  const errorsArr = step.argsPreview?.errors;
+  if (Array.isArray(errorsArr) && errorsArr.length > 0) {
+    return errorsArr.length;
+  }
+  const m = /(\d+)\s*处/.exec(step.resultSummary);
+  if (m?.[1]) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 1;
+}
+
+function getApprovalDecision(step: GenerationStep): ApprovalDecision | null {
+  const raw = step.argsPreview?.decision;
+  if (
+    raw === 'approve_once' ||
+    raw === 'approve_session' ||
+    raw === 'reject' ||
+    raw === 'timeout' ||
+    raw === 'aborted'
+  ) {
+    return raw;
+  }
+  const summary = step.resultSummary || '';
+  if (summary.includes('始终允许') || summary.includes('本会话')) return 'approve_session';
+  if (summary.includes('允许')) return 'approve_once';
+  if (summary.includes('超时')) return 'timeout';
+  if (summary.includes('中止') || summary.includes('取消')) return 'aborted';
+  if (summary.includes('拒绝') || step.isError) return 'reject';
+  return null;
+}
+
+function getApprovalAuditLabel(decision: ApprovalDecision | null, running: boolean): string {
+  if (running) return '等待人工确认';
+  switch (decision) {
+    case 'approve_once':
+      return '已允许一次';
+    case 'approve_session':
+      return '本会话信任';
+    case 'reject':
+      return '已拒绝';
+    case 'timeout':
+      return '确认超时';
+    case 'aborted':
+      return '已中止';
+    default:
+      return '已处理审批';
+  }
+}
+
+function formatArgsPreview(args: Record<string, unknown>): string | null {
+  if (!args || Object.keys(args).length === 0) return null;
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+export function AgentTraceTimeline({
+  isStreaming,
+  steps,
+  runningCallIds,
+  activeSkills,
+  skillsCatalog,
+  reasoningText,
+  stepIndex = 0,
+  maxSteps = 0,
+  elapsedSec = 0,
+  runDurationMs,
+  runStatus,
+  versionNumber,
+  isNoCodeCompleted = false,
+  defaultCollapsed,
+  onSelectFile,
+  onRetryGenerateCode,
+}: AgentTraceTimelineProps) {
+  const shouldDefaultCollapse =
+    defaultCollapsed !== undefined ? defaultCollapsed : !isStreaming && steps.length > 4;
+  const [collapsed, setCollapsed] = useState(shouldDefaultCollapse);
+  const userToggledCollapseRef = useRef(false);
+
+  const activeRunningCount = isStreaming ? Object.keys(runningCallIds ?? {}).length : 0;
+  const activeInFlightCount = useMemo(() => {
+    if (!isStreaming) return 0;
+    return steps.filter(
+      (s) =>
+        Boolean(s.callId && runningCallIds?.[s.callId]) &&
+        s.argsPreview?.streamCompleted !== true,
+    ).length;
+  }, [isStreaming, steps, runningCallIds]);
+  const isThinkingPhase =
+    isStreaming && activeInFlightCount === 0 && Boolean(reasoningText);
+  const [reasoningOpen, setReasoningOpen] = useState(isThinkingPhase);
+  const userToggledReasoningRef = useRef(false);
+  const reasoningScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  // 流式完成后若步数 > 4 且用户未手动切换折叠态，智能收拢为摘要胶囊
+  useEffect(() => {
+    if (userToggledCollapseRef.current) return;
+    if (defaultCollapsed !== undefined) {
+      setCollapsed(defaultCollapsed);
+      return;
+    }
+    setCollapsed(!isStreaming && steps.length > 4);
+  }, [isStreaming, steps.length, defaultCollapsed]);
+
+  useEffect(() => {
+    if (!userToggledReasoningRef.current) {
+      setReasoningOpen(isThinkingPhase);
+    }
+  }, [isThinkingPhase]);
+
+  useEffect(() => {
+    if (reasoningOpen && isStreaming && reasoningScrollRef.current) {
+      reasoningScrollRef.current.scrollTop = reasoningScrollRef.current.scrollHeight;
+    }
+  }, [reasoningText, reasoningOpen, isStreaming]);
+
+  const skillNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const skill of skillsCatalog) {
+      map.set(skill.slug, skill.name);
+    }
+    return map;
+  }, [skillsCatalog]);
+
+  const isStepRunning = (step: GenerationStep): boolean => {
+    if (!isStreaming) return false;
+    return Boolean(step.callId && runningCallIds?.[step.callId]);
+  };
+
+  // 将连续 3 步及以上已完成的无错只读探索自动聚合降噪
+  const renderNodes = useMemo<RenderNode[]>(() => {
+    const result: RenderNode[] = [];
+    let buffer: GenerationStep[] = [];
+
+    const flushBuffer = () => {
+      if (buffer.length >= 3) {
+        result.push({
+          type: 'readonly_group',
+          id: `group-${buffer[0].id}-${buffer.length}`,
+          steps: buffer,
+        });
+      } else {
+        for (const item of buffer) {
+          result.push({ type: 'single', step: item });
+        }
+      }
+      buffer = [];
+    };
+
+    for (const step of steps) {
+      const running = isStreaming && Boolean(step.callId && runningCallIds?.[step.callId]);
+      const canGroup =
+        step.kind === 'tool_call' &&
+        step.toolSource === 'builtin' &&
+        READ_ONLY_TOOLS.has(step.toolName) &&
+        !running &&
+        !step.isError;
+
+      if (canGroup) {
+        buffer.push(step);
+      } else {
+        flushBuffer();
+        result.push({ type: 'single', step });
+      }
+    }
+    flushBuffer();
+    return result;
+  }, [steps, isStreaming, runningCallIds]);
+
+  const toggleStepDetail = (stepId: string) => {
+    setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+  };
+
+  const toggleGroup = (groupId: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
+  };
+
+  // 计算摘要状态文案
+  const summaryInfo = useMemo(() => {
+    const verifySteps = steps.filter((s) => s.kind === 'verify' || s.toolName === 'verify_build');
+    const lastVerify = verifySteps[verifySteps.length - 1];
+    const fallbackSteps = steps.filter((s) => isFallbackStep(s));
+    const lastFallback = fallbackSteps[fallbackSteps.length - 1];
+    const toolCount = steps.filter((s) => !isFallbackStep(s) && s.kind !== 'approval').length;
+
+    let verifyLabel = '';
+    let tone: 'success' | 'warning' | 'danger' | 'neutral' = 'neutral';
+
+    if (runStatus === 'error') {
+      verifyLabel = '执行异常';
+      tone = 'danger';
+    } else if (runStatus === 'aborted') {
+      verifyLabel = '已中止';
+      tone = 'warning';
+    } else if (lastFallback) {
+      verifyLabel =
+        lastFallback.toolName === 'protocol_extract' ? '已通过协议提取代码' : '已降级快速模式';
+      tone = 'warning';
+    } else if (lastVerify) {
+      if (lastVerify.isError) {
+        verifyLabel = `校验发现 ${getVerifyErrorCount(lastVerify)} 处错误`;
+        tone = 'danger';
+      } else {
+        verifyLabel = '校验通过';
+        tone = 'success';
+      }
+    } else if (versionNumber) {
+      verifyLabel = `已生成 v${versionNumber}`;
+      tone = 'success';
+    }
+
+    const totalMs =
+      runDurationMs && runDurationMs > 0
+        ? runDurationMs
+        : steps.reduce((acc, s) => acc + Math.max(0, s.durationMs), 0);
+
+    return {
+      toolCount,
+      verifyLabel,
+      tone,
+      durationText: formatDuration(totalMs),
+    };
+  }, [steps, runStatus, versionNumber, runDurationMs]);
+
+  const renderStepRow = (step: GenerationStep, nested = false) => {
+    const running = isStepRunning(step);
+    const expanded = Boolean(expandedSteps[step.id]);
+    const isApproval = step.kind === 'approval';
+    const isVerify = !isApproval && (step.kind === 'verify' || step.toolName === 'verify_build');
+    const isFallback = !isApproval && isFallbackStep(step);
+    const isReadOnly =
+      !isApproval &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolSource === 'builtin' &&
+      READ_ONLY_TOOLS.has(step.toolName);
+    const isWrite =
+      !isApproval &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolSource === 'builtin' &&
+      WRITE_TOOLS.has(step.toolName);
+    const isSkillLoad =
+      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'load_skill';
+    const isSkillResource =
+      !isApproval &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolName === 'read_skill_resource';
+    const isSkillScript =
+      !isApproval &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolName === 'run_skill_script';
+    const isMcpTool = !isApproval && !isFallback && step.toolSource === 'mcp';
+    const isPluginTool = !isApproval && !isFallback && step.toolSource === 'plugin';
+
+    const argsJson = formatArgsPreview(step.argsPreview);
+    const hasDetails = Boolean(argsJson || step.resultSummary);
+    const durationLabel = !running ? formatDuration(step.durationMs) : '';
+
+    // 工具参数实时流式传输状态（如模型正在逐行输出 write_file 代码内容）
+    const isArgStreaming = running && step.argsPreview?.streaming === true;
+    const isArgStreamCompleted = isArgStreaming && step.argsPreview?.streamCompleted === true;
+    const streamLines =
+      typeof step.argsPreview?.streamLines === 'number' ? step.argsPreview.streamLines : 0;
+    const streamBytes =
+      typeof step.argsPreview?.streamBytes === 'number' ? step.argsPreview.streamBytes : 0;
+    const liveProgressLabel = !running
+      ? ''
+      : isArgStreamCompleted
+        ? streamLines > 0
+          ? `待落盘 · ${streamLines} 行`
+          : '已生成待执行'
+        : isArgStreaming
+          ? streamLines > 0
+            ? `写入中 · ${streamLines} 行`
+            : streamBytes > 0
+              ? `生成中 · ${formatStreamBytes(streamBytes)}`
+              : '准备中…'
+          : '执行中…';
+
+    // 提取展示用目标参数
+    const filePath = isWrite
+      ? getStringArg(step.argsPreview, ['target_path', 'path', 'filePath', 'file', 'attachment_path'])
+      : null;
+    const readTarget = isReadOnly
+      ? getStringArg(step.argsPreview, ['path', 'query', 'pattern', 'dir', 'directory', 'glob'])
+      : null;
+    const loadedSlug =
+      isSkillLoad || isSkillResource || isSkillScript
+        ? getStringArg(step.argsPreview, ['slug', 'skill', 'skillSlug', 'name'])
+        : null;
+    const loadedSkillLabel = loadedSlug ? skillNameMap.get(loadedSlug) ?? loadedSlug : null;
+    const skillSubPath = isSkillResource
+      ? getStringArg(step.argsPreview, ['path', 'resource', 'file'])
+      : isSkillScript
+        ? getStringArg(step.argsPreview, ['script', 'path', 'file'])
+        : null;
+
+    const approvalDecision = isApproval ? getApprovalDecision(step) : null;
+    const approvalApproved =
+      approvalDecision === 'approve_once' || approvalDecision === 'approve_session';
+    const approvalTimedOutOrAborted =
+      approvalDecision === 'timeout' || approvalDecision === 'aborted';
+
+    // 动词标签与样式（区分 builtin / skill / mcp / plugin 四类来源）
+    let verbLabel = step.toolName;
+    let verbClass =
+      'border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]';
+
+    if (step.toolName === 'list_files') {
+      verbLabel = 'List';
+      verbClass = 'bg-[var(--bg-subtle)] text-[var(--text-muted)]';
+    } else if (step.toolName === 'read_file') {
+      verbLabel = 'Read';
+      verbClass = 'bg-[var(--bg-subtle)] text-[var(--text-muted)]';
+    } else if (step.toolName === 'search_files') {
+      verbLabel = 'Search';
+      verbClass = 'bg-[var(--bg-subtle)] text-[var(--text-muted)]';
+    } else if (step.toolName === 'read_attachment') {
+      verbLabel = '附件';
+      verbClass = 'bg-[var(--bg-subtle)] text-[var(--text-muted)]';
+    } else if (step.toolName === 'import_attachment') {
+      verbLabel = '导入附件';
+      verbClass =
+        'border border-[var(--border-default)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]';
+    } else if (step.toolName === 'write_file') {
+      verbLabel = 'Write';
+      verbClass =
+        'border border-[var(--border-default)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]';
+    } else if (step.toolName === 'patch_file') {
+      verbLabel = 'Patch';
+      verbClass = 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-focus)]';
+    } else if (step.toolName === 'delete_file') {
+      verbLabel = 'Delete';
+      verbClass = 'bg-[var(--status-danger-soft)] font-semibold text-[var(--status-danger)]';
+    } else if (isSkillLoad) {
+      verbLabel = 'Skill';
+      verbClass =
+        'border border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--text-primary)]';
+    } else if (isSkillResource) {
+      verbLabel = 'Skill 资源';
+      verbClass =
+        'border border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--text-primary)]';
+    } else if (isSkillScript) {
+      verbLabel = 'Skill 脚本';
+      verbClass =
+        'border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] font-medium text-[var(--status-warning)]';
+    } else if (isMcpTool) {
+      verbLabel = 'MCP';
+      verbClass =
+        'border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]';
+    } else if (isPluginTool) {
+      verbLabel = '插件';
+      verbClass =
+        'border border-[var(--border-strong)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]';
+    } else if (step.toolSource === 'skill') {
+      verbLabel = 'Skill';
+      verbClass =
+        'border border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--text-primary)]';
+    }
+
+    // 导轨节点圆点/图标
+    const renderRailDot = () => {
+      if (isApproval) {
+        if (running) {
+          return <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />;
+        }
+        if (approvalApproved) {
+          return <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />;
+        }
+        if (approvalTimedOutOrAborted) {
+          return <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+        }
+        return <ShieldX className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />;
+      }
+      if (running) {
+        if (isArgStreamCompleted) {
+          return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)] opacity-75" />;
+        }
+        return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-focus)]" />;
+      }
+      if (isVerify) {
+        return step.isError ? (
+          <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />
+        ) : (
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+        );
+      }
+      if (isFallback) {
+        return <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />;
+      }
+      if (step.isError) {
+        return <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />;
+      }
+      if (isSkillScript) {
+        return <Terminal className="h-3 w-3 shrink-0 text-[var(--status-warning)]" />;
+      }
+      if (isSkillResource) {
+        return <FileCode2 className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />;
+      }
+      if (isSkillLoad || step.toolSource === 'skill') {
+        return <Sparkles className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />;
+      }
+      if (isMcpTool) {
+        return <Plug className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />;
+      }
+      if (isPluginTool) {
+        return <Puzzle className="h-3 w-3 shrink-0 text-[var(--text-primary)]" />;
+      }
+      return (
+        <span
+          className={cn(
+            'h-1.5 w-1.5 shrink-0 rounded-full',
+            isWrite ? 'bg-[var(--text-primary)]' : 'bg-[var(--border-strong)]',
+          )}
+        />
+      );
+    };
+
+    const approvalSourceTag =
+      step.toolSource === 'mcp'
+        ? 'MCP'
+        : step.toolSource === 'skill'
+          ? 'Skill'
+          : step.toolSource === 'plugin'
+            ? '插件'
+            : null;
+
+    return (
+      <div key={step.id} className={cn('relative', nested && 'pl-3')}>
+        <div
+          role={hasDetails ? 'button' : undefined}
+          tabIndex={hasDetails ? 0 : undefined}
+          onClick={() => {
+            if (hasDetails) toggleStepDetail(step.id);
+          }}
+          onKeyDown={(e) => {
+            if (hasDetails && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              toggleStepDetail(step.id);
+            }
+          }}
+          className={cn(
+            'group flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[11.5px] transition-colors',
+            hasDetails && 'cursor-pointer hover:bg-[var(--bg-hover)]/75',
+            isApproval &&
+              (running
+                ? 'border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/50'
+                : approvalApproved
+                  ? 'border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70'
+                  : approvalTimedOutOrAborted
+                    ? 'border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55'
+                    : 'border border-[var(--status-danger)]/25 bg-[var(--status-danger-soft)]/50'),
+            isVerify &&
+              !running &&
+              (step.isError
+                ? 'border border-[var(--status-danger)]/25 bg-[var(--status-danger-soft)]/70'
+                : 'border border-[var(--status-success)]/25 bg-[var(--status-success-soft)]/70'),
+            isFallback &&
+              'border border-[var(--status-warning)]/25 bg-[var(--status-warning-soft)]/70',
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+              {renderRailDot()}
+            </span>
+
+            {isApproval ? (
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px]">
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                    running
+                      ? 'bg-[var(--status-warning-soft)] text-[var(--status-warning)] border border-[var(--status-warning)]/35'
+                      : approvalApproved
+                        ? 'bg-[var(--status-success-soft)] text-[var(--status-success)] border border-[var(--status-success)]/25'
+                        : approvalTimedOutOrAborted
+                          ? 'bg-[var(--bg-subtle)] text-[var(--text-muted)] border border-[var(--border-subtle)]'
+                          : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)] border border-[var(--status-danger)]/25',
+                  )}
+                >
+                  {getApprovalAuditLabel(approvalDecision, running)}
+                </span>
+                {approvalSourceTag && (
+                  <span
+                    className={cn(
+                      'inline-flex shrink-0 items-center rounded px-1 py-0.5 text-[9.5px] font-medium leading-none',
+                      step.toolSource === 'mcp'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+                    )}
+                  >
+                    {approvalSourceTag}
+                  </span>
+                )}
+                <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                  {step.toolName}
+                </span>
+              </span>
+            ) : isVerify ? (
+              <span
+                className={cn(
+                  'truncate font-mono text-[11.5px] font-medium',
+                  running
+                    ? 'text-[var(--text-primary)]'
+                    : step.isError
+                      ? 'text-[var(--status-danger)]'
+                      : 'text-[var(--status-success)]',
+                )}
+              >
+                {running
+                  ? 'Verify Build · 正在校验代码与依赖…'
+                  : step.isError
+                    ? `Verify Build ✗ · ${getVerifyErrorCount(step)} 处错误`
+                    : 'Verify Build ✓'}
+              </span>
+            ) : isFallback ? (
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px] text-[var(--text-secondary)]">
+                <span className="inline-flex shrink-0 items-center rounded-full border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--status-warning)]">
+                  {getFallbackBadgeText(step.toolName)}
+                </span>
+                {step.resultSummary && (
+                  <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                    {step.resultSummary.split('\n')[0]}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <>
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[10px] leading-none',
+                    verbClass,
+                  )}
+                >
+                  {verbLabel}
+                </span>
+
+                {isWrite && filePath ? (
+                  <span className="flex min-w-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectFile?.(filePath, step.toolName === 'patch_file' && !isStreaming);
+                      }}
+                      title={`在右侧查看 ${filePath}`}
+                      className="truncate font-mono text-[11.5px] text-[var(--text-primary)] underline-offset-2 hover:text-[var(--accent-focus)] hover:underline cursor-pointer"
+                    >
+                      {filePath}
+                    </button>
+                    <ExternalLink className="h-2.5 w-2.5 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity" />
+                  </span>
+                ) : isWrite && running ? (
+                  <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                    正在规划目标文件路径…
+                  </span>
+                ) : isSkillResource || isSkillScript ? (
+                  <span className="flex min-w-0 items-baseline gap-1.5 truncate">
+                    {loadedSlug && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                        /{loadedSlug}
+                      </span>
+                    )}
+                    <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
+                      {skillSubPath ?? step.toolName}
+                    </span>
+                  </span>
+                ) : isSkillLoad && loadedSkillLabel ? (
+                  <span className="flex min-w-0 items-baseline gap-1.5 truncate">
+                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                      {loadedSkillLabel}
+                    </span>
+                    {loadedSlug && loadedSlug !== loadedSkillLabel && (
+                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                        /{loadedSlug}
+                      </span>
+                    )}
+                  </span>
+                ) : isMcpTool || isPluginTool ? (
+                  <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                    {step.toolName}
+                  </span>
+                ) : (
+                  <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                    {readTarget ?? (step.resultSummary ? step.resultSummary.split('\n')[0] : '工作区')}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {liveProgressLabel && (
+              <span
+                className={cn(
+                  'font-mono tabular-nums text-[10px]',
+                  isArgStreamCompleted
+                    ? 'text-[var(--status-success)]'
+                    : 'text-[var(--accent-focus)]',
+                )}
+              >
+                {liveProgressLabel}
+              </span>
+            )}
+            {durationLabel && (
+              <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                {durationLabel}
+              </span>
+            )}
+            {hasDetails && (
+              <span className="text-[var(--text-muted)]">
+                {expanded ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 单步入参 / 出参详情面板 */}
+        {expanded && hasDetails && (
+          <div className="ml-6 mt-1 mb-1.5 space-y-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-[1.5]">
+            {argsJson && (
+              <div>
+                <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                  入参
+                </div>
+                <pre className="max-h-32 overflow-auto rounded bg-[var(--bg-canvas)] px-2 py-1.5 text-[10.5px] text-[var(--text-secondary)] whitespace-pre-wrap break-all">
+                  {argsJson}
+                </pre>
+              </div>
+            )}
+            {step.resultSummary && (
+              <div>
+                <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                  {step.isError ? '错误与输出' : '执行结果'}
+                </div>
+                <div
+                  className={cn(
+                    'max-h-40 overflow-y-auto rounded px-2 py-1.5 text-[11px] whitespace-pre-wrap break-words',
+                    step.isError
+                      ? 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                      : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)]',
+                  )}
+                >
+                  {step.resultSummary}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // 完成后自动折叠为一行摘要胶囊
+  if (collapsed && !isStreaming) {
+    return (
+      <div className="mb-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+        <button
+          type="button"
+          onClick={() => {
+            userToggledCollapseRef.current = true;
+            setCollapsed(false);
+          }}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--bg-hover)]/70 transition-colors cursor-pointer"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            {summaryInfo.tone === 'success' ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+            ) : summaryInfo.tone === 'danger' ? (
+              <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />
+            ) : summaryInfo.tone === 'warning' ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+            ) : (
+              <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            )}
+
+            <span className="truncate font-medium text-[var(--text-primary)]">
+              Agent 模式 · 完成{' '}
+              <span className="font-mono tabular-nums">{summaryInfo.toolCount}</span> 步工具调用
+              {summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {activeSkills.length > 0 && (
+              <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                ✦ {activeSkills.length} Skill
+              </span>
+            )}
+            {summaryInfo.durationText && (
+              <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                {summaryInfo.durationText}
+              </span>
+            )}
+            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          </div>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mb-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+      {/* 顶栏状态条 */}
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2 text-[11.5px]">
+          {isStreaming ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-focus)]" />
+          ) : summaryInfo.tone === 'success' ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+          ) : summaryInfo.tone === 'danger' ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />
+          ) : summaryInfo.tone === 'warning' ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+          ) : (
+            <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          )}
+
+          <span className="truncate font-medium text-[var(--text-primary)]">
+            {isStreaming
+              ? stepIndex > 0 && maxSteps > 0
+                ? `Agent 执行中 · 第 ${stepIndex}/${maxSteps} 轮`
+                : 'Agent 正在规划与调用工具…'
+              : `Agent 轨迹 · ${summaryInfo.toolCount} 步调用${
+                  summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''
+                }`}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {isStreaming && elapsedSec > 0 && (
+            <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+              {elapsedSec}s
+            </span>
+          )}
+          {!isStreaming && summaryInfo.durationText && (
+            <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+              {summaryInfo.durationText}
+            </span>
+          )}
+          {!isStreaming && steps.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                userToggledCollapseRef.current = true;
+                setCollapsed(true);
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <span>收起</span>
+              <ChevronDown className="h-3 w-3 rotate-180" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 顶部激活技能微标行 */}
+      {activeSkills.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/40 px-3 py-1.5">
+          <span className="text-[10.5px] text-[var(--text-muted)]">已激活技能</span>
+          {activeSkills.map((slug) => (
+            <span
+              key={slug}
+              title={`/${slug}`}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
+            >
+              <span className="text-[var(--text-primary)]">✦</span>
+              <span>{skillNameMap.get(slug) ?? slug}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* 垂直 1px 导轨时间线主体 */}
+      <div className="relative px-2.5 py-2">
+        {/* 左侧连续 1px 导轨线 */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-3 left-[21px] top-3 w-px bg-[var(--border-subtle)]"
+        />
+
+        <div className="relative space-y-1">
+          {/* 思考过程节点 */}
+          {reasoningText && (
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  userToggledReasoningRef.current = true;
+                  setReasoningOpen((prev) => !prev);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] hover:bg-[var(--bg-hover)]/75 transition-colors cursor-pointer"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--bg-canvas)]">
+                    <Brain className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  </span>
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    {isThinkingPhase ? '正在深度思考与规划…' : '模型思考过程'}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                  <span>{reasoningText.length.toLocaleString()} 字</span>
+                  {reasoningOpen ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                </div>
+              </button>
+
+              {reasoningOpen && (
+                <div
+                  ref={reasoningScrollRef}
+                  className="ml-6 mt-1 mb-1.5 max-h-36 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 py-2 text-[11.5px] leading-[1.55] text-[var(--text-muted)] whitespace-pre-wrap break-words"
+                >
+                  {reasoningText}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 工具调用与预检节点 */}
+          {renderNodes.map((node) => {
+            if (node.type === 'single') {
+              return renderStepRow(node.step, false);
+            }
+
+            const groupExpanded = Boolean(expandedGroups[node.id]);
+            const groupMs = node.steps.reduce((acc, s) => acc + Math.max(0, s.durationMs), 0);
+            const groupDuration = formatDuration(groupMs);
+
+            return (
+              <div key={node.id}>
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(node.id)}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]/75 hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--bg-canvas)]">
+                      <FolderSearch className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    </span>
+                    <span className="truncate">
+                      已探索{' '}
+                      <span className="font-mono tabular-nums font-medium text-[var(--text-secondary)]">
+                        {node.steps.length}
+                      </span>{' '}
+                      次文件与代码检索
+                    </span>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {groupDuration && (
+                      <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                        {groupDuration}
+                      </span>
+                    )}
+                    {groupExpanded ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                  </div>
+                </button>
+
+                {groupExpanded && (
+                  <div className="mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] ml-4">
+                    {node.steps.map((subStep) => renderStepRow(subStep, true))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* 当前轮次实时等待行：当没有正在流式吐字的工具时（含已收完前面文件、正等待模型生成下一个并行文件），始终提示当前动作 */}
+          {isStreaming && activeInFlightCount === 0 && (
+            <div className="flex items-center gap-2 px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
+              </span>
+              <span className="truncate">
+                {activeRunningCount > 0
+                  ? `第 ${stepIndex || 1} 轮 · 已生成 ${activeRunningCount} 个文件，模型正在继续编写下一个文件…`
+                  : stepIndex > 1
+                    ? `第 ${stepIndex} 轮 · 模型正在构思并生成下一组代码与操作…`
+                    : steps.length > 0
+                      ? '正在整理工具结果并规划下一步…'
+                      : reasoningText
+                        ? '模型正在深度思考，即将开始调用工具…'
+                        : '正在分析项目上下文并规划操作步骤…'}
+              </span>
+            </div>
+          )}
+
+          {/* 0 代码完成时的快捷重试按钮 */}
+          {isNoCodeCompleted && onRetryGenerateCode && (
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-warning)]">
+              <span>本次回复未产生代码文件变更</span>
+              <button
+                type="button"
+                onClick={onRetryGenerateCode}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-[var(--status-warning)]/40 bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--status-warning)] hover:opacity-90 cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>立即生成代码</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

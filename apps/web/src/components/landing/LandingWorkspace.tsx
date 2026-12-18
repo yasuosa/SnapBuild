@@ -1,0 +1,568 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Blocks,
+  Bot,
+  Clock,
+  Cpu,
+  FolderUp,
+  Layers,
+  Loader2,
+  Paperclip,
+  Server,
+  Sparkles,
+  Upload,
+  X,
+  Zap,
+} from 'lucide-react';
+import { BACKEND_STACKS, FRONTEND_STACKS } from '@snapbuild/shared';
+import {
+  extractClipboardAttachmentFiles,
+  extractDataTransferAttachmentFiles,
+  prepareFileListForUpload,
+} from '../../lib/attachmentFiles';
+import { cn } from '../../lib/cn';
+import { SCENARIO_TEMPLATES, type ScenarioTemplate } from '../../lib/templates';
+import { formatRelativeTime } from '../../lib/time';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import { AttachmentTray } from '../chat/AttachmentTray';
+import { StackBadge } from '../common/StackBadge';
+
+export function LandingWorkspace() {
+  const draftFrontendStack = useWorkspaceStore((s) => s.draftFrontendStack);
+  const draftBackendStack = useWorkspaceStore((s) => s.draftBackendStack);
+  const setDraftFrontendStack = useWorkspaceStore((s) => s.setDraftFrontendStack);
+  const setDraftBackendStack = useWorkspaceStore((s) => s.setDraftBackendStack);
+  const createSessionAndGenerate = useWorkspaceStore((s) => s.createSessionAndGenerate);
+  const selectSession = useWorkspaceStore((s) => s.selectSession);
+  const sessions = useWorkspaceStore((s) => s.sessions);
+  const providers = useWorkspaceStore((s) => s.providers);
+  const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
+  const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
+  const agentMode = useWorkspaceStore((s) => s.agentMode);
+  const setAgentMode = useWorkspaceStore((s) => s.setAgentMode);
+  const selectedSkillSlugs = useWorkspaceStore((s) => s.selectedSkillSlugs);
+  const removeSkillSlug = useWorkspaceStore((s) => s.removeSkillSlug);
+  const setSkillsModalOpen = useWorkspaceStore((s) => s.setSkillsModalOpen);
+  const customTemplates = useWorkspaceStore((s) => s.customTemplates);
+  const openMarketplace = useWorkspaceStore((s) => s.openMarketplace);
+  const draftAttachments = useWorkspaceStore((s) => s.draftAttachments);
+  const uploadingAttachments = useWorkspaceStore((s) => s.uploadingAttachments);
+  const attachmentNotice = useWorkspaceStore((s) => s.attachmentNotice);
+  const addDraftFiles = useWorkspaceStore((s) => s.addDraftFiles);
+  const removeDraftAttachment = useWorkspaceStore((s) => s.removeDraftAttachment);
+  const removeDraftFolder = useWorkspaceStore((s) => s.removeDraftFolder);
+  const clearDraftNotice = useWorkspaceStore((s) => s.clearDraftNotice);
+
+  const [prompt, setPrompt] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
+
+  const mergedTemplates = useMemo<Array<ScenarioTemplate & { isMarketplace?: boolean }>>(() => {
+    const builtinList: Array<ScenarioTemplate & { isMarketplace?: boolean }> =
+      SCENARIO_TEMPLATES.map((tpl) => ({ ...tpl, isMarketplace: false }));
+    const existingIds = new Set(builtinList.map((tpl) => tpl.id));
+    const marketList: Array<ScenarioTemplate & { isMarketplace?: boolean }> = customTemplates
+      .filter((tpl) => tpl.enabled && !existingIds.has(tpl.slug))
+      .map((tpl) => ({
+        id: `market-${tpl.id}`,
+        title: tpl.title,
+        description: tpl.description,
+        category: tpl.tags[0] || '市场模板',
+        frontendStack: tpl.frontendStack,
+        backendStack: tpl.backendStack,
+        prompt: tpl.prompt,
+        isMarketplace: true,
+      }));
+    return [...builtinList, ...marketList];
+  }, [customTemplates]);
+
+  const activeProvider =
+    providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
+  const providerReady = activeProvider
+    ? !activeProvider.meta.requiresApiKey || activeProvider.isConfigured
+    : true;
+
+  const recentSessions = sessions.slice(0, 3);
+
+  const canSubmit =
+    (prompt.trim().length > 0 || draftAttachments.length > 0) &&
+    !submitting &&
+    !uploadingAttachments;
+
+  const handleSubmit = async () => {
+    const trimmed = prompt.trim();
+    if ((!trimmed && draftAttachments.length === 0) || submitting || uploadingAttachments) return;
+    setSubmitting(true);
+    try {
+      await createSessionAndGenerate({
+        prompt: trimmed,
+        frontendStack: draftFrontendStack,
+        backendStack: draftBackendStack,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (fileList && fileList.length > 0) {
+      const prepared = prepareFileListForUpload(fileList);
+      void addDraftFiles(prepared.files, prepared.relativePaths, prepared.skipped);
+    }
+    e.target.value = '';
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (submitting) return;
+    const batch = extractClipboardAttachmentFiles(e.clipboardData);
+    if (!batch) return;
+    const plainText = e.clipboardData.getData('text/plain');
+    if (!plainText) {
+      e.preventDefault();
+    }
+    void addDraftFiles(batch.files, batch.relativePaths, batch.skipped);
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (submitting || !e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (submitting || !e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (submitting || !e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    void extractDataTransferAttachmentFiles(e.dataTransfer).then((prepared) => {
+      if (prepared.files.length > 0 || prepared.skipped.length > 0) {
+        void addDraftFiles(prepared.files, prepared.relativePaths, prepared.skipped);
+      }
+    });
+  };
+
+  const handleTemplateClick = async (tpl: ScenarioTemplate) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setDraftFrontendStack(tpl.frontendStack);
+    setDraftBackendStack(tpl.backendStack);
+    try {
+      await createSessionAndGenerate({
+        prompt: tpl.prompt,
+        frontendStack: tpl.frontendStack,
+        backendStack: tpl.backendStack,
+        title: tpl.title,
+        ignoreDraftAttachments: true,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  };
+
+  return (
+    <div className="h-full w-full overflow-y-auto bg-[var(--bg-canvas)]">
+      <div className="mx-auto flex w-full max-w-4xl flex-col px-6 py-10 md:py-14 space-y-8">
+        {/* 头部标题区 */}
+        <div className="space-y-3 text-center">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]">
+            <Sparkles className="h-3 w-3 text-[var(--text-primary)]" />
+            <span>离线隔离沙箱 · 多栈代码生成 · 版本可回溯</span>
+          </div>
+          <h1 className="text-[28px] md:text-[34px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight">
+            你想构建什么界面或应用？
+          </h1>
+          <p className="mx-auto max-w-xl text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
+            选好目标前后端技术栈，用自然语言描述需求，实时生成可交互界面并自动保留每一次版本快照。
+          </p>
+        </div>
+
+        {/* 技术栈选择器 + 主提示词输入卡 */}
+        <div className="space-y-3">
+          {/* 前后端目标语言栈选择器 */}
+          <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+                <Layers className="h-3.5 w-3.5" />
+                前端
+              </span>
+              {FRONTEND_STACKS.map((stack) => {
+                const active = draftFrontendStack === stack.id;
+                return (
+                  <button
+                    key={stack.id}
+                    type="button"
+                    title={stack.description}
+                    onClick={() => setDraftFrontendStack(stack.id)}
+                    className={cn(
+                      'rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
+                      active
+                        ? 'border-[var(--text-primary)] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {stack.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="h-px w-full bg-[var(--border-subtle)] sm:h-5 sm:w-px" />
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+                <Server className="h-3.5 w-3.5" />
+                后端
+              </span>
+              {BACKEND_STACKS.map((stack) => {
+                const active = draftBackendStack === stack.id;
+                return (
+                  <button
+                    key={stack.id}
+                    type="button"
+                    title={stack.description}
+                    onClick={() => setDraftBackendStack(stack.id)}
+                    className={cn(
+                      'rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
+                      active
+                        ? 'border-[var(--text-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {stack.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 隐藏的文件与文件夹选择器 */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            onChange={handleFileInputChange}
+            className="hidden"
+            aria-hidden="true"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            onChange={handleFileInputChange}
+            className="hidden"
+            aria-hidden="true"
+          />
+
+          {/* 主提示词输入框（支持 Ctrl+V 粘贴截图、拖拽文件或整个文件夹） */}
+          <div
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={cn(
+              'relative rounded-xl border bg-[var(--bg-surface)] shadow-sm transition-all',
+              isDraggingFiles
+                ? 'border-[var(--accent-focus)] ring-2 ring-[var(--accent-soft)]'
+                : 'border-[var(--border-default)] focus-within:border-[var(--accent-focus)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]',
+            )}
+          >
+            {isDraggingFiles && (
+              <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-1.5 rounded-[11px] border-2 border-dashed border-[var(--accent-focus)] bg-[var(--bg-surface)]/92 px-6 text-center backdrop-blur-[2px]">
+                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent-focus)]">
+                  <Upload className="h-4 w-4" />
+                </div>
+                <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                  松开即可上传图片、文件或整个文件夹
+                </p>
+                <p className="text-[11.5px] text-[var(--text-muted)]">
+                  支持直接粘贴设计稿截图或拖入本地项目源码（自动忽略 node_modules / .git 等目录）
+                </p>
+              </div>
+            )}
+
+            {selectedSkillSlugs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
+                <span className="text-[11px] text-[var(--text-muted)]">已挂载 Skill</span>
+                {selectedSkillSlugs.map((slug) => (
+                  <span
+                    key={slug}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-2 pr-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                  >
+                    <span>✦ /{slug}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeSkillSlug(slug)}
+                      className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {(draftAttachments.length > 0 || uploadingAttachments || attachmentNotice) && (
+              <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-3.5 py-2.5">
+                <AttachmentTray
+                  attachments={draftAttachments}
+                  uploading={uploadingAttachments}
+                  notice={attachmentNotice}
+                  disabled={submitting}
+                  onRemoveAttachment={(id) => void removeDraftAttachment(id)}
+                  onRemoveFolder={(folder) => void removeDraftFolder(folder)}
+                  onClearNotice={clearDraftNotice}
+                />
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              rows={4}
+              value={prompt}
+              disabled={submitting}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder="例如：帮我做一个深色极简风格的 SaaS 财务与订阅看板，或直接 Ctrl+V 粘贴参考设计稿截图 / 拖入整个本地项目文件夹…"
+              className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setAgentMode('agent')}
+                    title="Agent 模式：多步工具探索与构建自愈"
+                    className={cn(
+                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                      agentMode === 'agent'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
+                        : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <Bot className="h-3 w-3" />
+                    <span>Agent</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAgentMode('fast')}
+                    title="快速模式：单轮流式直出"
+                    className={cn(
+                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                      agentMode === 'fast'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
+                        : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <Zap className="h-3 w-3" />
+                    <span>快速</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={submitting || uploadingAttachments}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="上传图片或代码/文本文件（支持 Ctrl+V 粘贴截图）"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Paperclip className="h-3 w-3" />
+                  <span>图片/文件</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting || uploadingAttachments}
+                  onClick={() => folderInputRef.current?.click()}
+                  title="上传整个项目文件夹（自动忽略 node_modules/.git 等目录）"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <FolderUp className="h-3 w-3" />
+                  <span>文件夹</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSkillsModalOpen(true)}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Skill{selectedSkillSlugs.length > 0 ? ` (${selectedSkillSlugs.length})` : ''}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      providerReady ? 'bg-[var(--status-success)]' : 'bg-[var(--status-warning)]',
+                    )}
+                  />
+                  <Cpu className="h-3 w-3 text-[var(--text-muted)]" />
+                  <span>{activeProvider ? activeProvider.meta.name : '内置演示模式'}</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={!canSubmit}
+                onClick={() => void handleSubmit()}
+                className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-4 py-1.5 text-[13px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowRight className="h-3.5 w-3.5" />
+                )}
+                <span>开始生成</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 精选场景模板与已安装市场模板卡片 */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+              精选场景模板（点击一键选择技术栈并启动生成）
+            </h2>
+            <button
+              type="button"
+              onClick={() => openMarketplace('template')}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <Blocks className="h-3 w-3" />
+              <span>更多市场模板 →</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {mergedTemplates.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleTemplateClick(tpl)}
+                className="group flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:opacity-50 transition-all cursor-pointer"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[11px] font-medium text-[var(--text-muted)]">
+                        {tpl.category}
+                      </span>
+                      {tpl.isMarketplace && (
+                        <span className="shrink-0 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-[var(--accent-focus)]">
+                          市场模板
+                        </span>
+                      )}
+                    </div>
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
+                  </div>
+                  <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)] leading-snug">
+                    {tpl.title}
+                  </h3>
+                  <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] line-clamp-2">
+                    {tpl.description}
+                  </p>
+                </div>
+
+                <div className="mt-3.5 pt-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between">
+                  <StackBadge
+                    frontendStack={tpl.frontendStack}
+                    backendStack={tpl.backendStack}
+                    compact
+                  />
+                  <span className="text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-primary)] transition-colors">
+                    立即生成
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* 最近会话快捷行 */}
+        {recentSessions.length > 0 && (
+          <section className="space-y-2.5">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+              <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>继续最近会话</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {recentSessions.map((session) => (
+                <button
+                  key={session.id}
+                  type="button"
+                  onClick={() => void selectSession(session.id)}
+                  className="flex flex-col justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/50 transition-colors cursor-pointer"
+                >
+                  <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                    {session.title}
+                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <StackBadge
+                      frontendStack={session.frontendStack}
+                      backendStack={session.backendStack}
+                      compact
+                    />
+                    <div className="flex items-center gap-1.5 font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
+                      {session.latestVersionNumber > 0 && <span>v{session.latestVersionNumber}</span>}
+                      <span>·</span>
+                      <span>{formatRelativeTime(session.updatedAt)}</span>
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}

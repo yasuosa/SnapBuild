@@ -1,0 +1,41 @@
+export type ConfigFieldType = 'text' | 'password' | 'url' | 'select' | 'number' | 'boolean';
+
+export interface ProviderConfigFieldOption {
+  label: string;
+  value: string;
+  // 选中下拉预设后，前端自动回填表单内其他字段（如选 DeepSeek 自动填充 baseUrl 和 model）
+  presets?: Record<string, string>;
+}
+
+export interface ProviderConfigField {
+  key: string;
+  label: string;
+  type: ConfigFieldType;
+  required?: boolean;
+  secret?: boolean;
+  placeholder?: string;
+  defaultValue?: string | number | boolean;
+  description?: string;
+  options?: ProviderConfigFieldOption[];
+}
+
+export interface ProviderPluginMeta {
+  id: string;
+  name: string;
+  description: string;
+  isBuiltin: boolean;
+  requiresApiKey: boolean;
+  supportsStreaming: boolean;
+  supportsToolCalling?: boolean;
+  configSchema: ProviderConfigField[];
+  defaultModels: Array<{ id: string; label: string }>;
+}
+
+export interface ProviderSettingsItem {
+  meta: ProviderPluginMeta;
+  isActive: boolean;
+  isConfigured: boolean;
+  config: Record<string, string | number | boolean>;
+  maskedSecrets: Record<string, string>;
+  updatedAt: number | null;
+}

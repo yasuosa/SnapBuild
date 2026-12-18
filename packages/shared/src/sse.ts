@@ -1,0 +1,107 @@
+import type {
+  AgentMode,
+  AgentToolSource,
+  ApprovalDecision,
+  ApprovalRiskLevel,
+} from './agent.js';
+import type { TokenUsage, Version, VersionFile } from './models.js';
+
+export type GenerateSSEEvent =
+  | {
+      event: 'run_started';
+      data: {
+        messageId: string;
+        baseVersionId: string | null;
+        providerId: string;
+        model: string;
+        runId?: string;
+        mode?: AgentMode;
+        activeSkills?: string[];
+      };
+    }
+  | { event: 'step_start'; data: { runId: string; stepIndex: number; maxSteps: number } }
+  | { event: 'reasoning_delta'; data: { delta: string } }
+  | { event: 'text_delta'; data: { delta: string } }
+  | {
+      event: 'tool_call';
+      data: {
+        runId: string;
+        stepIndex: number;
+        callId: string;
+        toolName: string;
+        toolSource: AgentToolSource;
+        argsPreview: Record<string, unknown>;
+      };
+    }
+  | {
+      event: 'tool_result';
+      data: {
+        runId: string;
+        stepIndex: number;
+        callId: string;
+        toolName: string;
+        ok: boolean;
+        summary: string;
+        durationMs: number;
+      };
+    }
+  | {
+      event: 'approval_required';
+      data: {
+        runId: string;
+        approvalId: string;
+        stepIndex: number;
+        callId: string;
+        toolSource: AgentToolSource;
+        toolName: string;
+        title: string;
+        summary: string;
+        riskLevel: ApprovalRiskLevel;
+        argsPreview: Record<string, unknown>;
+        codePreview?: string;
+        expiresAt: number;
+      };
+    }
+  | {
+      event: 'approval_resolved';
+      data: {
+        runId: string;
+        approvalId: string;
+        callId: string;
+        decision: ApprovalDecision;
+        reason?: string;
+      };
+    }
+  | {
+      event: 'verify_result';
+      data: {
+        runId: string;
+        stepIndex: number;
+        ok: boolean;
+        errorCount: number;
+        errors?: string[];
+        warnings?: string[];
+      };
+    }
+  | { event: 'step_end'; data: { runId: string; stepIndex: number; usage: TokenUsage | null } }
+  | { event: 'file_start'; data: { path: string; action: 'upsert' | 'delete' } }
+  | { event: 'file_delta'; data: { path: string; delta: string } }
+  | { event: 'file_end'; data: { path: string } }
+  | { event: 'version_created'; data: { version: Version; files: VersionFile[] } }
+  | {
+      event: 'done';
+      data: {
+        messageId: string;
+        versionId: string | null;
+        usage: TokenUsage | null;
+        runId?: string;
+      };
+    }
+  | {
+      event: 'error';
+      data: {
+        code: string;
+        message: string;
+        recoverable: boolean;
+      };
+    };

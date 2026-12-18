@@ -1,0 +1,24 @@
+{
+  "name": "snapbuild",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:sandbox": "node apps/sandbox-runtime/build.mjs",
+    "dev:server": "node scripts/run-server.mjs dev",
+    "dev:web": "npm --workspace=@snapbuild/web run dev",
+    "dev": "node scripts/ensure-sandbox.mjs && concurrently -n SERVER,WEB -c cyan,magenta \"npm run dev:server\" \"npm run dev:web\"",
+    "typecheck": "npm --workspace=@snapbuild/shared run typecheck && npm --workspace=@snapbuild/server run typecheck && npm --workspace=@snapbuild/web run typecheck",
+    "build": "npm run build:sandbox && npm --workspace=@snapbuild/web run build && npm --workspace=@snapbuild/server run build",
+    "start": "node scripts/run-server.mjs start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.3"
+  }
+}

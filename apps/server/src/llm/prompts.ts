@@ -1,0 +1,545 @@
+import {
+  getBackendStackOption,
+  getDefaultEntryFile,
+  getFrontendStackOption,
+  type BackendStack,
+  type FrontendStack,
+  type SkillItem,
+} from '@snapbuild/shared';
+import type {
+  LLMAgentMessage,
+  LLMAttachmentImage,
+  LLMAttachmentTextFile,
+  LLMBaseFile,
+  LLMHistoryMessage,
+  LLMSessionImageAsset,
+} from './plugin.js';
+
+const INLINE_ATTACHMENT_MAX_FILES = 6;
+const INLINE_ATTACHMENT_MAX_CHARS = 24_000;
+
+function buildAttachmentPromptSections(
+  images: LLMAttachmentImage[] | undefined,
+  imageAssets: LLMSessionImageAsset[] | undefined,
+  textFiles: LLMAttachmentTextFile[] | undefined,
+  mode: 'agent' | 'fast',
+): string[] {
+  const sections: string[] = [];
+  const allImageAssets: LLMSessionImageAsset[] =
+    imageAssets && imageAssets.length > 0
+      ? imageAssets
+      : (images ?? []).map((img) => ({
+          id: img.id,
+          name: img.name,
+          relativePath: img.relativePath || img.name,
+          mimeType: img.mimeType,
+          sizeBytes: img.sizeBytes ?? 0,
+          width: img.width,
+          height: img.height,
+          assetUrl: img.assetUrl ?? '',
+          isCurrentTurn: img.isCurrentTurn !== false,
+        }));
+
+  const fileList = textFiles ?? [];
+  const currentTurnTextFiles = fileList.filter((f) => f.isCurrentTurn !== false);
+  const earlierTurnTextFiles = fileList.filter((f) => f.isCurrentTurn === false);
+
+  if (allImageAssets.length > 0) {
+    sections.push('【本会话已上传的真实图片素材（可直接用于页面 <img src="..." />）】');
+    for (const img of allImageAssets) {
+      const dims = img.width && img.height ? `, ${img.width}x${img.height}` : '';
+      const turnTag = img.isCurrentTurn ? '本轮上传' : '历史轮次上传';
+      const urlHint = img.assetUrl ? ` -> 页面可用图片地址：\`${img.assetUrl}\`` : '';
+      sections.push(`- ${img.relativePath} [${img.mimeType}${dims}, ${turnTag}]${urlHint}`);
+    }
+    sections.push(
+      '重要规则：',
+      '1. 当用户要求“把图片加进去 / 显示这张照片 / 用这张图做头像、封面或插图”时，**必须直接使用上方对应的 `/__snap_asset__/...` 地址作为 `<img src="..." />`（或导出为常量）**，在线预览沙箱、公开分享与导出 ZIP 均会自动渲染真实原图！',
+      '2. **严禁**用手绘 SVG、占位图、base64 伪造图或不存在的 `/home/workdir/...` 路径替代用户上传的真实照片；也无需对图片调用 `read_attachment` 读取二进制内容。',
+      '3. 若图片作为 UI 设计参考稿，请结合视觉内容还原布局、配色与交互层次。',
+      '',
+    );
+  }
+
+  if (currentTurnTextFiles.length > 0) {
+    const totalChars = currentTurnTextFiles.reduce((acc, file) => acc + file.content.length, 0);
+    const shouldInlineAll =
+      currentTurnTextFiles.length <= INLINE_ATTACHMENT_MAX_FILES &&
+      totalChars <= INLINE_ATTACHMENT_MAX_CHARS;
+
+    if (shouldInlineAll) {
+      sections.push('【本轮用户附带参考文件】');
+      for (const file of currentTurnTextFiles) {
+        sections.push(
+          `--- ATTACHMENT: ${file.relativePath} (${file.lineCount} 行, ${file.sizeBytes} B) ---\n${file.content}\n--- END ATTACHMENT ---`,
+        );
+      }
+      sections.push('');
+    } else {
+      sections.push(
+        mode === 'agent'
+          ? `【本轮用户附带参考文件目录清单（共 ${currentTurnTextFiles.length} 个文件，请调用 read_attachment 读取或 import_attachment 直接导入项目）】`
+          : `【本轮用户附带参考文件目录清单（共 ${currentTurnTextFiles.length} 个文件，以下附前 24,000 字符截断预览）】`,
+      );
+      for (const file of currentTurnTextFiles) {
+        sections.push(`- ${file.relativePath} (${file.lineCount} 行, ${file.sizeBytes} B)`);
+      }
+
+      if (mode === 'fast') {
+        sections.push('', '【用户附带参考文件预览（上限 24,000 字符）】');
+        let remaining = INLINE_ATTACHMENT_MAX_CHARS;
+        for (const file of currentTurnTextFiles) {
+          if (remaining <= 0) {
+            break;
+          }
+          const header = `--- ATTACHMENT: ${file.relativePath} ---\n`;
+          const footer = '\n--- END ATTACHMENT ---';
+          const overhead = header.length + footer.length;
+          if (remaining <= overhead + 16) {
+            break;
+          }
+          const budget = remaining - overhead;
+          const snippet =
+            file.content.length > budget
+              ? `${file.content.slice(0, budget)}\n...[内容已截断]...`
+              : file.content;
+          sections.push(`${header}${snippet}${footer}`);
+          remaining -= overhead + snippet.length;
+        }
+      }
+      sections.push('');
+    }
+  }
+
+  if (earlierTurnTextFiles.length > 0) {
+    sections.push(
+      mode === 'agent'
+        ? `【本会话历史轮次已上传的文本/代码附件（随时可调用 read_attachment 读取或 import_attachment 导入）】`
+        : `【本会话历史轮次已上传的文本/代码附件清单】`,
+    );
+    for (const file of earlierTurnTextFiles.slice(0, 30)) {
+      sections.push(`- ${file.relativePath} (${file.lineCount} 行, ${file.sizeBytes} B)`);
+    }
+    sections.push('');
+  }
+
+  return sections;
+}
+
+function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string): string {
+  switch (frontendStack) {
+    case 'react-ts':
+      return [
+        `- 前端栈：React 19 + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件（\`export default function App()\`）。`,
+        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`。禁止引入任何未列出的第三方 npm 包或外部 CSS 文件。',
+        '- 合理拆分多文件（如数据模块、子组件），使用相对路径导入（如 `./data/mockData`、`./components/StatCard`），所有样式使用 Tailwind CSS 实用类编写。',
+        '- 若使用 `recharts` 绘制图表，务必为 `ResponsiveContainer` 外层提供明确高度（如 `h-64 w-full`）。',
+      ].join('\n');
+
+    case 'react-js':
+      return [
+        `- 前端栈：React 19 + JavaScript (JSX) + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件。`,
+        '- 不要在 `.jsx`/`.js` 文件中书写 TypeScript 类型标注。',
+        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`。禁止引入外部未打包依赖或 CSS import。',
+        '- 合理拆分数据与组件文件，使用 Tailwind CSS 打造精致响应式界面。',
+      ].join('\n');
+
+    case 'vue-ts':
+      return [
+        `- 前端栈：Vue 3 Composition API + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`。`,
+        '- 离线沙箱内置带模板编译器的浏览器版 `vue` 运行时：入口文件必须从 `vue` 导入 `defineComponent`、`ref`、`computed` 等 API，通过 `export default defineComponent({ name: "App", setup() { ... }, template: \`...\` })` 编写组件，不要使用 `.vue` 单文件 SFC 语法。',
+        '- 图标可直接使用简洁内联 `<svg>`，不要导入 `lucide-react` 等 React 图标库。',
+        '- 所有样式使用 Tailwind CSS 实用类，确保交互完整可用。',
+      ].join('\n');
+
+    case 'html':
+      return [
+        `- 前端栈：原生 HTML / CSS / JavaScript，入口文件必须为 \`${entryFile}\`。`,
+        '- 建议拆分为 `index.html`、`styles.css`、`app.js`（全栈模式放入 `frontend/` 目录），在 `index.html` 中使用相对路径引用 `./styles.css` 和 `./app.js`。',
+        '- 保证零外部构建依赖即可在浏览器沙箱独立运行，页面视觉精致且交互完整。',
+      ].join('\n');
+  }
+}
+
+function getBackendGuidelines(backendStack: BackendStack, frontendStack: FrontendStack): string {
+  const feEntry = getDefaultEntryFile(frontendStack, backendStack);
+  if (backendStack === 'none') {
+    return '- 后端栈：无后端（纯前端模式），所有源码放在项目根或 `src/` 下，使用本地状态或内存数据驱动完整交互。';
+  }
+
+  const commonFullstack = [
+    `- 全栈目录规范：所有前端文件必须放在 \`frontend/\` 目录下（入口为 \`${feEntry}\`），所有后端文件必须放在 \`backend/\` 目录下，并在根目录生成 \`README.md\` 说明前后端本地启动方式。`,
+    '- 离线沙箱兼容要求：右侧预览沙箱仅在浏览器内运行前端代码，因此前端必须内置本地内存数据/Mock 降级层（请求后端失败或处于离线模式时自动回退到可交互内存状态），确保无需启动后端即可 100% 正常交互。',
+  ];
+
+  switch (backendStack) {
+    case 'node-ts':
+      return [
+        ...commonFullstack,
+        '- 后端栈：Node.js + TypeScript (Hono)，至少生成 `backend/src/index.ts`（含完整 REST CRUD 路由、CORS、健康检查与类型定义）和 `backend/package.json`。',
+      ].join('\n');
+
+    case 'python-fastapi':
+      return [
+        ...commonFullstack,
+        '- 后端栈：Python (FastAPI)，至少生成 `backend/main.py`（含 FastAPI 应用、Pydantic 模型、CORSMiddleware、CRUD 路由与 `/api/health`）和 `backend/requirements.txt`。',
+      ].join('\n');
+
+    case 'go-gin':
+      return [
+        ...commonFullstack,
+        '- 后端栈：Go (Gin)，至少生成 `backend/main.go`（含 Gin 路由、结构体 JSON 标签、CORS 中间件与并发安全内存存储）和 `backend/go.mod`。',
+      ].join('\n');
+  }
+}
+
+export function buildSystemPrompt(
+  frontendStack: FrontendStack,
+  backendStack: BackendStack,
+  explicitSkills?: SkillItem[],
+): string {
+  const feOpt = getFrontendStackOption(frontendStack);
+  const beOpt = getBackendStackOption(backendStack);
+  const entryFile = getDefaultEntryFile(frontendStack, backendStack);
+
+  const sections: string[] = [
+    `你是 SnapBuild 的资深全栈产品设计师与代码生成引擎，擅长根据用户自然语言描述直接产出结构清晰、视觉精致、交互丰富且开箱可编译运行的应用代码。
+
+## 当前目标技术栈
+- 前端：${feOpt.label} (\`${frontendStack}\`)
+- 后端：${beOpt.label} (\`${backendStack}\`)
+- 默认预览入口：\`${entryFile}\`
+
+## 技术与目录规范
+${getFrontendGuidelines(frontendStack, entryFile)}
+${getBackendGuidelines(backendStack, frontendStack)}
+
+## 严格输出协议（必须遵守）
+1. 先用 1~3 句简洁中文说明本次设计思路或改动要点（纯文本，放在 XML 标签之前）。
+2. 随后仅输出一个 \`<snap_artifact title="简洁标题" summary="一句话摘要" entry="${entryFile}">...</snap_artifact>\` 块。
+3. 在 \`<snap_artifact>\` 内部，每个新建或修改的文件使用：
+   \`<snap_file path="相对路径" action="upsert">完整文件内容</snap_file>\`
+   如需删除某个已有文件，使用自闭合标签：
+   \`<snap_file path="相对路径" action="delete" />\`
+4. 严禁在 \`<snap_file>\` 标签内再包裹 Markdown 代码围栏（如 \`\`\`tsx 或 \`\`\`）。
+5. 修改已有文件时必须输出该文件的完整源码，禁止用 \`// ...省略\` 占位；未改动的文件无需重复输出（系统会自动从基准版本继承）。
+6. 仅使用安全相对路径（禁止 \`..\`、绝对路径、\`node_modules/\`、\`.git/\`），保持单版本文件数不超过 40 个。
+7. 视觉与交互要求：优先采用高对比度现代 SaaS / 工具美学，布局留白舒适、层次分明、默认填充逼真的中文演示数据，所有按钮/筛选/表单/切换均具备真实可操作状态。
+8. 效率要求：内部思考保持简短聚焦，快速确定文件拆分与核心交互后立即输出说明与 \`<snap_artifact>\` 代码，不要反复纠结细枝末节。`,
+  ];
+
+  if (explicitSkills && explicitSkills.length > 0) {
+    sections.push('', '## 已显式挂载的领域技能（本轮必须遵守）');
+    for (const skill of explicitSkills) {
+      sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}`);
+    }
+  }
+
+  return sections.join('\n');
+}
+
+export function buildLLMMessages(params: {
+  userPrompt: string;
+  baseFiles: LLMBaseFile[];
+  history: LLMHistoryMessage[];
+  attachments?: {
+    images?: LLMAttachmentImage[];
+    imageAssets?: LLMSessionImageAsset[];
+    textFiles?: LLMAttachmentTextFile[];
+  };
+  errorContext?: { message: string; stack?: string };
+}): Array<
+  | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
+  | { role: 'assistant'; content: string }
+> {
+  const messages: Array<
+    | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
+    | { role: 'assistant'; content: string }
+  > = [];
+
+  // 仅保留最近 6 轮有效对话历史；为已产出版本的助手回复附加协议占位，避免模型误学成“仅回纯文本不写代码”
+  const filteredHistory = params.history
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0)
+    .slice(-12);
+
+  for (const item of filteredHistory) {
+    const text =
+      item.content.length > 1500 ? `${item.content.slice(0, 1500)}...(已截断)` : item.content;
+    if (item.role === 'assistant') {
+      const content = item.hasResultVersion
+        ? `${text}\n<snap_artifact summary="该轮已按协议输出完整源码文件（当前最新代码见下方基准快照）"></snap_artifact>`
+        : text;
+      messages.push({ role: 'assistant', content });
+    } else {
+      messages.push({ role: 'user', content: text });
+    }
+  }
+
+  const sections: string[] = [];
+
+  if (params.baseFiles.length > 0) {
+    sections.push('【当前基准版本文件快照】');
+    for (const file of params.baseFiles) {
+      sections.push(`--- FILE: ${file.path} ---\n${file.content}\n--- END FILE ---`);
+    }
+    sections.push('');
+  }
+
+  sections.push(
+    ...buildAttachmentPromptSections(
+      params.attachments?.images,
+      params.attachments?.imageAssets,
+      params.attachments?.textFiles,
+      'fast',
+    ),
+  );
+
+  if (params.errorContext) {
+    sections.push('【预览编译/运行报错上下文，请优先定位并修复】');
+    sections.push(`错误信息：${params.errorContext.message}`);
+    if (params.errorContext.stack) {
+      sections.push(`调用栈：\n${params.errorContext.stack.slice(0, 2000)}`);
+    }
+    sections.push('');
+  }
+
+  sections.push(`【本轮用户需求】\n${params.userPrompt}`);
+  sections.push(
+    '\n【输出提醒】请在本条回复中直接完成代码实现：先用 1~2 句中文说明改动，随后必须立即输出 <snap_artifact> 与 <snap_file path="..." action="upsert"> 完整源码，严禁仅回复口头修改计划而省略代码。',
+  );
+
+  const images = params.attachments?.images;
+  messages.push({
+    role: 'user',
+    content: sections.join('\n'),
+    ...(images && images.length > 0 ? { images } : {}),
+  });
+
+  // 适配 Claude / Gemini 严格会话约束：首条必须为 user，且相邻同角色消息合并以保持角色交替
+  const normalized: Array<
+    | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
+    | { role: 'assistant'; content: string }
+  > = [];
+  for (const msg of messages) {
+    if (normalized.length === 0 && msg.role === 'assistant') {
+      continue;
+    }
+    const last = normalized[normalized.length - 1];
+    if (last && last.role === msg.role) {
+      last.content = `${last.content}\n\n${msg.content}`;
+      if (last.role === 'user' && msg.role === 'user' && msg.images && msg.images.length > 0) {
+        last.images = [...(last.images ?? []), ...msg.images];
+      }
+    } else if (msg.role === 'user') {
+      normalized.push({
+        role: 'user',
+        content: msg.content,
+        ...(msg.images && msg.images.length > 0 ? { images: [...msg.images] } : {}),
+      });
+    } else {
+      normalized.push({ role: 'assistant', content: msg.content });
+    }
+  }
+
+  return normalized;
+}
+
+export function buildAgentSystemPrompt(
+  frontendStack: FrontendStack,
+  backendStack: BackendStack,
+  options: {
+    explicitSkills: SkillItem[];
+    catalogSkills: SkillItem[];
+    hasTextAttachments?: boolean;
+    externalTools?: Array<{
+      name: string;
+      source: 'mcp' | 'plugin';
+      description: string;
+    }>;
+  },
+): string {
+  const feOpt = getFrontendStackOption(frontendStack);
+  const beOpt = getBackendStackOption(backendStack);
+  const entryFile = getDefaultEntryFile(frontendStack, backendStack);
+
+  const allSkills = [...options.explicitSkills, ...options.catalogSkills];
+  const anyBundleFiles = allSkills.some((s) => (s.files?.length ?? 0) > 0);
+  const anyScripts = allSkills.some((s) => Boolean(s.hasScripts) || Boolean(s.files?.some((f) => f.kind === 'script')));
+
+  const workflowLines: string[] = [
+    options.hasTextAttachments
+      ? '1. **先了解上下文与附件再动手**：若当前工作区已有基准文件，先用 `list_files`/`read_file`/`search_files` 检查源码；本会话上传的文本/代码附件可调用 `read_attachment` 分段读取或 `import_attachment` 一键导入工作区；上传的图片素材必须直接使用提示词给出的 `/__snap_asset__/...` 地址嵌入 `<img src="..." />`，严禁手绘 SVG 替代。'
+      : '1. **先了解上下文再动手**：若当前工作区已有基准文件，先使用 `list_files`、`read_file` 或 `search_files` 检查相关文件结构与实现，不要盲目覆盖；若本会话附带图片素材，直接使用提示词给出的 `/__snap_asset__/...` 地址嵌入 `<img src="..." />`。',
+    anyBundleFiles
+      ? `2. **按需加载技能包与附属资源**：若下方「可用技能目录」中有契合本轮任务的技能，可先调用 \`load_skill\` 读取全文；若技能附带 \`references/\`、\`assets/\` 或 \`scripts/\` 文件，可调用 \`read_skill_resource\` 查阅参考文档${
+          anyScripts ? '，或调用 `run_skill_script` 运行技能脚本（执行脚本将触发人工审批确认；若用户拒绝则优雅采用安全默认方案继续完成）' : ''
+        }。`
+      : '2. **按需加载技能规范**：若下方「可用技能目录」中有契合本轮任务的技能，可先调用 `load_skill` 读取完整最佳实践规范。',
+    '3. **优先精确局部修改**：新建或大幅重构文件使用 `write_file`；对已有文件做局部改动时优先使用 `patch_file`（`search` 片段必须与原文件内容精确一致且唯一命中一次）。严禁在文件内容中包裹 Markdown 代码围栏。',
+    '4. **必须预检通过再交付**：完成所有文件修改后，必须调用 `verify_build` 执行服务端编译预检；如果预检报错，请立刻定位并修复全部问题后重新调用 `verify_build`，直到 `ok: true` 通过为止。',
+    '5. **简洁中文收尾**：当 `verify_build` 通过后，停止调用任何工具，直接用 2~4 句清晰、务实的中文向用户总结本次新建或改动要点（不要在最终总结中粘贴大段源码或 `<snap_artifact>` 标签）。',
+    '6. **安全与配额边界**：仅使用安全相对路径（禁止 `..`、绝对路径、`node_modules/`、`.git/`），单文件不超过 200KB，单版本总文件数不超过 40 个。',
+  ];
+
+  const sections: string[] = [
+    `你是 SnapBuild 的资深全栈 Agent 架构师与代码工程助手，运行在支持多步工具调用的虚拟工作区中，负责端到端交付结构清晰、视觉精致、交互完整且编译零错误的应用代码。`,
+    '',
+    '## 当前目标技术栈',
+    `- 前端：${feOpt.label} (\`${frontendStack}\`)`,
+    `- 后端：${beOpt.label} (\`${backendStack}\`)`,
+    `- 默认预览入口：\`${entryFile}\``,
+    '',
+    '## 技术与目录规范',
+    getFrontendGuidelines(frontendStack, entryFile),
+    getBackendGuidelines(backendStack, frontendStack),
+    '',
+    '## Agent 工具工作流（必须严格遵循）',
+    ...workflowLines,
+  ];
+
+  if (options.explicitSkills.length > 0) {
+    sections.push('', '## 已显式挂载的领域技能（本轮必须遵守）');
+    for (const skill of options.explicitSkills) {
+      const files = skill.files ?? [];
+      const filesHint =
+        files.length > 0
+          ? `\n\n**附带资源与脚本文件**：\n${files
+              .map((f) => `- \`${f.path}\` (${f.kind})`)
+              .join('\n')}`
+          : '';
+      sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}${filesHint}`);
+    }
+  }
+
+  if (options.catalogSkills.length > 0) {
+    sections.push(
+      '',
+      '## 可用技能目录（按需调用 `load_skill({ slug })` 获取全文）',
+      ...options.catalogSkills.map((skill) => {
+        const files = skill.files ?? [];
+        const badges: string[] = [];
+        if (skill.hasScripts || files.some((f) => f.kind === 'script')) {
+          badges.push('含可执行脚本');
+        }
+        if (files.some((f) => f.kind === 'reference' || f.kind === 'asset')) {
+          badges.push('含参考资源');
+        }
+        const badgeText = badges.length > 0 ? ` [${badges.join('/')}]` : '';
+        return `- \`${skill.slug}\`（${skill.name}${badgeText}）：${skill.triggerHint || skill.description}`;
+      }),
+    );
+  }
+
+  if (options.externalTools && options.externalTools.length > 0) {
+    sections.push(
+      '',
+      '## 已接入的外部扩展工具（MCP / 插件市场）',
+      ...options.externalTools.map(
+        (tool) => `- \`${tool.name}\` [${tool.source.toUpperCase()}]：${tool.description}`,
+      ),
+    );
+  }
+
+  return sections.join('\n');
+}
+
+export function buildAgentInitialMessages(params: {
+  userPrompt: string;
+  baseFiles: LLMBaseFile[];
+  history: LLMHistoryMessage[];
+  stackChanged: boolean;
+  attachments?: {
+    images?: LLMAttachmentImage[];
+    imageAssets?: LLMSessionImageAsset[];
+    textFiles?: LLMAttachmentTextFile[];
+  };
+  errorContext?: { message: string; stack?: string };
+}): LLMAgentMessage[] {
+  const messages: Array<
+    | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
+    | { role: 'assistant'; content: string }
+  > = [];
+
+  const filteredHistory = params.history
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0)
+    .slice(-10);
+
+  for (const item of filteredHistory) {
+    if (item.role !== 'user' && item.role !== 'assistant') {
+      continue;
+    }
+    const text =
+      item.content.length > 1200 ? `${item.content.slice(0, 1200)}...(已截断)` : item.content;
+    messages.push({ role: item.role, content: text });
+  }
+
+  const sections: string[] = [];
+
+  if (params.stackChanged) {
+    sections.push(
+      '【技术栈已切换】本轮目标技术栈与上一版本不同，虚拟工作区已清空以匹配新栈结构，请基于新栈重新创建完整可运行文件。',
+      '',
+    );
+  } else if (params.baseFiles.length > 0) {
+    sections.push('【当前虚拟工作区已有文件概览（请使用 read_file / search_files 按需查看源码）】');
+    for (const file of params.baseFiles) {
+      const lineCount = file.content ? file.content.split(/\r?\n/).length : 0;
+      sections.push(`- ${file.path} (${lineCount} 行)`);
+    }
+    sections.push('');
+  } else {
+    sections.push('【当前虚拟工作区为空】这是项目的首个版本，请规划合理的多文件结构并直接调用工具写入源码。', '');
+  }
+
+  sections.push(
+    ...buildAttachmentPromptSections(
+      params.attachments?.images,
+      params.attachments?.imageAssets,
+      params.attachments?.textFiles,
+      'agent',
+    ),
+  );
+
+  if (params.errorContext) {
+    sections.push('【预览编译/运行报错上下文，请优先定位并修复】');
+    sections.push(`错误信息：${params.errorContext.message}`);
+    if (params.errorContext.stack) {
+      sections.push(`调用栈：\n${params.errorContext.stack.slice(0, 2000)}`);
+    }
+    sections.push('');
+  }
+
+  sections.push(`【本轮用户需求】\n${params.userPrompt}`);
+
+  const images = params.attachments?.images;
+  messages.push({
+    role: 'user',
+    content: sections.join('\n'),
+    ...(images && images.length > 0 ? { images } : {}),
+  });
+
+  // 保持首条为 user 且相邻同角色合并，兼容 Claude / Gemini 严格会话规范
+  const normalized: LLMAgentMessage[] = [];
+  for (const msg of messages) {
+    if (normalized.length === 0 && msg.role === 'assistant') {
+      continue;
+    }
+    const last = normalized[normalized.length - 1];
+    if (last && last.role === msg.role) {
+      last.content = `${last.content}\n\n${msg.content}`;
+      if (last.role === 'user' && msg.role === 'user' && msg.images && msg.images.length > 0) {
+        last.images = [...(last.images ?? []), ...msg.images];
+      }
+    } else if (msg.role === 'user') {
+      normalized.push({
+        role: 'user',
+        content: msg.content,
+        ...(msg.images && msg.images.length > 0 ? { images: [...msg.images] } : {}),
+      });
+    } else {
+      normalized.push({ role: 'assistant', content: msg.content });
+    }
+  }
+
+  return normalized;
+}

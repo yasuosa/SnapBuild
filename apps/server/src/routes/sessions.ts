@@ -1,0 +1,528 @@
+import { Hono, type Context } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
+import type {
+  CreateSessionResponse,
+  RestoreVersionResponse,
+  RunStepsResponse,
+  SaveManualVersionResponse,
+  SessionDetailResponse,
+  SessionListResponse,
+  SessionRunsResponse,
+  SubmitApprovalResponse,
+  UpdateSessionResponse,
+  VersionDetailResponse,
+} from '@snapbuild/shared';
+import { approvalCoordinator } from '../agent/approvalCoordinator.js';
+import { getDb } from '../db/index.js';
+import {
+  createSession,
+  deleteSession,
+  getGenerationRun,
+  getSession,
+  getVersion,
+  getVersionFiles,
+  listGenerationRuns,
+  listGenerationSteps,
+  listMessages,
+  listSessions,
+  listVersions,
+  restoreVersionAtomic,
+  saveManualVersionAtomic,
+  updateSession,
+} from '../db/repositories.js';
+import { providerRegistry } from '../llm/registry.js';
+import { getEffectiveOwnerId } from '../security/userAuth.js';
+import { getClientIp } from '../security/clientIp.js';
+import { MAX_FILES_PER_VERSION } from '../security/pathSanitizer.js';
+import { sessionLock } from '../security/sessionLock.js';
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  VIRTUAL_ASSET_URL_RE,
+  getSessionAttachmentStoragePaths,
+  readSignedPublicImageAsset,
+  removeDiskAttachmentFiles,
+} from '../services/attachmentService.js';
+import {
+  executeGenerationStream,
+  prepareGeneration,
+} from '../services/generationService.js';
+import { siteConfigService } from '../services/siteConfigService.js';
+import { MAX_EXPLICIT_SKILLS } from '../services/skillService.js';
+import { createZipArchive } from '../services/zipExport.js';
+import { AppError } from '../utils/httpError.js';
+
+const frontendStackSchema = z.enum(['react-ts', 'react-js', 'vue-ts', 'html']);
+const backendStackSchema = z.enum(['none', 'node-ts', 'python-fastapi', 'go-gin']);
+const agentModeSchema = z.enum(['agent', 'fast']);
+
+const createSessionSchema = z.object({
+  title: z.string().max(120).optional(),
+  frontendStack: frontendStackSchema.optional().default('react-ts'),
+  backendStack: backendStackSchema.optional().default('none'),
+  providerId: z.string().min(1).max(80).optional(),
+  modelName: z.string().min(1).max(160).optional(),
+});
+
+const updateSessionSchema = z.object({
+  title: z.string().min(1).max(120).optional(),
+  frontendStack: frontendStackSchema.optional(),
+  backendStack: backendStackSchema.optional(),
+  providerId: z.string().min(1).max(80).nullable().optional(),
+  modelName: z.string().min(1).max(160).nullable().optional(),
+});
+
+const DEFAULT_ATTACHMENT_ONLY_PROMPT =
+  '请结合我上传的参考图片与附件文件，生成对应的可交互应用界面与完整代码。';
+
+const generateRequestSchema = z
+  .object({
+    prompt: z.string().trim().max(20_000, '单次需求描述过长').optional().default(''),
+    baseVersionId: z.string().min(1).nullable().optional(),
+    providerId: z.string().min(1).max(80).optional(),
+    model: z.string().min(1).max(160).optional(),
+    frontendStack: frontendStackSchema.optional(),
+    backendStack: backendStackSchema.optional(),
+    mode: agentModeSchema.optional().default('agent'),
+    skillSlugs: z
+      .array(z.string().trim().min(1).max(60))
+      .max(MAX_EXPLICIT_SKILLS, `单次最多挂载 ${MAX_EXPLICIT_SKILLS} 个 Skill`)
+      .optional(),
+    enabledMcpSlugs: z
+      .array(z.string().trim().min(1).max(60))
+      .max(20, '单次最多选择 20 个 MCP 服务')
+      .optional(),
+    attachmentIds: z
+      .array(z.string().trim().min(1).max(80))
+      .max(MAX_ATTACHMENTS_PER_MESSAGE, `单次最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`)
+      .optional(),
+    errorContext: z
+      .object({
+        message: z.string().min(1).max(4000),
+        stack: z.string().max(8000).optional(),
+      })
+      .optional(),
+  })
+  .refine(
+    (val) =>
+      val.prompt.length > 0 ||
+      (Array.isArray(val.attachmentIds) && val.attachmentIds.length > 0),
+    {
+      message: '请输入需求描述或上传至少一个附件',
+      path: ['prompt'],
+    },
+  );
+
+const submitApprovalSchema = z.object({
+  decision: z.enum(['approve_once', 'approve_session', 'reject']),
+  reason: z.string().trim().max(500).optional(),
+});
+
+const saveManualVersionSchema = z.object({
+  parentVersionId: z.string().min(1).nullable(),
+  files: z
+    .array(
+      z.object({
+        path: z.string().min(1).max(260),
+        content: z.string(),
+      }),
+    )
+    .min(1, '至少需要提交一个文件')
+    .max(MAX_FILES_PER_VERSION, `单版本最多包含 ${MAX_FILES_PER_VERSION} 个文件`),
+  entryFile: z.string().min(1).max(260).optional(),
+  title: z.string().max(120).optional(),
+  summary: z.string().max(300).optional(),
+});
+
+async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise<z.infer<T>> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+  }
+  return schema.parse(raw);
+}
+
+export function createSessionRoutes(): Hono {
+  const router = new Hono();
+
+  router.get('/sessions', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessions = listSessions(db, ownerId);
+    const body: SessionListResponse = { sessions };
+    return c.json(body);
+  });
+
+  router.post('/sessions', async (c) => {
+    const input = await parseBody(c, createSessionSchema);
+    if (input.providerId && !providerRegistry.getPlugin(input.providerId)) {
+      throw new AppError(400, 'PROVIDER_NOT_FOUND', `指定的模型插件不存在：${input.providerId}`);
+    }
+
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const session = createSession(db, {
+      title: input.title,
+      frontendStack: input.frontendStack,
+      backendStack: input.backendStack,
+      providerId: input.providerId ?? null,
+      modelName: input.modelName ?? null,
+      ownerId,
+    });
+
+    const body: CreateSessionResponse = { session };
+    return c.json(body, 201);
+  });
+
+  router.get('/sessions/:id', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+
+    const messages = listMessages(db, sessionId);
+    const versions = listVersions(db, sessionId);
+    const activeVersionFiles = session.activeVersionId
+      ? getVersionFiles(db, session.activeVersionId)
+      : [];
+    const runs = listGenerationRuns(db, sessionId, 30, true);
+
+    const body: SessionDetailResponse = {
+      session,
+      messages,
+      versions,
+      activeVersionFiles,
+      runs,
+    };
+    return c.json(body);
+  });
+
+  router.patch('/sessions/:id', async (c) => {
+    const input = await parseBody(c, updateSessionSchema);
+    if (input.providerId && !providerRegistry.getPlugin(input.providerId)) {
+      throw new AppError(400, 'PROVIDER_NOT_FOUND', `指定的模型插件不存在：${input.providerId}`);
+    }
+
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const updated = updateSession(db, c.req.param('id'), input, ownerId);
+    if (!updated) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+
+    const body: UpdateSessionResponse = { session: updated };
+    return c.json(body);
+  });
+
+  router.delete('/sessions/:id', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const existing = getSession(db, sessionId, ownerId);
+    if (!existing) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const attachmentPaths = getSessionAttachmentStoragePaths(db, sessionId);
+    sessionLock.abort(sessionId, 'session_deleted');
+    approvalCoordinator.clearSessionTrust(sessionId);
+    deleteSession(db, sessionId, ownerId);
+    removeDiskAttachmentFiles(attachmentPaths);
+    return c.json({ ok: true });
+  });
+
+  router.get('/sessions/:id/runs', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const runs = listGenerationRuns(db, sessionId, 30, true);
+    const body: SessionRunsResponse = { runs };
+    return c.json(body);
+  });
+
+  router.get('/runs/:runId/steps', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const runId = c.req.param('runId');
+    const run = getGenerationRun(db, runId);
+    if (!run) {
+      throw new AppError(404, 'RUN_NOT_FOUND', '生成运行记录不存在');
+    }
+    const session = getSession(db, run.sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'RUN_NOT_FOUND', '生成运行记录不存在');
+    }
+    const steps = listGenerationSteps(db, runId);
+    const body: RunStepsResponse = { run, steps };
+    return c.json(body);
+  });
+
+  router.post('/runs/:runId/approvals/:approvalId', async (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const runId = c.req.param('runId');
+    const approvalId = c.req.param('approvalId');
+    const input = await parseBody(c, submitApprovalSchema);
+
+    const run = getGenerationRun(db, runId);
+    if (!run) {
+      throw new AppError(404, 'APPROVAL_NOT_FOUND', '审批请求不存在或关联任务已结束');
+    }
+
+    const ownedSession = getSession(db, run.sessionId, ownerId);
+    if (!ownedSession) {
+      throw new AppError(403, 'APPROVAL_FORBIDDEN', '无权审批其他用户的生成任务');
+    }
+
+    const outcome = approvalCoordinator.submitDecision(
+      runId,
+      approvalId,
+      input.decision,
+      input.reason,
+    );
+    if (outcome === 'not_found') {
+      throw new AppError(404, 'APPROVAL_NOT_FOUND', '审批请求不存在、已处理或已超时');
+    }
+
+    const body: SubmitApprovalResponse = {
+      ok: true,
+      approvalId,
+      decision: input.decision,
+    };
+    return c.json(body);
+  });
+
+  router.post('/sessions/:id/generate', async (c) => {
+    const sessionId = c.req.param('id');
+    const rawInput = await parseBody(c, generateRequestSchema);
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+
+    // 限流、预检与加锁必须在开启 SSE 响应前完成，确保 400/403/404/409/429 返回标准 JSON 错误
+    siteConfigService.checkGenerateRateLimit(getClientIp(c), db);
+
+    const normalizedInput = {
+      ...rawInput,
+      prompt: rawInput.prompt || DEFAULT_ATTACHMENT_ONLY_PROMPT,
+    };
+
+    const prepared = prepareGeneration(db, sessionId, normalizedInput, ownerId);
+
+    const onRequestAbort = () => {
+      if (!prepared.abortController.signal.aborted) {
+        prepared.abortController.abort('client_disconnected');
+      }
+    };
+    c.req.raw.signal.addEventListener('abort', onRequestAbort, { once: true });
+
+    try {
+      return streamSSE(c, async (stream) => {
+        stream.onAbort(() => {
+          if (!prepared.abortController.signal.aborted) {
+            prepared.abortController.abort('client_disconnected');
+          }
+        });
+
+        let streamClosed = false;
+        // 串行写流队列，避免 15 秒心跳写与 writeSSE 交错破坏 SSE 帧边界
+        let writeChain: Promise<void> = Promise.resolve();
+        const enqueueWrite = (fn: () => Promise<void>): Promise<void> => {
+          const next = writeChain.then(async () => {
+            if (streamClosed || prepared.abortController.signal.aborted) {
+              return;
+            }
+            await fn();
+          });
+          writeChain = next.catch(() => {});
+          return next;
+        };
+
+        const keepaliveTimer = setInterval(() => {
+          if (!streamClosed && !prepared.abortController.signal.aborted) {
+            void enqueueWrite(async () => {
+              await stream.write(': keepalive\n\n');
+            }).catch(() => {});
+          }
+        }, 15_000);
+
+        try {
+          await executeGenerationStream(db, prepared, async (event) => {
+            if (streamClosed || prepared.abortController.signal.aborted) {
+              return;
+            }
+            await enqueueWrite(() =>
+              stream.writeSSE({
+                event: event.event,
+                data: JSON.stringify(event.data),
+              }),
+            );
+          });
+        } finally {
+          clearInterval(keepaliveTimer);
+          streamClosed = true;
+          await writeChain;
+          c.req.raw.signal.removeEventListener('abort', onRequestAbort);
+        }
+      });
+    } catch (err) {
+      c.req.raw.signal.removeEventListener('abort', onRequestAbort);
+      sessionLock.release(sessionId, prepared.abortController);
+      throw err;
+    }
+  });
+
+  router.get('/sessions/:id/versions/:versionId', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const versionId = c.req.param('versionId');
+
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const version = getVersion(db, sessionId, versionId);
+    if (!version) {
+      throw new AppError(404, 'VERSION_NOT_FOUND', '版本不存在');
+    }
+    const files = getVersionFiles(db, version.id);
+    const body: VersionDetailResponse = { version, files };
+    return c.json(body);
+  });
+
+  router.post('/sessions/:id/versions/:versionId/restore', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const versionId = c.req.param('versionId');
+
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待生成结束后再恢复版本');
+    }
+
+    const restored = restoreVersionAtomic(db, sessionId, versionId, ownerId);
+    const body: RestoreVersionResponse = restored;
+    return c.json(body, 201);
+  });
+
+  router.post('/sessions/:id/versions', async (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const input = await parseBody(c, saveManualVersionSchema);
+
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待生成结束后再保存版本');
+    }
+
+    const saved = saveManualVersionAtomic(db, sessionId, input, ownerId);
+    const body: SaveManualVersionResponse = saved;
+    return c.json(body, 201);
+  });
+
+  router.get('/sessions/:id/versions/:versionId/export', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const versionId = c.req.param('versionId');
+
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const version = getVersion(db, sessionId, versionId);
+    if (!version) {
+      throw new AppError(404, 'VERSION_NOT_FOUND', '版本不存在');
+    }
+    const files = getVersionFiles(db, version.id);
+    if (files.length === 0) {
+      throw new AppError(400, 'EMPTY_VERSION_FILES', '当前版本没有可导出的文件');
+    }
+
+    // 扫描源码中引用的 /__snap_asset__/... 签名图片，自动将真实图片打进 ZIP 并改写为本地相对静态路径，确保导出包离线可显示原图
+    const isHtmlStack = version.frontendStack === 'html';
+    const hasFrontendPrefix = files.some((f) => f.path.startsWith('frontend/'));
+    const zipEntries: Array<{ path: string; content: string | Uint8Array }> = [];
+    const assetReplacements = new Map<string, string>();
+    const usedExportNames = new Set<string>();
+    const binaryAssetEntries: Array<{ path: string; content: Uint8Array }> = [];
+
+    const makeUniqueAssetName = (rawName: string, fallbackExt: string): string => {
+      const cleanedBase = rawName
+        .replace(/[^\w.\u4e00-\u9fa5-]/g, '_')
+        .replace(/^\.+/, '')
+        .slice(0, 64);
+      const baseWithExt = cleanedBase || `asset.${fallbackExt}`;
+      const dot = baseWithExt.lastIndexOf('.');
+      const stem = dot > 0 ? baseWithExt.slice(0, dot) : baseWithExt;
+      const ext = dot > 0 ? baseWithExt.slice(dot) : `.${fallbackExt}`;
+      let candidate = `${stem}${ext}`;
+      let idx = 2;
+      while (usedExportNames.has(candidate.toLowerCase())) {
+        candidate = `${stem}-${idx}${ext}`;
+        idx += 1;
+      }
+      usedExportNames.add(candidate.toLowerCase());
+      return candidate;
+    };
+
+    for (const f of files) {
+      let match: RegExpExecArray | null;
+      VIRTUAL_ASSET_URL_RE.lastIndex = 0;
+      while ((match = VIRTUAL_ASSET_URL_RE.exec(f.content)) !== null) {
+        const fullToken = match[0];
+        if (assetReplacements.has(fullToken)) continue;
+        const attId = match[1];
+        const tokenExt = match[2];
+        try {
+          const asset = readSignedPublicImageAsset(db, attId, tokenExt);
+          const fileName = makeUniqueAssetName(asset.name, asset.ext);
+          const zipAssetPath = isHtmlStack
+            ? hasFrontendPrefix
+              ? `frontend/assets/${fileName}`
+              : `assets/${fileName}`
+            : hasFrontendPrefix
+              ? `frontend/public/assets/${fileName}`
+              : `public/assets/${fileName}`;
+          const codeRefUrl = isHtmlStack ? `./assets/${fileName}` : `/assets/${fileName}`;
+          assetReplacements.set(fullToken, codeRefUrl);
+          binaryAssetEntries.push({ path: zipAssetPath, content: asset.buffer });
+        } catch {
+          // 若图片已被清理则跳过，不阻断源码导出
+        }
+      }
+    }
+
+    for (const f of files) {
+      let content = f.content;
+      for (const [virtualUrl, localUrl] of assetReplacements.entries()) {
+        content = content.split(virtualUrl).join(localUrl);
+      }
+      zipEntries.push({ path: f.path, content });
+    }
+    zipEntries.push(...binaryAssetEntries);
+
+    const zipBytes = createZipArchive(zipEntries);
+    const safeFileName = `snapbuild-v${version.versionNumber}.zip`;
+
+    return new Response(Buffer.from(zipBytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${safeFileName}"`,
+        'Content-Length': String(zipBytes.byteLength),
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
+
+  return router;
+}

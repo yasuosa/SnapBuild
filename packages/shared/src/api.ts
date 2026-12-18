@@ -1,0 +1,200 @@
+import type { AgentMode, GenerationRun, GenerationStep } from './agent.js';
+import type {
+  CustomTemplateItem,
+  InstalledPluginItem,
+  MarketplaceCatalogItem,
+  MarketplaceRegistrySource,
+} from './marketplace.js';
+import type { McpServerItem } from './mcp.js';
+import type { Message, Session, SessionSummary, Version, VersionFile } from './models.js';
+import type { ProviderSettingsItem } from './providers.js';
+import type { SharedArtifact } from './shares.js';
+import type { SkillItem } from './skills.js';
+import type { BackendStack, FrontendStack, StackOption } from './stacks.js';
+
+export interface ApiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  db: 'sqlite';
+  activeProviderId: string;
+  loadedPlugins: string[];
+}
+
+export interface StacksResponse {
+  frontend: StackOption<FrontendStack>[];
+  backend: StackOption<BackendStack>[];
+}
+
+export interface SessionListResponse {
+  sessions: SessionSummary[];
+}
+
+export interface CreateSessionRequest {
+  title?: string;
+  frontendStack?: FrontendStack;
+  backendStack?: BackendStack;
+  providerId?: string;
+  modelName?: string;
+}
+
+export interface CreateSessionResponse {
+  session: Session;
+}
+
+export interface UpdateSessionRequest {
+  title?: string;
+  frontendStack?: FrontendStack;
+  backendStack?: BackendStack;
+  providerId?: string | null;
+  modelName?: string | null;
+}
+
+export interface UpdateSessionResponse {
+  session: Session;
+}
+
+export interface SessionDetailResponse {
+  session: Session;
+  messages: Message[];
+  versions: Version[];
+  activeVersionFiles: VersionFile[];
+  runs?: GenerationRun[];
+}
+
+export interface GenerateRequest {
+  prompt: string;
+  baseVersionId?: string | null;
+  providerId?: string;
+  model?: string;
+  frontendStack?: FrontendStack;
+  backendStack?: BackendStack;
+  mode?: AgentMode;
+  skillSlugs?: string[];
+  enabledMcpSlugs?: string[];
+  attachmentIds?: string[];
+  errorContext?: {
+    message: string;
+    stack?: string;
+  };
+}
+
+export interface VersionDetailResponse {
+  version: Version;
+  files: VersionFile[];
+}
+
+export interface SaveManualVersionRequest {
+  parentVersionId: string | null;
+  files: Array<{ path: string; content: string }>;
+  entryFile?: string;
+  title?: string;
+  summary?: string;
+}
+
+export interface SaveManualVersionResponse {
+  session: Session;
+  version: Version;
+  files: VersionFile[];
+}
+
+export interface RestoreVersionResponse {
+  session: Session;
+  version: Version;
+  files: VersionFile[];
+  systemMessage: Message;
+}
+
+export interface ProviderSettingsListResponse {
+  providers: ProviderSettingsItem[];
+  activeProviderId: string;
+}
+
+export interface UpdateProviderConfigRequest {
+  config?: Record<string, string | number | boolean>;
+  secrets?: Record<string, string>;
+  clearSecrets?: string[];
+  setActive?: boolean;
+}
+
+export interface UpdateProviderConfigResponse {
+  provider: ProviderSettingsItem;
+  activeProviderId: string;
+}
+
+export interface TestProviderResponse {
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+}
+
+export interface SessionRunsResponse {
+  runs: GenerationRun[];
+}
+
+export interface RunStepsResponse {
+  run: GenerationRun;
+  steps: GenerationStep[];
+}
+
+export interface SkillListResponse {
+  skills: SkillItem[];
+}
+
+export interface SkillDetailResponse {
+  skill: SkillItem;
+}
+
+export interface SkillRescanResponse {
+  skills: SkillItem[];
+  syncedCount: number;
+}
+
+export interface ShareListResponse {
+  shares: SharedArtifact[];
+}
+
+export interface ShareDetailResponse {
+  share: SharedArtifact;
+}
+
+export interface ReportShareRequest {
+  reason: string;
+}
+
+export interface McpServerListResponse {
+  servers: McpServerItem[];
+}
+
+export interface McpServerDetailResponse {
+  server: McpServerItem;
+}
+
+export interface MarketplaceCatalogResponse {
+  items: MarketplaceCatalogItem[];
+  registries: MarketplaceRegistrySource[];
+}
+
+export interface InstalledPluginListResponse {
+  plugins: InstalledPluginItem[];
+}
+
+export interface InstalledPluginDetailResponse {
+  plugin: InstalledPluginItem;
+}
+
+export interface RegistrySyncResponse {
+  registry: MarketplaceRegistrySource;
+  itemCount: number;
+}
+
+export interface CustomTemplateListResponse {
+  templates: CustomTemplateItem[];
+}
+
+

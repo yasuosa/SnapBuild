@@ -1,0 +1,894 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { AgentToolSource, BackendStack, FrontendStack } from '@snapbuild/shared';
+import type {
+  LLMAttachmentTextFile,
+  LLMSessionImageAsset,
+  LLMToolCall,
+  LLMToolDefinition,
+} from '../llm/plugin.js';
+import { cleanParsedFileContent } from '../services/protocolParser.js';
+import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
+import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
+import { runSkillScript } from './skillScriptRunner.js';
+import type { VirtualWorkspace } from './virtualWorkspace.js';
+
+export const AGENT_TOOLS: LLMToolDefinition[] = [
+  {
+    name: 'list_files',
+    description: '列出当前虚拟工作区中的所有文件路径、字节数与行数，支持按目录前缀过滤',
+    parameters: {
+      type: 'object',
+      properties: {
+        dir: {
+          type: 'string',
+          description: '可选目录前缀，例如 src 或 backend',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_file',
+    description: '读取工作区内指定文件的源码内容，支持通过行号范围分段读取',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '相对文件路径，例如 src/App.tsx',
+        },
+        start_line: {
+          type: 'integer',
+          description: '可选起始行号（从 1 开始）',
+        },
+        end_line: {
+          type: 'integer',
+          description: '可选结束行号（包含）',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_files',
+    description: '在工作区全部文件中搜索指定关键词或正则表达式，返回匹配的文件路径与行号',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '搜索关键词或正则表达式',
+        },
+        path_prefix: {
+          type: 'string',
+          description: '可选目录或路径前缀过滤',
+        },
+        is_regex: {
+          type: 'boolean',
+          description: '是否按正则表达式匹配，默认 false',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'write_file',
+    description: '在工作区中新建或全量覆写文件（单文件最大 200KB，总文件数上限 40）',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '安全相对文件路径，例如 src/App.tsx',
+        },
+        content: {
+          type: 'string',
+          description: '完整文件内容，请直接提供源码，不要包裹 Markdown 代码围栏',
+        },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'patch_file',
+    description: '对已有文件执行精确局部代码替换；search 必须在目标文件中精确唯一命中一次',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '目标文件相对路径',
+        },
+        search: {
+          type: 'string',
+          description: '待替换的原始代码片段，必须与文件内容精确一致且仅出现 1 次',
+        },
+        replace: {
+          type: 'string',
+          description: '替换后的新代码片段',
+        },
+      },
+      required: ['path', 'search', 'replace'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_file',
+    description: '从工作区删除不再需要的文件',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '待删除文件的相对路径',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'verify_build',
+    description: '使用服务端 esbuild 零落盘预检当前工作区前端代码是否可无错编译及通过依赖白名单校验',
+    parameters: {
+      type: 'object',
+      properties: {
+        entry_file: {
+          type: 'string',
+          description: '可选入口文件路径，不填时按当前技术栈自动探测',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'load_skill',
+    description: '按需加载系统提示词目录中指定 slug 的精选技能规范全文与附属文件清单',
+    parameters: {
+      type: 'object',
+      properties: {
+        slug: {
+          type: 'string',
+          description: '技能 slug，例如 ui-design-system、dashboard-recharts、design-tokens-kit',
+        },
+      },
+      required: ['slug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_skill_resource',
+    description: '读取指定已启用技能包内的参考文档或资源文件（位于 references/、assets/ 或 scripts/ 目录）',
+    parameters: {
+      type: 'object',
+      properties: {
+        slug: {
+          type: 'string',
+          description: '技能 slug，例如 design-tokens-kit',
+        },
+        path: {
+          type: 'string',
+          description: '技能包内相对路径，例如 references/contrast-guide.md',
+        },
+      },
+      required: ['slug', 'path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'run_skill_script',
+    description: '在受限子进程中运行指定技能包 scripts/ 目录下的可执行脚本（需人工审批确认，超时 20 秒）',
+    parameters: {
+      type: 'object',
+      properties: {
+        slug: {
+          type: 'string',
+          description: '技能 slug，例如 design-tokens-kit',
+        },
+        script: {
+          type: 'string',
+          description: '脚本相对路径，例如 scripts/generate-palette.mjs',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选命令行参数数组（最多 16 项），例如 ["--brand", "#3B82F6", "--mode", "dark"]',
+        },
+        input: {
+          type: 'string',
+          description: '可选传入脚本标准输入（stdin）的文本内容（最大 64KB）',
+        },
+      },
+      required: ['slug', 'script'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_attachment',
+    description:
+      '读取本会话已上传的参考文本/代码附件内容，或查询已上传图片附件的真实可用地址 `/__snap_asset__/...`（只读免审批，文本单次上限 24KB）',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '附件名称或相对路径（对应提示词中列出的附件路径），例如 docs/spec.md、src/App.tsx 或 photo.jpg',
+        },
+        start_line: {
+          type: 'integer',
+          description: '可选起始行号（仅文本附件有效，从 1 开始）',
+        },
+        end_line: {
+          type: 'integer',
+          description: '可选结束行号（仅文本附件有效，包含）',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'import_attachment',
+    description:
+      '将本会话用户上传的文本/代码附件直接导入到虚拟工作区指定路径（免逐字重写，省 Token），或为已上传图片生成引用真实 `/__snap_asset__/...` 地址的源码模块',
+    parameters: {
+      type: 'object',
+      properties: {
+        attachment_path: {
+          type: 'string',
+          description: '用户已上传附件的名称或相对路径，例如 src/data.json 或 photo.jpg',
+        },
+        target_path: {
+          type: 'string',
+          description:
+            '可选写入工作区的目标路径；文本附件默认沿用原相对路径；图片附件若传入 .ts/.js 路径则自动生成导出真实图片 URL 的模块',
+        },
+      },
+      required: ['attachment_path'],
+      additionalProperties: false,
+    },
+  },
+];
+
+export function getToolSource(toolName: string): AgentToolSource {
+  if (
+    toolName === 'load_skill' ||
+    toolName === 'read_skill_resource' ||
+    toolName === 'run_skill_script'
+  ) {
+    return 'skill';
+  }
+  if (toolName.startsWith('mcp__')) {
+    return 'mcp';
+  }
+  if (toolName.startsWith('plugin__')) {
+    return 'plugin';
+  }
+  return 'builtin';
+}
+
+function truncatePreview(text: string, maxLen: number): string {
+  if (text.length <= maxLen) {
+    return text;
+  }
+  return `${text.slice(0, maxLen)}…`;
+}
+
+/**
+ * 裁剪持久化与 SSE 展示用的工具参数预览：content/replace 裁剪至 180 字符并附带 contentLength。
+ */
+export function sanitizeArgsPreview(
+  _toolName: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const preview: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args ?? {})) {
+    if (key === 'content' && typeof value === 'string') {
+      preview.content = truncatePreview(value, 180);
+      preview.contentLength = value.length;
+    } else if (key === 'replace' && typeof value === 'string') {
+      preview.replace = truncatePreview(value, 180);
+      preview.contentLength = value.length;
+    } else if (key === 'search' && typeof value === 'string') {
+      preview.search = truncatePreview(value, 180);
+    } else if (typeof value === 'string') {
+      preview[key] = truncatePreview(value, 240);
+    } else if (
+      typeof value === 'number' ||
+      typeof value === 'boolean' ||
+      value === null
+    ) {
+      preview[key] = value;
+    } else if (value !== undefined) {
+      try {
+        const serialized = JSON.stringify(value);
+        preview[key] = serialized.length > 240 ? `${serialized.slice(0, 240)}…` : value;
+      } catch {
+        preview[key] = String(value);
+      }
+    }
+  }
+  return preview;
+}
+
+export interface AgentToolExecutionContext {
+  db: DatabaseSync;
+  workspace: VirtualWorkspace;
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  availableSkillSlugs?: string[];
+  attachments?: LLMAttachmentTextFile[];
+  imageAttachments?: LLMSessionImageAsset[];
+  signal?: AbortSignal;
+}
+
+export interface AgentToolExecutionResult {
+  ok: boolean;
+  toolName: string;
+  toolSource: AgentToolSource;
+  summary: string;
+  llmOutput: string;
+  durationMs: number;
+  fileEvent?: {
+    path: string;
+    action: 'upsert' | 'delete';
+    content?: string;
+  };
+  verifyResult?: VerifyBuildResult;
+  loadedSkillSlug?: string;
+}
+
+function asString(val: unknown): string {
+  return typeof val === 'string' ? val : '';
+}
+
+function asOptionalInt(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return Math.floor(val);
+  }
+  if (typeof val === 'string' && val.trim() && /^\d+$/.test(val.trim())) {
+    return Number(val.trim());
+  }
+  return undefined;
+}
+
+export async function executeAgentTool(
+  call: LLMToolCall,
+  ctx: AgentToolExecutionContext,
+): Promise<AgentToolExecutionResult> {
+  const start = Date.now();
+  const toolSource = getToolSource(call.name);
+  const args = call.arguments ?? {};
+
+  try {
+    switch (call.name) {
+      case 'list_files': {
+        const dir = asString(args.dir).trim() || undefined;
+        const files = ctx.workspace.listFiles(dir);
+        const lines = files.map(
+          (f) => `- ${f.path} (${f.lineCount} 行, ${f.sizeBytes} B)`,
+        );
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `列出工作区文件（共 ${files.length} 个）`,
+          llmOutput:
+            files.length > 0
+              ? `工作区文件列表（共 ${files.length} 个）：\n${lines.join('\n')}`
+              : '当前工作区为空（0 个文件）。',
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'read_file': {
+        const targetPath = asString(args.path);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        const startLine = asOptionalInt(args.start_line ?? args.startLine);
+        const endLine = asOptionalInt(args.end_line ?? args.endLine);
+        const readRes = ctx.workspace.readFile(targetPath, startLine, endLine);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `读取 ${readRes.path}（第 ${readRes.startLine}-${readRes.endLine}/${readRes.totalLines} 行）`,
+          llmOutput: `File: ${readRes.path} (Lines ${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines})\n${readRes.content}`,
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'search_files': {
+        const query = asString(args.query);
+        const pathPrefix = asString(args.path_prefix ?? args.pathPrefix).trim() || undefined;
+        const isRegex = Boolean(args.is_regex ?? args.isRegex);
+        const matches = ctx.workspace.searchFiles(query, pathPrefix, isRegex);
+        const formatted = matches.map((m) => `${m.path}:${m.line}: ${m.text}`).join('\n');
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `搜索「${truncatePreview(query, 30)}」命中 ${matches.length} 处`,
+          llmOutput:
+            matches.length > 0
+              ? `共命中 ${matches.length} 处：\n${formatted}`
+              : `未在工作区中找到与 "${query}" 匹配的内容。`,
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'write_file': {
+        const targetPath = asString(args.path);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        if (typeof args.content !== 'string') {
+          throw new Error('缺少必填参数 content（必须为字符串）');
+        }
+        const cleanedContent = /^\s*```/.test(args.content)
+          ? cleanParsedFileContent(args.content)
+          : args.content;
+        const writeRes = ctx.workspace.writeFile(targetPath, cleanedContent);
+        const actionLabel = writeRes.action === 'created' ? '创建' : '更新';
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `${actionLabel} ${writeRes.path}（${writeRes.lineCount} 行）`,
+          llmOutput: `已${actionLabel}文件 ${writeRes.path}（${writeRes.lineCount} 行，${writeRes.sizeBytes} 字节）。`,
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: writeRes.path,
+            action: 'upsert',
+            content: cleanedContent,
+          },
+        };
+      }
+
+      case 'patch_file': {
+        const targetPath = asString(args.path);
+        const search = asString(args.search);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        if (typeof args.replace !== 'string') {
+          throw new Error('缺少必填参数 replace（必须为字符串）');
+        }
+        const patchRes = ctx.workspace.patchFile(targetPath, search, args.replace);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `局部修补 ${patchRes.path}（第 ${patchRes.matchedLine} 行附近）`,
+          llmOutput: `已成功局部修改 ${patchRes.path}（匹配起始第 ${patchRes.matchedLine} 行，当前共 ${patchRes.lineCount} 行）。`,
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: patchRes.path,
+            action: 'upsert',
+            content: patchRes.newContent,
+          },
+        };
+      }
+
+      case 'delete_file': {
+        const targetPath = asString(args.path);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        const delRes = ctx.workspace.deleteFile(targetPath);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: delRes.deleted ? `删除 ${delRes.path}` : `文件 ${delRes.path} 本就不存在`,
+          llmOutput: delRes.deleted
+            ? `已删除文件 ${delRes.path}。`
+            : `文件 ${delRes.path} 不在当前工作区中，无需删除。`,
+          durationMs: Date.now() - start,
+          fileEvent: delRes.deleted
+            ? {
+                path: delRes.path,
+                action: 'delete',
+              }
+            : undefined,
+        };
+      }
+
+      case 'verify_build': {
+        const entryFile = asString(args.entry_file ?? args.entryFile).trim() || undefined;
+        const result = await verifyBuild({
+          files: ctx.workspace.getFileMap(),
+          frontendStack: ctx.frontendStack,
+          backendStack: ctx.backendStack,
+          entryFile,
+        });
+
+        const summary = result.ok
+          ? `编译预检通过（入口：${result.entryFile}，${result.durationMs}ms）`
+          : `编译预检发现 ${result.errors.length} 处错误（${result.durationMs}ms）`;
+
+        const llmOutput = result.ok
+          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${
+              result.warnings.length > 0
+                ? `\n警告：\n${result.warnings.map((w) => `- ${w}`).join('\n')}`
+                : ''
+            }`
+          : `verify_build 失败，共 ${result.errors.length} 处错误，请立刻定位修复后重新调用 verify_build：\n${result.errors
+              .slice(0, 12)
+              .map((e, i) => `${i + 1}. ${e}`)
+              .join('\n')}`;
+
+        return {
+          ok: result.ok,
+          toolName: call.name,
+          toolSource,
+          summary,
+          llmOutput,
+          durationMs: result.durationMs,
+          verifyResult: result,
+        };
+      }
+
+      case 'load_skill': {
+        const slug = asString(args.slug).trim().toLowerCase();
+        if (!slug) {
+          throw new Error('缺少必填参数 slug');
+        }
+        const skill = loadEnabledSkillBySlug(ctx.db, slug);
+        if (!skill) {
+          const hint =
+            ctx.availableSkillSlugs && ctx.availableSkillSlugs.length > 0
+              ? `当前可用技能 slug：${ctx.availableSkillSlugs.join(', ')}`
+              : '当前无其他可加载的已启用技能';
+          return {
+            ok: false,
+            toolName: call.name,
+            toolSource,
+            summary: `未找到可用技能：${slug}`,
+            llmOutput: `未找到或已停用技能 "${slug}"。${hint}`,
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const bundledFiles = skill.files ?? [];
+        const bundleSection =
+          bundledFiles.length > 0
+            ? `\n\n## 技能包附属文件\n${bundledFiles
+                .map((f) => `- [${f.kind}] ${f.path} (${f.sizeBytes} B)`)
+                .join('\n')}\n（可使用 read_skill_resource 读取文档/资源，使用 run_skill_script 运行 scripts/ 下脚本）`
+            : '';
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `加载技能「${skill.name}」(${skill.slug})`,
+          llmOutput: `# 已加载技能：${skill.name} (${skill.slug})\n\n${skill.contentMd}${bundleSection}`,
+          durationMs: Date.now() - start,
+          loadedSkillSlug: skill.slug,
+        };
+      }
+
+      case 'read_skill_resource': {
+        const slug = asString(args.slug).trim().toLowerCase();
+        const relPath = asString(args.path).trim();
+        if (!slug) {
+          throw new Error('缺少必填参数 slug');
+        }
+        if (!relPath) {
+          throw new Error('缺少必填参数 path');
+        }
+        const skill = loadEnabledSkillBySlug(ctx.db, slug);
+        if (!skill) {
+          return {
+            ok: false,
+            toolName: call.name,
+            toolSource,
+            summary: `技能不可用：${slug}`,
+            llmOutput: `未找到或已停用技能 "${slug}"，无法读取附属资源。`,
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const file = readSkillBundleFile(ctx.db, { slug }, relPath);
+        const maxChars = 24 * 1024;
+        const body =
+          file.content.length > maxChars
+            ? `${file.content.slice(0, maxChars)}\n...[资源内容超过 24KB 已截断]...`
+            : file.content;
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `读取技能资源 ${slug}/${file.path}（${file.sizeBytes} B）`,
+          llmOutput: `# 技能资源：${slug}/${file.path} (${file.kind})\n\n${body}`,
+          durationMs: Date.now() - start,
+          loadedSkillSlug: skill.slug,
+        };
+      }
+
+      case 'run_skill_script': {
+        const slug = asString(args.slug).trim().toLowerCase();
+        const script = asString(args.script).trim();
+        if (!slug) {
+          throw new Error('缺少必填参数 slug');
+        }
+        if (!script) {
+          throw new Error('缺少必填参数 script');
+        }
+        const inputStr = typeof args.input === 'string' ? args.input : undefined;
+        const runRes = await runSkillScript({
+          db: ctx.db,
+          slug,
+          script,
+          args: args.args,
+          input: inputStr,
+          signal: ctx.signal,
+        });
+
+        return {
+          ok: runRes.ok,
+          toolName: call.name,
+          toolSource,
+          summary: runRes.ok
+            ? `运行技能脚本 ${slug}/${script} 成功（${runRes.durationMs}ms）`
+            : `运行技能脚本 ${slug}/${script} 失败（exit=${runRes.exitCode ?? 'null'}）`,
+          llmOutput: runRes.output,
+          durationMs: runRes.durationMs,
+          loadedSkillSlug: slug,
+        };
+      }
+
+      case 'read_attachment': {
+        const rawTarget = asString(args.path).trim();
+        if (!rawTarget) {
+          throw new Error('缺少必填参数 path');
+        }
+        const normalizedTarget = rawTarget
+          .replace(/\\/g, '/')
+          .replace(/^\.\/+/, '')
+          .replace(/^\/+/, '');
+        const lowerTarget = normalizedTarget.toLowerCase();
+        const targetBase = lowerTarget.slice(lowerTarget.lastIndexOf('/') + 1);
+
+        const textList = ctx.attachments ?? [];
+        const imageList = ctx.imageAttachments ?? [];
+
+        const findImageMatch = (): LLMSessionImageAsset | undefined => {
+          const exact =
+            imageList.find((img) => img.relativePath === normalizedTarget || img.name === normalizedTarget) ??
+            imageList.find(
+              (img) =>
+                img.relativePath.toLowerCase() === lowerTarget ||
+                img.name.toLowerCase() === lowerTarget ||
+                img.name.toLowerCase() === targetBase,
+            );
+          if (exact) return exact;
+          // 若模型尝试按猜测文件名（如 assets/photo.jpg）读取图片而本会话恰好仅上传 1 张图片，直接返回该真实图片素材
+          if (imageList.length === 1 && /\.(png|jpe?g|gif|webp)$/i.test(targetBase)) {
+            return imageList[0];
+          }
+          return undefined;
+        };
+
+        const findTextMatch = (): LLMAttachmentTextFile | undefined => {
+          const exact =
+            textList.find((a) => a.relativePath === normalizedTarget) ??
+            textList.find((a) => a.relativePath.toLowerCase() === lowerTarget);
+          if (exact) return exact;
+          const byName = textList.filter(
+            (a) => a.name.toLowerCase() === lowerTarget || a.name.toLowerCase() === targetBase,
+          );
+          return byName.length === 1 ? byName[0] : undefined;
+        };
+
+        // 先匹配图片素材：直接返回真实可嵌入页面的 /__snap_asset__/... 地址，彻底避免二进制报错
+        const matchedImage = findImageMatch();
+        if (matchedImage) {
+          const dims =
+            matchedImage.width && matchedImage.height
+              ? `${matchedImage.width}x${matchedImage.height}, `
+              : '';
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `获取真实图片素材引用 ${matchedImage.name}`,
+            llmOutput: [
+              `Image Attachment: ${matchedImage.relativePath} (${matchedImage.mimeType}, ${dims}${matchedImage.sizeBytes} B)`,
+              `Usable Asset URL: ${matchedImage.assetUrl}`,
+              '说明：该图片已保存在本地资源服务中，无需读取二进制文本。请直接将上述 Usable Asset URL 写入 `<img src="..." />` 或导出为前端常量（如 `export const photoUrl = "..."`），实时预览、公开分享链接与导出 ZIP 均会自动显示真实原图。严禁手绘 SVG 或编造本地文件路径替代！',
+            ].join('\n'),
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const found = findTextMatch();
+        if (!found) {
+          const availableParts: string[] = [];
+          if (imageList.length > 0) {
+            availableParts.push(
+              `图片素材（直接用于 <img src="...">）：${imageList
+                .slice(0, 15)
+                .map((i) => `${i.name} -> ${i.assetUrl}`)
+                .join('；')}`,
+            );
+          }
+          if (textList.length > 0) {
+            availableParts.push(
+              `文本/代码附件：${textList
+                .slice(0, 30)
+                .map((a) => a.relativePath)
+                .join(', ')}`,
+            );
+          }
+          if (availableParts.length === 0) {
+            return {
+              ok: false,
+              toolName: call.name,
+              toolSource,
+              summary: '读取附件失败：当前会话尚未上传任何附件',
+              llmOutput: '当前会话中尚未上传任何图片或文本附件。',
+              durationMs: Date.now() - start,
+            };
+          }
+          return {
+            ok: false,
+            toolName: call.name,
+            toolSource,
+            summary: `未找到附件：${truncatePreview(normalizedTarget, 40)}`,
+            llmOutput: `未找到附件 "${normalizedTarget}"。当前会话可用附件：\n${availableParts.join('\n')}`,
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const startLine = asOptionalInt(args.start_line ?? args.startLine);
+        const endLine = asOptionalInt(args.end_line ?? args.endLine);
+        const lines = found.content ? found.content.split(/\r?\n/) : [];
+        const totalLines = lines.length;
+        const clampedStart = Math.max(1, Math.min(totalLines || 1, startLine ?? 1));
+        const clampedEnd = Math.max(
+          clampedStart,
+          Math.min(totalLines || 1, endLine ?? (totalLines || 1)),
+        );
+        const slicedText = totalLines > 0 ? lines.slice(clampedStart - 1, clampedEnd).join('\n') : '';
+
+        const MAX_ATTACHMENT_READ_BYTES = 24 * 1024;
+        const buf = Buffer.from(slicedText, 'utf8');
+        const body =
+          buf.byteLength > MAX_ATTACHMENT_READ_BYTES
+            ? `${buf.subarray(0, MAX_ATTACHMENT_READ_BYTES).toString('utf8')}\n...[附件内容超过 24KB 上限已截断，请通过 start_line / end_line 分段读取]...`
+            : slicedText;
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `读取附件 ${found.relativePath}（第 ${clampedStart}-${clampedEnd}/${totalLines} 行）`,
+          llmOutput: `Attachment: ${found.relativePath} (Lines ${clampedStart}-${clampedEnd} of ${totalLines}, ${found.sizeBytes} B)\n${body}`,
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'import_attachment': {
+        const rawSource = asString(args.attachment_path ?? args.path).trim();
+        const rawTarget = asString(args.target_path ?? args.targetPath).trim();
+        if (!rawSource) {
+          throw new Error('缺少必填参数 attachment_path');
+        }
+        const normalizedSource = rawSource
+          .replace(/\\/g, '/')
+          .replace(/^\.\/+/, '')
+          .replace(/^\/+/, '');
+        const lowerSource = normalizedSource.toLowerCase();
+        const sourceBase = lowerSource.slice(lowerSource.lastIndexOf('/') + 1);
+
+        const textList = ctx.attachments ?? [];
+        const imageList = ctx.imageAttachments ?? [];
+
+        const matchedImage =
+          imageList.find((i) => i.relativePath === normalizedSource || i.name === normalizedSource) ??
+          imageList.find(
+            (i) =>
+              i.relativePath.toLowerCase() === lowerSource ||
+              i.name.toLowerCase() === lowerSource ||
+              i.name.toLowerCase() === sourceBase,
+          ) ??
+          (imageList.length === 1 && /\.(png|jpe?g|gif|webp)$/i.test(sourceBase)
+            ? imageList[0]
+            : undefined);
+
+        if (matchedImage) {
+          if (rawTarget && /\.(ts|tsx|js|jsx|mjs)$/i.test(rawTarget)) {
+            const moduleCode = `// 自动关联用户上传的真实图片素材：${matchedImage.name}\nexport const assetUrl = ${JSON.stringify(matchedImage.assetUrl)};\nexport default assetUrl;\n`;
+            const res = ctx.workspace.writeFile(rawTarget, moduleCode);
+            return {
+              ok: true,
+              toolName: call.name,
+              toolSource,
+              summary: `导入图片引用模块 ${res.path}`,
+              llmOutput: `已将真实图片素材「${matchedImage.name}」的引用地址写入 ${res.path}（导出默认常量与 assetUrl = ${JSON.stringify(matchedImage.assetUrl)}），请在组件中 import 后直接传给 <img src={...} />。`,
+              durationMs: Date.now() - start,
+              fileEvent: {
+                path: res.path,
+                action: 'upsert',
+                content: moduleCode,
+              },
+            };
+          }
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `图片素材就绪 ${matchedImage.name}`,
+            llmOutput: `图片「${matchedImage.name}」已托管就绪，请直接在页面中使用地址：${matchedImage.assetUrl}（例如 <img src="${matchedImage.assetUrl}" alt="${matchedImage.name}" />）。如需生成 TS 引用模块，可将 target_path 指定为例如 src/assets/photo.ts。`,
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const matchedText =
+          textList.find((a) => a.relativePath === normalizedSource) ??
+          textList.find((a) => a.relativePath.toLowerCase() === lowerSource) ??
+          (() => {
+            const byName = textList.filter(
+              (a) => a.name.toLowerCase() === lowerSource || a.name.toLowerCase() === sourceBase,
+            );
+            return byName.length === 1 ? byName[0] : undefined;
+          })();
+
+        if (!matchedText) {
+          return {
+            ok: false,
+            toolName: call.name,
+            toolSource,
+            summary: `未找到待导入附件：${truncatePreview(normalizedSource, 40)}`,
+            llmOutput: `未找到附件 "${normalizedSource}"。请确认附件路径与提示词清单一致。`,
+            durationMs: Date.now() - start,
+          };
+        }
+
+        const destPath = rawTarget || matchedText.relativePath;
+        const res = ctx.workspace.writeFile(destPath, matchedText.content);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `导入附件至 ${res.path}（${res.lineCount} 行）`,
+          llmOutput: `已将附件 "${matchedText.relativePath}" 直接写入工作区 ${res.path}（${res.lineCount} 行，${res.sizeBytes} B）。`,
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: res.path,
+            action: 'upsert',
+            content: matchedText.content,
+          },
+        };
+      }
+
+      default: {
+        return {
+          ok: false,
+          toolName: call.name,
+          toolSource,
+          summary: `未知工具：${call.name}`,
+          llmOutput: `错误：未知的工具名 "${call.name}"。可用工具仅包含：${AGENT_TOOLS.map((t) => t.name).join(', ')}`,
+          durationMs: Date.now() - start,
+        };
+      }
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      toolName: call.name,
+      toolSource,
+      summary: `执行 ${call.name} 失败：${truncatePreview(message, 80)}`,
+      llmOutput: `工具 ${call.name} 执行失败：${message}`,
+      durationMs: Date.now() - start,
+    };
+  }
+}

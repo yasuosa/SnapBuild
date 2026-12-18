@@ -1,0 +1,35 @@
+# SnapBuild
+
+SnapBuild 是对标 v0.dev 并融合 Claude Code / Codex Agent Harness 交互范式的对话式代码生成与在线实时预览工作台，支持多目标语言栈生成、离线隔离沙箱实时渲染、多步工具调用与编译自愈、Skill 脚本包上传与审批执行、MCP 工具连接、插件化功能市场以及公开链接分享复刻。
+
+## 核心能力（M1 + M2.1 + M2.2 + M2.3 + M3）
+
+- **C 端用户账号体系、邮箱验证、找回密码与 OAuth 2.0**：默认开启工作台强制登录（`/s/:slug` 公开分享阅览与 `/admin` 管理后台独立免登录），支持邮箱/用户名 + `scrypt` 密码登录、6 位域分离邮箱验证码注册与找回密码（重置密码全量吊销旧设备会话）、以及标准 GitHub / Google OAuth 2.0（含 Google PKCE `S256`、`sb_oauth_state` 防重放与安全同邮箱关联）；内置 `nodemailer` 真实 SMTP 与本机直连 `local_preview` 安全降级模式。
+- **个人中心资料页（`/profile`）与无损资产认领**：支持上传位图头像（魔数校验严禁 SVG，受控读取附 `nosniff` 与 `sandbox` CSP）、昵称/用户名/简介编辑、未验邮箱补发验证、修改或首设本地密码、多端活跃设备查看与踢出、GitHub/Google 绑定与末路防锁死解绑，以及自动迁移当前浏览器匿名会话/分享/附件与受控认领 M1 遗留未归属作品。
+- **实时流式工具调用与逐文件代码直播**：Agent 并行调用 `write_file`、`patch_file`、`load_skill` 等工具时实时增量解析并推送路径、行数进度与逐行源码直播，彻底消除多文件生成轮次的静默等待盲区。
+- **多模态图片、整个文件夹与批量附件上传**：首页与对话输入框均支持 `Ctrl+V` 粘贴截图、拖拽文件或整个目录（自动忽略 `node_modules/`、`.git/`、`dist/` 等无关目录）以及按钮批量选取；服务端强制图片魔数校验（PNG/JPEG/GIF/WebP，严禁 SVG）、受控图片读取与归属隔离，并通过 128 位 `HMAC` 签名虚拟素材路径（`/__snap_asset__/...`）打通隔离预览沙箱、公开分享与离线 ZIP 导出；原生对接 OpenAI 兼容 / Claude / Gemini 视觉接口（非视觉模型遇 400 自动剥离降级并短期缓存），支持同会话跨轮次附件挂载、目录清单读取与一键导入工作区。
+- **Agent Harness 多步工具调用与自愈**：内存虚拟工作区配合 12 个内置工具（`list_files`、`read_file`、`search_files`、`write_file`、`patch_file`、`delete_file`、`verify_build`、`load_skill`、`read_skill_resource`、`run_skill_script`、`read_attachment`、`import_attachment`），服务端原生 `esbuild` 毫秒预检与自动修复；遇不支持 Function Calling 的模型自动降级快速流式模式。
+- **Skill Bundle 2.0（含脚本与 `.zip` 上传）**：内置 6 个规范技能包（含带可执行脚本与参考文档的 `design-tokens-kit`），支持用户直接上传 `.zip` 技能压缩包、在线编辑自定义脚本与参考文件，并在执行脚本前通过对话流内联审批卡安全确认。
+- **MCP 客户端连接器与统一人工审批流**：基于官方 `@modelcontextprotocol/sdk` 支持 `Streamable HTTP`、`SSE` 与受控 `STDIO` 连接器，内置命名空间防冲突、SSRF 与危险环境变量防护，按 `always` / `write_only` / `never` 策略触发内联审批确认卡（允许一次、本会话信任或拒绝并回喂理由）。
+- **插件化功能市场（支持第三方 JS 代码插件）**：统一聚合 AI 模型、MCP 连接器、Skill 技能、工具插件与场景模板，支持内置离线市场与远程 JSON Registry；第三方 `.mjs` 代码插件安装/上传须经显式安全确认并校验 SHA-256，运行于独立受限 Node 子进程并通过最小白名单环境变量隔离。
+- **独立 `/admin` 后台管理与运维控制台**：与主工作台彻底隔离并按需懒加载，内置 6 大运维模块：运营概览与 7 日趋势、分享审核与免密隔离沙箱预览、**C 端用户管理（分页搜索、封禁即时踢出并透传封禁提示、强制下线、角色调整）**、插件 Worker 重启与 MCP 一键测活、复用 `AgentTraceTimeline` 的运行轨迹回放与操作审计日志、热生效站点配置（全站公告栏、强制登录/开放注册/注册验码开关、SMTP 加密配置与一键测信、GitHub/Google OAuth 加密热配置、`allowPublicShares`、`allowStdioMcp`、`maxAgentSteps`、单 IP 生成限流）以及 SQLite `VACUUM INTO` 在线热备份与安全下载。
+- **离线 `esbuild-wasm` 隔离预览沙箱与多语言栈**：前端支持 `React TS` / `React JS` / `Vue 3 TS` / `HTML`，后端支持 `Node TS (Hono)` / `Python (FastAPI)` / `Go (Gin)`；`esbuild.wasm`、`vendor.js` 与 `@tailwindcss/browser` 全量离线托管，严禁 `allow-same-origin`。
+- **作品链接分享 `/s/:slug` 与一键复刻**：支持不可变快照发布、版本漂移一键同步不换短链、OpenGraph 社交元标签、密码锁与防爆破限流、源码裁剪控制、浏览/复刻统计与一键复刻到工作台。
+
+## 快速启动
+
+环境要求：Node.js 24+、npm 10+。
+
+```bash
+# 1. 安装全部工作区依赖
+npm install
+
+# 2. 开发模式启动（后端 127.0.0.1:3001 + 前端 127.0.0.1:5173，首次自动构建离线沙箱底座）
+npm run dev
+
+# 3. 生产单进程构建与启动（访问 http://127.0.0.1:3001）
+npm run build
+npm run start
+```
+
+可选环境变量见 [.env.example](./.env.example)，本地配置请写入 `.env.local`（已被 `.gitignore` 排除，切勿提交真实 API Key）。

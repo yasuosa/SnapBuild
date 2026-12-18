@@ -1,0 +1,1859 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Archive,
+  Check,
+  CheckCircle2,
+  Copy,
+  Database,
+  Download,
+  Eye,
+  EyeOff,
+  Globe,
+  Info,
+  KeyRound,
+  Loader2,
+  Mail,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Send,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type {
+  AdminAuthIntegrationsResponse,
+  AdminBackupItem,
+  AdminOAuthProviderConfigView,
+  AdminSmtpConfigView,
+  AdminTestSmtpResponse,
+  AdminUpdateAuthIntegrationsRequest,
+  AuthConfigSource,
+  OAuthProviderId,
+  SiteOpsConfig,
+} from '@snapbuild/shared';
+import { api, ApiClientError } from '../../lib/api';
+import { formatBytes } from '../../lib/attachmentFiles';
+import { cn } from '../../lib/cn';
+import { toast } from '../../stores/useToastStore';
+import { formatDateTime, formatDurationMs } from './adminFormat';
+
+interface AdminSettingsPanelProps {
+  onUnauthorized: () => void;
+}
+
+const DEFAULT_CONFIG: SiteOpsConfig = {
+  announcement: {
+    enabled: false,
+    text: '',
+    type: 'info',
+  },
+  allowPublicShares: true,
+  allowStdioMcp: true,
+  maxAgentSteps: 10,
+  generateRateLimitPerMin: 0,
+  requireLogin: true,
+  allowUserRegistration: true,
+  requireEmailVerification: true,
+};
+
+interface SmtpDraft {
+  enabled: boolean;
+  host: string;
+  port: string;
+  secure: boolean;
+  username: string;
+  password: string;
+  clearPassword: boolean;
+  fromEmail: string;
+  fromName: string;
+}
+
+interface OAuthProviderDraft {
+  enabled: boolean;
+  clientId: string;
+  clientSecret: string;
+  clearClientSecret: boolean;
+}
+
+interface OAuthSectionDraft {
+  publicBaseUrl: string;
+  github: OAuthProviderDraft;
+  google: OAuthProviderDraft;
+}
+
+const DEFAULT_SMTP_VIEW: AdminSmtpConfigView = {
+  enabled: false,
+  effectiveMode: 'local_preview',
+  source: 'none',
+  host: '',
+  port: 465,
+  secure: true,
+  username: '',
+  fromEmail: '',
+  fromName: 'SnapBuild',
+  hasPassword: false,
+  maskedPassword: '',
+};
+
+const DEFAULT_OAUTH_VIEW: Record<OAuthProviderId, AdminOAuthProviderConfigView> = {
+  github: {
+    provider: 'github',
+    enabled: false,
+    effectiveEnabled: false,
+    source: 'none',
+    clientId: '',
+    hasClientSecret: false,
+    maskedClientSecret: '',
+    callbackPath: '/api/auth/oauth/github/callback',
+  },
+  google: {
+    provider: 'google',
+    enabled: false,
+    effectiveEnabled: false,
+    source: 'none',
+    clientId: '',
+    hasClientSecret: false,
+    maskedClientSecret: '',
+    callbackPath: '/api/auth/oauth/google/callback',
+  },
+};
+
+function isAdminUnauthorized(err: unknown): boolean {
+  return (
+    err instanceof ApiClientError &&
+    (err.status === 401 || err.code === 'ADMIN_UNAUTHORIZED')
+  );
+}
+
+function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    ...raw,
+    announcement: {
+      ...DEFAULT_CONFIG.announcement,
+      ...(raw?.announcement ?? {}),
+    },
+  };
+}
+
+function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
+  return (
+    a.announcement.enabled === b.announcement.enabled &&
+    a.announcement.text === b.announcement.text &&
+    a.announcement.type === b.announcement.type &&
+    a.allowPublicShares === b.allowPublicShares &&
+    a.allowStdioMcp === b.allowStdioMcp &&
+    a.maxAgentSteps === b.maxAgentSteps &&
+    a.generateRateLimitPerMin === b.generateRateLimitPerMin &&
+    a.requireLogin === b.requireLogin &&
+    a.allowUserRegistration === b.allowUserRegistration &&
+    a.requireEmailVerification === b.requireEmailVerification
+  );
+}
+
+function smtpViewToDraft(view: AdminSmtpConfigView): SmtpDraft {
+  return {
+    enabled: view.enabled,
+    host: view.host ?? '',
+    port: String(view.port || 465),
+    secure: view.secure,
+    username: view.username ?? '',
+    password: '',
+    clearPassword: false,
+    fromEmail: view.fromEmail ?? '',
+    fromName: view.fromName ?? '',
+  };
+}
+
+function oauthViewsToDraft(res: AdminAuthIntegrationsResponse): OAuthSectionDraft {
+  return {
+    publicBaseUrl: res.publicBaseUrl ?? '',
+    github: {
+      enabled: res.oauth.github.enabled,
+      clientId: res.oauth.github.clientId ?? '',
+      clientSecret: '',
+      clearClientSecret: false,
+    },
+    google: {
+      enabled: res.oauth.google.enabled,
+      clientId: res.oauth.google.clientId ?? '',
+      clientSecret: '',
+      clearClientSecret: false,
+    },
+  };
+}
+
+function isSmtpDirty(saved: AdminSmtpConfigView, draft: SmtpDraft): boolean {
+  return (
+    saved.enabled !== draft.enabled ||
+    (saved.host ?? '') !== draft.host.trim() ||
+    String(saved.port || 465) !== draft.port.trim() ||
+    saved.secure !== draft.secure ||
+    (saved.username ?? '') !== draft.username.trim() ||
+    (saved.fromEmail ?? '') !== draft.fromEmail.trim() ||
+    (saved.fromName ?? '') !== draft.fromName.trim() ||
+    draft.password.length > 0 ||
+    draft.clearPassword
+  );
+}
+
+function isOAuthProviderDirty(
+  saved: AdminOAuthProviderConfigView,
+  draft: OAuthProviderDraft,
+): boolean {
+  return (
+    saved.enabled !== draft.enabled ||
+    (saved.clientId ?? '') !== draft.clientId.trim() ||
+    draft.clientSecret.length > 0 ||
+    draft.clearClientSecret
+  );
+}
+
+function isOAuthSectionDirty(
+  saved: AdminAuthIntegrationsResponse,
+  draft: OAuthSectionDraft,
+): boolean {
+  return (
+    (saved.publicBaseUrl ?? '') !== draft.publicBaseUrl.trim() ||
+    isOAuthProviderDirty(saved.oauth.github, draft.github) ||
+    isOAuthProviderDirty(saved.oauth.google, draft.google)
+  );
+}
+
+function parseSmtpPort(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 465;
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return null;
+  return num;
+}
+
+function buildSmtpPayload(
+  draft: SmtpDraft,
+  port: number,
+): NonNullable<AdminUpdateAuthIntegrationsRequest['smtp']> {
+  const payload: NonNullable<AdminUpdateAuthIntegrationsRequest['smtp']> = {
+    enabled: draft.enabled,
+    host: draft.host.trim(),
+    port,
+    secure: draft.secure,
+    username: draft.username.trim(),
+    fromEmail: draft.fromEmail.trim(),
+    fromName: draft.fromName.trim(),
+  };
+  if (draft.clearPassword) {
+    payload.clearPassword = true;
+  } else if (draft.password.length > 0) {
+    payload.password = draft.password;
+  }
+  return payload;
+}
+
+function buildOAuthProviderPayload(
+  draft: OAuthProviderDraft,
+): NonNullable<NonNullable<AdminUpdateAuthIntegrationsRequest['oauth']>['github']> {
+  const payload: NonNullable<NonNullable<AdminUpdateAuthIntegrationsRequest['oauth']>['github']> = {
+    enabled: draft.enabled,
+    clientId: draft.clientId.trim(),
+  };
+  if (draft.clearClientSecret) {
+    payload.clearClientSecret = true;
+  } else if (draft.clientSecret.length > 0) {
+    payload.clientSecret = draft.clientSecret;
+  }
+  return payload;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 降级到 execCommand 兼容非 HTTPS 本机地址
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  textarea.remove();
+  return ok;
+}
+
+function SwitchToggle({
+  checked,
+  onToggle,
+  disabled,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onToggle: () => void;
+  disabled?: boolean;
+  ariaLabel?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={onToggle}
+      className={cn(
+        'relative h-5.5 w-10 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
+        checked ? 'bg-[var(--action-primary-bg)]' : 'bg-[var(--border-strong)]',
+      )}
+    >
+      <span
+        className={cn(
+          'absolute top-0.5 left-0.5 h-4.5 w-4.5 rounded-full transition-transform',
+          checked ? 'translate-x-4.5 bg-[var(--action-primary-fg)]' : 'bg-white',
+        )}
+      />
+    </button>
+  );
+}
+
+function SourceBadge({ source }: { source: AuthConfigSource }) {
+  const map: Record<AuthConfigSource, { label: string; cls: string }> = {
+    db: {
+      label: '后台配置',
+      cls: 'border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] text-[var(--accent-focus)]',
+    },
+    env: {
+      label: '环境变量',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    none: {
+      label: '未配置',
+      cls: 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+    },
+  };
+  const cfg = map[source];
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+        cfg.cls,
+      )}
+    >
+      {cfg.label}
+    </span>
+  );
+}
+
+function GitHubIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+    </svg>
+  );
+}
+
+function GoogleIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className={className}>
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.07 7.94-2.86l-3.88-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.96H1.27v3.1A12 12 0 0 0 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.28 14.33A7.2 7.2 0 0 1 4.9 12c0-.81.14-1.6.38-2.33v-3.1H1.27A12 12 0 0 0 0 12c0 1.94.46 3.77 1.27 5.43l4.01-3.1Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.45-3.45C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.57l4.01 3.1c.95-2.85 3.6-4.92 6.72-4.92Z"
+      />
+    </svg>
+  );
+}
+
+export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) {
+  // 卡片 1：运行时运维策略
+  const [savedConfig, setSavedConfig] = useState<SiteOpsConfig>(DEFAULT_CONFIG);
+  const [draft, setDraft] = useState<SiteOpsConfig>(DEFAULT_CONFIG);
+  const [loadingSettings, setLoadingSettings] = useState(true);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // 卡片 2 & 3：认证集成（SMTP + OAuth）
+  const [savedIntegrations, setSavedIntegrations] =
+    useState<AdminAuthIntegrationsResponse | null>(null);
+  const [loadingIntegrations, setLoadingIntegrations] = useState(true);
+  const [integrationsError, setIntegrationsError] = useState<string | null>(null);
+
+  const [smtpDraft, setSmtpDraft] = useState<SmtpDraft>(() => smtpViewToDraft(DEFAULT_SMTP_VIEW));
+  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
+  const [savingSmtp, setSavingSmtp] = useState(false);
+  const [testToEmail, setTestToEmail] = useState('');
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [smtpTestResult, setSmtpTestResult] = useState<{
+    ok: boolean;
+    mode?: AdminTestSmtpResponse['mode'];
+    latencyMs?: number;
+    message: string;
+  } | null>(null);
+
+  const [oauthDraft, setOAuthDraft] = useState<OAuthSectionDraft>({
+    publicBaseUrl: '',
+    github: { enabled: false, clientId: '', clientSecret: '', clearClientSecret: false },
+    google: { enabled: false, clientId: '', clientSecret: '', clearClientSecret: false },
+  });
+  const [showSecretMap, setShowSecretMap] = useState<Record<OAuthProviderId, boolean>>({
+    github: false,
+    google: false,
+  });
+  const [savingOAuth, setSavingOAuth] = useState(false);
+  const [copiedProvider, setCopiedProvider] = useState<OAuthProviderId | null>(null);
+
+  // 卡片 4：SQLite 热备份
+  const [backups, setBackups] = useState<AdminBackupItem[]>([]);
+  const [loadingBackups, setLoadingBackups] = useState(true);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+
+  const loadSettingsAndBackups = useCallback(async () => {
+    setLoadingSettings(true);
+    setLoadingBackups(true);
+    try {
+      const [settingsRes, backupsRes] = await Promise.all([
+        api.getAdminSettings(),
+        api.listAdminBackups(),
+      ]);
+      const normalized = normalizeSiteConfig(settingsRes.config);
+      setSavedConfig(normalized);
+      setDraft(normalized);
+      setBackups(backupsRes.backups);
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('加载站点配置与备份列表失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLoadingSettings(false);
+      setLoadingBackups(false);
+    }
+  }, [onUnauthorized]);
+
+  const loadAuthIntegrations = useCallback(async () => {
+    setLoadingIntegrations(true);
+    setIntegrationsError(null);
+    try {
+      const res = await api.getAdminAuthIntegrations();
+      setSavedIntegrations(res);
+      setSmtpDraft(smtpViewToDraft(res.smtp));
+      setOAuthDraft(oauthViewsToDraft(res));
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      const message = err instanceof Error ? err.message : '加载认证集成配置失败';
+      setIntegrationsError(message);
+      toast.error('加载 SMTP 与 OAuth 集成配置失败', message);
+    } finally {
+      setLoadingIntegrations(false);
+    }
+  }, [onUnauthorized]);
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([loadSettingsAndBackups(), loadAuthIntegrations()]);
+  }, [loadSettingsAndBackups, loadAuthIntegrations]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const isSiteDirty = !configsEqual(savedConfig, draft);
+
+  const currentSmtpView = savedIntegrations?.smtp ?? DEFAULT_SMTP_VIEW;
+  const currentOAuthViews = savedIntegrations?.oauth ?? DEFAULT_OAUTH_VIEW;
+
+  const smtpDirty = useMemo(
+    () => (savedIntegrations ? isSmtpDirty(savedIntegrations.smtp, smtpDraft) : false),
+    [savedIntegrations, smtpDraft],
+  );
+
+  const oauthDirty = useMemo(
+    () => (savedIntegrations ? isOAuthSectionDirty(savedIntegrations, oauthDraft) : false),
+    [savedIntegrations, oauthDraft],
+  );
+
+  const effectiveBaseUrl = useMemo(() => {
+    const raw =
+      oauthDraft.publicBaseUrl.trim() ||
+      savedIntegrations?.publicBaseUrl?.trim() ||
+      (typeof window !== 'undefined' ? window.location.origin : '');
+    return raw.replace(/\/+$/, '');
+  }, [oauthDraft.publicBaseUrl, savedIntegrations?.publicBaseUrl]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingSettings) return;
+    const payload: SiteOpsConfig = {
+      ...draft,
+      announcement: {
+        ...draft.announcement,
+        text: draft.announcement.text.trim(),
+      },
+      maxAgentSteps: Math.min(20, Math.max(4, Math.round(draft.maxAgentSteps))),
+      generateRateLimitPerMin: Math.min(
+        120,
+        Math.max(0, Math.round(draft.generateRateLimitPerMin)),
+      ),
+    };
+
+    setSavingSettings(true);
+    try {
+      const res = await api.updateAdminSettings(payload);
+      const normalized = normalizeSiteConfig(res.config);
+      setSavedConfig(normalized);
+      setDraft(normalized);
+      toast.success('站点配置已保存并立即热生效');
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('保存站点配置失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleSaveSmtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingSmtp) return;
+    const port = parseSmtpPort(smtpDraft.port);
+    if (port === null) {
+      toast.error('SMTP 端口无效', '请输入 1 ~ 65535 之间的整数端口（常用 465 或 587）');
+      return;
+    }
+
+    setSavingSmtp(true);
+    try {
+      const res = await api.updateAdminAuthIntegrations({
+        smtp: buildSmtpPayload(smtpDraft, port),
+      });
+      setSavedIntegrations(res);
+      // 仅重置 SMTP 草稿，避免冲掉管理员在 OAuth 卡片里尚未保存的编辑
+      setSmtpDraft(smtpViewToDraft(res.smtp));
+      setShowSmtpPassword(false);
+      toast.success(
+        'SMTP 发信配置已保存并热生效',
+        res.smtp.effectiveMode === 'smtp'
+          ? '当前已生效为真实 SMTP 发信模式'
+          : '当前处于本机预览模式（未启用或配置未就绪）',
+      );
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('保存 SMTP 配置失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingSmtp(false);
+    }
+  };
+
+  const handleTestSmtp = async () => {
+    if (testingSmtp) return;
+    const targetEmail = testToEmail.trim();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      toast.warning('请先填写有效的测试收件邮箱');
+      return;
+    }
+    const port = parseSmtpPort(smtpDraft.port);
+    if (port === null) {
+      toast.error('SMTP 端口无效', '请输入 1 ~ 65535 之间的整数端口');
+      return;
+    }
+
+    setTestingSmtp(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await api.testAdminSmtp({
+        toEmail: targetEmail,
+        overrides: buildSmtpPayload(smtpDraft, port),
+      });
+      setSmtpTestResult({
+        ok: res.ok,
+        mode: res.mode,
+        latencyMs: res.latencyMs,
+        message: res.message,
+      });
+      if (res.ok) {
+        toast.success('测试邮件发送成功', `${res.message}（耗时 ${formatDurationMs(res.latencyMs)}）`);
+      } else {
+        toast.error('测试邮件发送失败', res.message);
+      }
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      const message = err instanceof Error ? err.message : '测试发信请求失败';
+      setSmtpTestResult({ ok: false, message });
+      toast.error('测试发信失败', message);
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
+  const handleSaveOAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingOAuth) return;
+
+    setSavingOAuth(true);
+    try {
+      const res = await api.updateAdminAuthIntegrations({
+        publicBaseUrl: oauthDraft.publicBaseUrl.trim(),
+        oauth: {
+          github: buildOAuthProviderPayload(oauthDraft.github),
+          google: buildOAuthProviderPayload(oauthDraft.google),
+        },
+      });
+      setSavedIntegrations(res);
+      // 仅重置 OAuth 草稿，保留 SMTP 卡片中可能正在编辑的内容
+      setOAuthDraft(oauthViewsToDraft(res));
+      setShowSecretMap({ github: false, google: false });
+      toast.success('OAuth 登录配置已保存并立即热生效');
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('保存 OAuth 配置失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingOAuth(false);
+    }
+  };
+
+  const handleCopyCallbackUrl = async (provider: OAuthProviderId, url: string) => {
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedProvider(provider);
+      toast.success(`已复制 ${provider === 'github' ? 'GitHub' : 'Google'} 回调地址`);
+      window.setTimeout(() => {
+        setCopiedProvider((prev) => (prev === provider ? null : prev));
+      }, 1800);
+    } else {
+      toast.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    if (creatingBackup) return;
+    setCreatingBackup(true);
+    try {
+      const res = await api.createAdminBackup();
+      setBackups(res.backups);
+      toast.success(
+        'SQLite 在线热备份已生成',
+        `${res.backup.filename}（${formatBytes(res.backup.sizeBytes)}）`,
+      );
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('创建热备份失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setCreatingBackup(false);
+    }
+  };
+
+  const refreshingAny = loadingSettings || loadingBackups || loadingIntegrations;
+
+  return (
+    <div className="space-y-6">
+      {/* 顶部标题与全局刷新 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+            站点热生效配置、认证集成与在线热备份
+          </h2>
+          <p className="text-[12px] text-[var(--text-muted)]">
+            运维策略、账号准入开关、SMTP 发信与 OAuth 凭据保存后均无需重启服务即可实时热生效
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={refreshingAny}
+          onClick={() => void loadAll()}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+        >
+          <RefreshCw className={cn('h-3.5 w-3.5', refreshingAny && 'animate-spin')} />
+          <span>重新读取</span>
+        </button>
+      </div>
+
+      {/* 卡片 1：SiteOpsConfig 运行时运维策略 & C 端账号准入 */}
+      <form
+        onSubmit={(e) => void handleSaveSettings(e)}
+        className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 text-[var(--accent-focus)]" />
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              运行时运维策略（热生效）
+            </h3>
+          </div>
+          {isSiteDirty ? (
+            <span className="rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warning)]">
+              有未保存更改
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+              <Check className="h-3 w-3 text-[var(--status-success)]" />
+              <span>已同步</span>
+            </span>
+          )}
+        </div>
+
+        {loadingSettings ? (
+          <div className="flex h-44 items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>读取站点配置…</span>
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {/* 1. 全站公告栏 */}
+            <div className="p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    全站顶部公告栏
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    开启后将在主工作台顶栏下方展示一行可关闭的全局通告条
+                  </div>
+                </div>
+                <SwitchToggle
+                  ariaLabel="开关全站顶部公告栏"
+                  checked={draft.announcement.enabled}
+                  onToggle={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      announcement: { ...prev.announcement, enabled: !prev.announcement.enabled },
+                    }))
+                  }
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <div className="space-y-1.5">
+                  <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    公告级别
+                  </label>
+                  <div className="grid h-9 grid-cols-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-0.5">
+                    {(
+                      [
+                        { id: 'info', label: '通知' },
+                        { id: 'warning', label: '警示' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            announcement: { ...prev.announcement, type: opt.id },
+                          }))
+                        }
+                        className={cn(
+                          'rounded-md text-[12px] font-medium transition-colors cursor-pointer',
+                          draft.announcement.type === opt.id
+                            ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="sm:col-span-3 space-y-1.5">
+                  <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    公告内容
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={draft.announcement.text}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        announcement: { ...prev.announcement, text: e.target.value },
+                      }))
+                    }
+                    placeholder="例如：今晚 23:00 进行例行数据库维护，预计耗时 5 分钟…"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+              </div>
+
+              {draft.announcement.enabled && draft.announcement.text.trim() && (
+                <div
+                  className={cn(
+                    'flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px]',
+                    draft.announcement.type === 'warning'
+                      ? 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
+                      : 'border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] text-[var(--text-primary)]',
+                  )}
+                >
+                  {draft.announcement.type === 'warning' ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                  )}
+                  <span className="truncate font-medium">预览：{draft.announcement.text}</span>
+                </div>
+              )}
+            </div>
+
+            {/* 2. C 端账号准入策略 */}
+            <div className="space-y-3 p-5">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                <span>C 端账号准入策略</span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      强制登录后使用工作台
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      开启后访客需注册登录才能访问主工作台；公开分享{' '}
+                      <code className="font-mono">/s/:slug</code> 与{' '}
+                      <code className="font-mono">/admin</code> 不受影响。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关强制登录后使用工作台"
+                    checked={draft.requireLogin}
+                    onToggle={() =>
+                      setDraft((prev) => ({ ...prev, requireLogin: !prev.requireLogin }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      允许新用户注册
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      关闭后将停止新账号注册（含邮箱注册与首次 OAuth 登录建号），仅已有注册用户可正常登录。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关允许新用户注册"
+                    checked={draft.allowUserRegistration}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        allowUserRegistration: !prev.allowUserRegistration,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      注册需验证邮箱验证码
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      开启后新邮箱注册需校验 6 位邮箱验证码；未启用真实 SMTP 时将自动回退为本机预览模式。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关注册需验证邮箱验证码"
+                    checked={draft.requireEmailVerification}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        requireEmailVerification: !prev.requireEmailVerification,
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* 3. 核心功能安全总开关 */}
+            <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] md:grid-cols-2 md:divide-x md:divide-y-0">
+              <div className="flex items-start justify-between gap-4 p-5">
+                <div className="space-y-1">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    允许创建新的公开分享
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                    关闭后工作台将禁止发布新的公开预览链接（已有活跃分享不受影响，仍可在分享审核面板单独下架）。
+                  </p>
+                </div>
+                <div className="mt-0.5">
+                  <SwitchToggle
+                    ariaLabel="开关允许创建新的公开分享"
+                    checked={draft.allowPublicShares}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        allowPublicShares: !prev.allowPublicShares,
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-start justify-between gap-4 p-5">
+                <div className="space-y-1">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    允许本地 STDIO MCP 子进程
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                    关闭后将<strong>立即断开并清理所有活跃的本地 stdio 子进程</strong>，并阻止新连接启动，仅保留远端 HTTP/SSE MCP。
+                  </p>
+                </div>
+                <div className="mt-0.5">
+                  <SwitchToggle
+                    ariaLabel="开关允许本地 STDIO MCP 子进程"
+                    checked={draft.allowStdioMcp}
+                    onToggle={() =>
+                      setDraft((prev) => ({ ...prev, allowStdioMcp: !prev.allowStdioMcp }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* 4. 配额与限流阈值 */}
+            <div className="grid grid-cols-1 gap-5 p-5 md:grid-cols-2">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[13px] font-medium text-[var(--text-primary)]">
+                    Agent 单次最大工具步数
+                  </label>
+                  <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
+                    {draft.maxAgentSteps} 步
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="range"
+                    min={4}
+                    max={20}
+                    step={1}
+                    value={draft.maxAgentSteps}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, maxAgentSteps: Number(e.target.value) }))
+                    }
+                    className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                  />
+                  <input
+                    type="number"
+                    min={4}
+                    max={20}
+                    value={draft.maxAgentSteps}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        setDraft((prev) => ({ ...prev, maxAgentSteps: val }));
+                      }
+                    }}
+                    className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                  />
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  有效范围 4 ~ 20 步，控制 Agent 循环调用工具与构建自愈的上限。
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[13px] font-medium text-[var(--text-primary)]">
+                    每分钟生成请求限流
+                  </label>
+                  <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
+                    {draft.generateRateLimitPerMin === 0
+                      ? '不限流'
+                      : `${draft.generateRateLimitPerMin} 次/分`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="range"
+                    min={0}
+                    max={120}
+                    step={1}
+                    value={draft.generateRateLimitPerMin}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        generateRateLimitPerMin: Number(e.target.value),
+                      }))
+                    }
+                    className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={draft.generateRateLimitPerMin}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        setDraft((prev) => ({ ...prev, generateRateLimitPerMin: val }));
+                      }
+                    }}
+                    className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                  />
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  有效范围 0 ~ 120（0 表示关闭限流），用于防止公网部署时接口被高频刷爆。
+                </p>
+              </div>
+            </div>
+
+            {/* 底部提交栏 */}
+            <div className="flex items-center justify-end gap-2 bg-[var(--bg-canvas)]/60 px-5 py-3">
+              {isSiteDirty && (
+                <button
+                  type="button"
+                  disabled={savingSettings}
+                  onClick={() => setDraft(savedConfig)}
+                  className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>放弃更改</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={savingSettings || !isSiteDirty}
+                className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-4 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {savingSettings ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存并热生效</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* 卡片 2：邮件发信（SMTP）热配置 + 一键测试发信 */}
+      <form
+        onSubmit={(e) => void handleSaveSmtp(e)}
+        className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Mail className="h-4 w-4 text-[var(--accent-focus)]" />
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              邮件发信（SMTP）热配置
+            </h3>
+            {savedIntegrations && (
+              <>
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+                    currentSmtpView.effectiveMode === 'smtp'
+                      ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                      : 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      currentSmtpView.effectiveMode === 'smtp'
+                        ? 'bg-[var(--status-success)]'
+                        : 'bg-[var(--status-warning)]',
+                    )}
+                  />
+                  <span>
+                    {currentSmtpView.effectiveMode === 'smtp' ? '真实 SMTP' : '本机预览模式'}
+                  </span>
+                </span>
+                <SourceBadge source={currentSmtpView.source} />
+              </>
+            )}
+          </div>
+
+          {smtpDirty ? (
+            <span className="rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warning)]">
+              有未保存更改
+            </span>
+          ) : savedIntegrations ? (
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+              <Check className="h-3 w-3 text-[var(--status-success)]" />
+              <span>已同步</span>
+            </span>
+          ) : null}
+        </div>
+
+        {loadingIntegrations && !savedIntegrations ? (
+          <div className="flex h-40 items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>读取邮件发信配置…</span>
+          </div>
+        ) : integrationsError && !savedIntegrations ? (
+          <div className="p-5">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-danger)]">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{integrationsError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadAuthIntegrations()}
+                className="shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                重试
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            <div className="space-y-4 p-5">
+              {/* 启用总开关 */}
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    启用真实 SMTP 邮件投递
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    用于发送注册邮箱验证码与找回密码验证码；关闭或凭据不完整时将降级为本机预览模式
+                  </div>
+                </div>
+                <SwitchToggle
+                  ariaLabel="开关真实 SMTP 发信"
+                  checked={smtpDraft.enabled}
+                  onToggle={() => setSmtpDraft((prev) => ({ ...prev, enabled: !prev.enabled }))}
+                />
+              </div>
+
+              {/* 服务器与端口 */}
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-6">
+                <div className="space-y-1.5 sm:col-span-3">
+                  <label
+                    htmlFor="smtp-host"
+                    className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    SMTP 服务器（Host）
+                  </label>
+                  <input
+                    id="smtp-host"
+                    type="text"
+                    value={smtpDraft.host}
+                    onChange={(e) => setSmtpDraft((prev) => ({ ...prev, host: e.target.value }))}
+                    placeholder="例如：smtp.qq.com / smtp.resend.com"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-1">
+                  <label
+                    htmlFor="smtp-port"
+                    className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    端口（Port）
+                  </label>
+                  <input
+                    id="smtp-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={smtpDraft.port}
+                    onChange={(e) => setSmtpDraft((prev) => ({ ...prev, port: e.target.value }))}
+                    placeholder="465"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono tabular-nums text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    加密通道（SSL / TLS）
+                  </span>
+                  <div className="flex h-9 items-center justify-between rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3">
+                    <span className="text-[12px] text-[var(--text-secondary)]">
+                      {smtpDraft.secure ? 'SSL/TLS（常用 465）' : 'STARTTLS（常用 587）'}
+                    </span>
+                    <SwitchToggle
+                      ariaLabel="开关 SMTP SSL/TLS 加密"
+                      checked={smtpDraft.secure}
+                      onToggle={() =>
+                        setSmtpDraft((prev) => ({ ...prev, secure: !prev.secure }))
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 认证账号与密码 */}
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="smtp-username"
+                    className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    SMTP 用户名
+                  </label>
+                  <input
+                    id="smtp-username"
+                    type="text"
+                    autoComplete="off"
+                    value={smtpDraft.username}
+                    onChange={(e) =>
+                      setSmtpDraft((prev) => ({ ...prev, username: e.target.value }))
+                    }
+                    placeholder="例如：no-reply@example.com 或 resend"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="smtp-password"
+                      className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                    >
+                      SMTP 密码 / 授权码
+                    </label>
+                    {currentSmtpView.hasPassword && (
+                      <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                        已存：{currentSmtpView.maskedPassword || '••••••••'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="smtp-password"
+                      type={showSmtpPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      disabled={smtpDraft.clearPassword}
+                      value={smtpDraft.password}
+                      onChange={(e) =>
+                        setSmtpDraft((prev) => ({
+                          ...prev,
+                          password: e.target.value,
+                          clearPassword: false,
+                        }))
+                      }
+                      placeholder={
+                        smtpDraft.clearPassword
+                          ? '保存后将清除已存储密码'
+                          : currentSmtpView.hasPassword
+                            ? `已配置（${currentSmtpView.maskedPassword || '••••'}），留空保留原密钥`
+                            : '输入 SMTP 密码或客户端授权码…'
+                      }
+                      className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-3 pr-9 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-55 outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={smtpDraft.clearPassword}
+                      onClick={() => setShowSmtpPassword((v) => !v)}
+                      aria-label={showSmtpPassword ? '隐藏 SMTP 密码' : '显示 SMTP 密码'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                    >
+                      {showSmtpPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  {currentSmtpView.hasPassword && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={smtpDraft.clearPassword}
+                        onChange={(e) =>
+                          setSmtpDraft((prev) => ({
+                            ...prev,
+                            clearPassword: e.target.checked,
+                            password: e.target.checked ? '' : prev.password,
+                          }))
+                        }
+                        className="accent-[var(--status-danger)]"
+                      />
+                      <span>清除已保存的 SMTP 密码</span>
+                    </label>
+                  )}
+                </div>
+              </div>
+
+              {/* 发件人邮箱与名称 */}
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="smtp-from-email"
+                    className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    发件人邮箱（From Email）
+                  </label>
+                  <input
+                    id="smtp-from-email"
+                    type="email"
+                    value={smtpDraft.fromEmail}
+                    onChange={(e) =>
+                      setSmtpDraft((prev) => ({ ...prev, fromEmail: e.target.value }))
+                    }
+                    placeholder="例如：no-reply@snapbuild.dev"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="smtp-from-name"
+                    className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                  >
+                    发件人名称（From Name）
+                  </label>
+                  <input
+                    id="smtp-from-name"
+                    type="text"
+                    value={smtpDraft.fromName}
+                    onChange={(e) =>
+                      setSmtpDraft((prev) => ({ ...prev, fromName: e.target.value }))
+                    }
+                    placeholder="例如：SnapBuild"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* 一键测试发信区 */}
+            <div className="space-y-3 bg-[var(--bg-canvas)]/35 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    一键测试发信（实时使用当前表单参数）
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    无需先保存即可直接验证上方 SMTP 参数连通性与鉴权是否正确
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="email"
+                  value={testToEmail}
+                  onChange={(e) => setTestToEmail(e.target.value)}
+                  placeholder="输入测试收件邮箱，例如 admin@example.com…"
+                  className="h-9 flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={testingSmtp || !testToEmail.trim()}
+                  onClick={() => void handleTestSmtp()}
+                  className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {testingSmtp ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  )}
+                  <span>{testingSmtp ? '正在发送测试邮件…' : '发送测试邮件'}</span>
+                </button>
+              </div>
+
+              {smtpTestResult && (
+                <div
+                  className={cn(
+                    'flex flex-wrap items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]',
+                    smtpTestResult.ok
+                      ? 'border-[var(--status-success)]/35 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                      : 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+                  )}
+                >
+                  <div className="flex items-start gap-2">
+                    {smtpTestResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="leading-relaxed">{smtpTestResult.message}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2 font-mono tabular-nums text-[11px]">
+                    {smtpTestResult.mode && (
+                      <span>
+                        {smtpTestResult.mode === 'smtp' ? '真实 SMTP' : '本机预览模式'}
+                      </span>
+                    )}
+                    {typeof smtpTestResult.latencyMs === 'number' && (
+                      <span>耗时 {formatDurationMs(smtpTestResult.latencyMs)}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 底部提交栏 */}
+            <div className="flex items-center justify-end gap-2 bg-[var(--bg-canvas)]/60 px-5 py-3">
+              {smtpDirty && savedIntegrations && (
+                <button
+                  type="button"
+                  disabled={savingSmtp}
+                  onClick={() => {
+                    setSmtpDraft(smtpViewToDraft(savedIntegrations.smtp));
+                    setShowSmtpPassword(false);
+                  }}
+                  className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>放弃更改</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={savingSmtp || !smtpDirty}
+                className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-4 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {savingSmtp ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存 SMTP 配置</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* 卡片 3：GitHub / Google OAuth 2.0 登录热配置 */}
+      <form
+        onSubmit={(e) => void handleSaveOAuth(e)}
+        className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-[var(--accent-focus)]" />
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              GitHub / Google OAuth 2.0 登录热配置
+            </h3>
+          </div>
+
+          {oauthDirty ? (
+            <span className="rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warning)]">
+              有未保存更改
+            </span>
+          ) : savedIntegrations ? (
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+              <Check className="h-3 w-3 text-[var(--status-success)]" />
+              <span>已同步</span>
+            </span>
+          ) : null}
+        </div>
+
+        {loadingIntegrations && !savedIntegrations ? (
+          <div className="flex h-40 items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>读取 OAuth 集成配置…</span>
+          </div>
+        ) : integrationsError && !savedIntegrations ? (
+          <div className="p-5 text-[12px] text-[var(--text-muted)]">
+            无法读取 OAuth 凭据配置，请点击上方「重试」或「重新读取」。
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {/* 站点公开回调基准地址 */}
+            <div className="space-y-2 p-5">
+              <div className="flex items-center gap-1.5">
+                <Globe className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <label
+                  htmlFor="oauth-public-base-url"
+                  className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                >
+                  站点公开回调基准地址（Public Base URL）
+                </label>
+              </div>
+              <input
+                id="oauth-public-base-url"
+                type="url"
+                value={oauthDraft.publicBaseUrl}
+                onChange={(e) =>
+                  setOAuthDraft((prev) => ({ ...prev, publicBaseUrl: e.target.value }))
+                }
+                placeholder="例如：http://127.0.0.1:3001 或 https://app.example.com"
+                className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+              />
+              <p className="text-[11px] text-[var(--text-muted)]">
+                用于生成并校验 OAuth 授权回调地址（末尾无需斜杠）；留空时将按当前浏览器访问来源预览回调 URL。
+              </p>
+            </div>
+
+            {/* GitHub 与 Google 各自独立卡片 */}
+            <div className="grid grid-cols-1 gap-4 p-5 lg:grid-cols-2">
+              {(
+                [
+                  {
+                    id: 'github' as const,
+                    title: 'GitHub OAuth',
+                    hint: '粘贴至 GitHub Developer Settings → OAuth Apps → Authorization callback URL',
+                    Icon: GitHubIcon,
+                  },
+                  {
+                    id: 'google' as const,
+                    title: 'Google OAuth',
+                    hint: '粘贴至 Google Cloud Console → 凭据 → 已获授权的重定向 URI',
+                    Icon: GoogleIcon,
+                  },
+                ] as const
+              ).map(({ id, title, hint, Icon }) => {
+                const view = currentOAuthViews[id];
+                const providerDraft = oauthDraft[id];
+                const callbackPath = view.callbackPath || `/api/auth/oauth/${id}/callback`;
+                const callbackUrl = effectiveBaseUrl
+                  ? `${effectiveBaseUrl}${callbackPath}`
+                  : callbackPath;
+                const secretVisible = showSecretMap[id];
+
+                return (
+                  <div
+                    key={id}
+                    className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-4"
+                  >
+                    <div className="space-y-3.5">
+                      {/* 卡片顶栏 */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                            {title}
+                          </span>
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+                              view.effectiveEnabled
+                                ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'h-1.5 w-1.5 rounded-full',
+                                view.effectiveEnabled
+                                  ? 'bg-[var(--status-success)]'
+                                  : 'bg-[var(--text-muted)]',
+                              )}
+                            />
+                            <span>{view.effectiveEnabled ? '已生效' : '未生效'}</span>
+                          </span>
+                          <SourceBadge source={view.source} />
+                        </div>
+
+                        <SwitchToggle
+                          ariaLabel={`开关 ${title}`}
+                          checked={providerDraft.enabled}
+                          onToggle={() =>
+                            setOAuthDraft((prev) => ({
+                              ...prev,
+                              [id]: { ...prev[id], enabled: !prev[id].enabled },
+                            }))
+                          }
+                        />
+                      </div>
+
+                      {/* Client ID */}
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`oauth-${id}-client-id`}
+                          className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                        >
+                          Client ID
+                        </label>
+                        <input
+                          id={`oauth-${id}-client-id`}
+                          type="text"
+                          autoComplete="off"
+                          value={providerDraft.clientId}
+                          onChange={(e) =>
+                            setOAuthDraft((prev) => ({
+                              ...prev,
+                              [id]: { ...prev[id], clientId: e.target.value },
+                            }))
+                          }
+                          placeholder={`输入 ${title} Client ID…`}
+                          className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                        />
+                      </div>
+
+                      {/* Client Secret */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor={`oauth-${id}-client-secret`}
+                            className="text-[11.5px] font-medium text-[var(--text-secondary)]"
+                          >
+                            Client Secret
+                          </label>
+                          {view.hasClientSecret && (
+                            <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                              已存：{view.maskedClientSecret || '••••••••'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="relative">
+                          <input
+                            id={`oauth-${id}-client-secret`}
+                            type={secretVisible ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            disabled={providerDraft.clearClientSecret}
+                            value={providerDraft.clientSecret}
+                            onChange={(e) =>
+                              setOAuthDraft((prev) => ({
+                                ...prev,
+                                [id]: {
+                                  ...prev[id],
+                                  clientSecret: e.target.value,
+                                  clearClientSecret: false,
+                                },
+                              }))
+                            }
+                            placeholder={
+                              providerDraft.clearClientSecret
+                                ? '保存后将清除已存储的 Client Secret'
+                                : view.hasClientSecret
+                                  ? `已配置（${view.maskedClientSecret || '••••'}），留空保留原密钥`
+                                  : `输入 ${title} Client Secret…`
+                            }
+                            className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] pl-3 pr-9 font-mono text-[12px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-55 outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={providerDraft.clearClientSecret}
+                            onClick={() =>
+                              setShowSecretMap((prev) => ({ ...prev, [id]: !prev[id] }))
+                            }
+                            aria-label={secretVisible ? '隐藏 Client Secret' : '显示 Client Secret'}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                          >
+                            {secretVisible ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        {view.hasClientSecret && (
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={providerDraft.clearClientSecret}
+                              onChange={(e) =>
+                                setOAuthDraft((prev) => ({
+                                  ...prev,
+                                  [id]: {
+                                    ...prev[id],
+                                    clearClientSecret: e.target.checked,
+                                    clientSecret: e.target.checked ? '' : prev[id].clientSecret,
+                                  },
+                                }))
+                              }
+                              className="accent-[var(--status-danger)]"
+                            />
+                            <span>清除已保存的 Client Secret</span>
+                          </label>
+                        )}
+                      </div>
+
+                      {/* 只读回调 URL + 一键复制 */}
+                      <div className="space-y-1.5">
+                        <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          回调 URL（只读）
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            readOnly
+                            value={callbackUrl}
+                            onFocus={(e) => e.currentTarget.select()}
+                            className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-secondary)] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyCallbackUrl(id, callbackUrl)}
+                            className="inline-flex h-8.5 shrink-0 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                          >
+                            {copiedProvider === id ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-[var(--status-success)]" />
+                                <span className="text-[var(--status-success)]">已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <p className="text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                          {hint}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 底部提交栏 */}
+            <div className="flex items-center justify-end gap-2 bg-[var(--bg-canvas)]/60 px-5 py-3">
+              {oauthDirty && savedIntegrations && (
+                <button
+                  type="button"
+                  disabled={savingOAuth}
+                  onClick={() => {
+                    setOAuthDraft(oauthViewsToDraft(savedIntegrations));
+                    setShowSecretMap({ github: false, google: false });
+                  }}
+                  className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>放弃更改</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={savingOAuth || !oauthDirty}
+                className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-4 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {savingOAuth ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存 OAuth 配置</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* 卡片 4：SQLite VACUUM INTO 在线热备份 */}
+      <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-[var(--text-secondary)]" />
+            <div>
+              <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                SQLite 在线热备份（VACUUM INTO）
+              </h3>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                不锁读写、不中断正在进行的生成任务，生成独立可迁移的单文件数据库快照
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={creatingBackup}
+            onClick={() => void handleCreateBackup()}
+            className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-3.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {creatingBackup ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Archive className="h-3.5 w-3.5" />
+            )}
+            <span>{creatingBackup ? '正在创建快照…' : '立即创建热备份'}</span>
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-[12.5px]">
+            <thead>
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 text-[11px] font-medium text-[var(--text-muted)]">
+                <th className="px-5 py-2.5">快照文件名</th>
+                <th className="px-3 py-2.5 text-right">体积</th>
+                <th className="px-3 py-2.5">创建时间</th>
+                <th className="px-5 py-2.5 text-right">下载</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {loadingBackups && backups.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-5 py-10 text-center text-[var(--text-muted)]">
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>扫描本地备份目录…</span>
+                    </span>
+                  </td>
+                </tr>
+              ) : backups.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-5 py-10 text-center text-[var(--text-muted)]">
+                    尚无历史热备份快照，点击右上角按钮即可立即生成
+                  </td>
+                </tr>
+              ) : (
+                backups.map((item) => (
+                  <tr
+                    key={item.filename}
+                    className="hover:bg-[var(--bg-hover)]/45 transition-colors"
+                  >
+                    <td className="px-5 py-3 font-mono text-[12px] text-[var(--text-primary)]">
+                      {item.filename}
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono tabular-nums text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                      {formatBytes(item.sizeBytes)}
+                    </td>
+                    <td className="px-3 py-3 font-mono tabular-nums text-[12px] text-[var(--text-muted)] whitespace-nowrap">
+                      {formatDateTime(item.createdAt)}
+                    </td>
+                    <td className="px-5 py-3 text-right whitespace-nowrap">
+                      <a
+                        href={api.getAdminBackupDownloadUrl(item.filename)}
+                        download={item.filename}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>下载</span>
+                      </a>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

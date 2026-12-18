@@ -1,0 +1,593 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Cpu,
+  KeyRound,
+  Layers,
+  Loader2,
+  LogIn,
+  LogOut,
+  Moon,
+  PanelLeft,
+  Pencil,
+  Plus,
+  Share2,
+  Shield,
+  ShieldAlert,
+  Sun,
+  User,
+} from 'lucide-react';
+import {
+  BACKEND_STACKS,
+  FRONTEND_STACKS,
+  type BackendStack,
+  type FrontendStack,
+} from '@snapbuild/shared';
+import { cn } from '../../lib/cn';
+import { useAuthStore } from '../../stores/useAuthStore';
+import { useThemeStore } from '../../stores/useThemeStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import { UserAvatar } from '../auth/UserAvatar';
+import { StackBadge } from '../common/StackBadge';
+import { SharePopover } from '../share/SharePopover';
+import { VersionDropdown } from '../version/VersionDropdown';
+
+export function TopHeader() {
+  const currentSession = useWorkspaceStore((s) => s.currentSession);
+  const versions = useWorkspaceStore((s) => s.versions);
+  const sessionShares = useWorkspaceStore((s) => s.sessionShares);
+  const sharePopoverOpen = useWorkspaceStore((s) => s.sharePopoverOpen);
+  const setSharePopoverOpen = useWorkspaceStore((s) => s.setSharePopoverOpen);
+  const providers = useWorkspaceStore((s) => s.providers);
+  const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
+  const sidebarOpen = useWorkspaceStore((s) => s.sidebarOpen);
+  const toggleSidebar = useWorkspaceStore((s) => s.toggleSidebar);
+  const goHome = useWorkspaceStore((s) => s.goHome);
+  const renameSession = useWorkspaceStore((s) => s.renameSession);
+  const updateCurrentSessionStack = useWorkspaceStore((s) => s.updateCurrentSessionStack);
+  const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
+  const isGenerating = useWorkspaceStore((s) => s.isGenerating);
+
+  const theme = useThemeStore((s) => s.theme);
+  const toggleTheme = useThemeStore((s) => s.toggleTheme);
+
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const user = useAuthStore((s) => s.user);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
+  const openProfile = useAuthStore((s) => s.openProfile);
+  const logout = useAuthStore((s) => s.logout);
+
+  // 就地重命名状态
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 技术栈切换浮层状态
+  const [stackPopoverOpen, setStackPopoverOpen] = useState(false);
+  const [feDraft, setFeDraft] = useState<FrontendStack>('react-ts');
+  const [beDraft, setBeDraft] = useState<BackendStack>('none');
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const shareRef = useRef<HTMLDivElement | null>(null);
+
+  // 账号下拉菜单状态
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const accountRef = useRef<HTMLDivElement | null>(null);
+
+  const latestShare = sessionShares
+    .filter((s) => s.status !== 'deleted')
+    .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  const hasActiveShare = latestShare?.status === 'active';
+  const hasPausedShare =
+    latestShare?.status === 'reported' || latestShare?.status === 'disabled';
+  const canShare = Boolean(currentSession && versions.length > 0);
+
+  useEffect(() => {
+    if (editingTitle) {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    }
+  }, [editingTitle]);
+
+  useEffect(() => {
+    if (!stackPopoverOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (stackRef.current && !stackRef.current.contains(e.target as Node)) {
+        setStackPopoverOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setStackPopoverOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [stackPopoverOpen]);
+
+  useEffect(() => {
+    if (!sharePopoverOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (shareRef.current && !shareRef.current.contains(e.target as Node)) {
+        setSharePopoverOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSharePopoverOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [sharePopoverOpen, setSharePopoverOpen]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (accountRef.current && !accountRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [accountMenuOpen]);
+
+  const activeProvider =
+    providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
+
+  const providerReady = activeProvider
+    ? !activeProvider.meta.requiresApiKey || activeProvider.isConfigured
+    : true;
+
+  const activeModelName =
+    activeProvider && typeof activeProvider.config.model === 'string' && activeProvider.config.model
+      ? activeProvider.config.model
+      : null;
+
+  const startEditTitle = () => {
+    if (!currentSession) return;
+    setTitleDraft(currentSession.title);
+    setEditingTitle(true);
+  };
+
+  const commitTitle = () => {
+    if (!currentSession) return;
+    const trimmed = titleDraft.trim();
+    setEditingTitle(false);
+    if (trimmed && trimmed !== currentSession.title) {
+      void renameSession(currentSession.id, trimmed);
+    }
+  };
+
+  const openStackPopover = () => {
+    if (!currentSession) return;
+    setFeDraft(currentSession.frontendStack);
+    setBeDraft(currentSession.backendStack);
+    setStackPopoverOpen((prev) => !prev);
+  };
+
+  const applyStackChange = async () => {
+    if (!currentSession) return;
+    setStackPopoverOpen(false);
+    if (feDraft !== currentSession.frontendStack || beDraft !== currentSession.backendStack) {
+      await updateCurrentSessionStack(feDraft, beDraft);
+    }
+  };
+
+  return (
+    <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 select-none">
+      {/* 左侧：侧栏开关、品牌标识、会话标题与技术栈切换 */}
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title={sidebarOpen ? '收起会话侧栏' : '展开会话侧栏'}
+          className={cn(
+            'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer',
+            sidebarOpen && 'bg-[var(--bg-subtle)] text-[var(--text-primary)]',
+          )}
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={goHome}
+          className="flex shrink-0 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+        >
+          <span className="flex h-5 w-5 items-center justify-center rounded bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 4.5L8 2L13 4.5V11.5L8 14L3 11.5V4.5Z"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinejoin="round"
+              />
+              <path d="M8 2V14" stroke="currentColor" strokeWidth="1.4" />
+            </svg>
+          </span>
+          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+            SnapBuild
+          </span>
+        </button>
+
+        {currentSession && (
+          <>
+            <span className="text-[var(--border-strong)]">/</span>
+
+            {/* 就地重命名会话标题 */}
+            {editingTitle ? (
+              <input
+                ref={titleInputRef}
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitTitle();
+                  if (e.key === 'Escape') setEditingTitle(false);
+                }}
+                className="h-7 w-48 max-w-[240px] rounded-md border border-[var(--accent-focus)] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={startEditTitle}
+                title="点击重命名会话"
+                className="group flex min-w-0 max-w-[220px] items-center gap-1.5 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+              >
+                <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                  {currentSession.title}
+                </span>
+                <Pencil className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity" />
+              </button>
+            )}
+
+            {/* 当前会话目标前后端栈徽标（点击可切换） */}
+            <div ref={stackRef} className="relative hidden shrink-0 sm:block">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={openStackPopover}
+                title="切换当前会话目标前后端技术栈"
+                className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[11px] font-mono text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Layers className="h-3 w-3 text-[var(--text-muted)]" />
+                <StackBadge
+                  frontendStack={currentSession.frontendStack}
+                  backendStack={currentSession.backendStack}
+                  compact
+                  className="border-0 bg-transparent p-0 text-[11px]"
+                />
+                <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+              </button>
+
+              {stackPopoverOpen && (
+                <div className="absolute left-0 top-full z-50 mt-1.5 w-80 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-2xl space-y-3">
+                  <div>
+                    <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      前端技术栈
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {FRONTEND_STACKS.map((item) => {
+                        const active = feDraft === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setFeDraft(item.id)}
+                            className={cn(
+                              'flex items-center justify-between rounded-md border px-2.5 py-1.5 text-[12px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--text-primary)] bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]'
+                                : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                            )}
+                          >
+                            <span>{item.shortLabel}</span>
+                            {active && <Check className="h-3.5 w-3.5" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      后端代码栈
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {BACKEND_STACKS.map((item) => {
+                        const active = beDraft === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setBeDraft(item.id)}
+                            className={cn(
+                              'flex items-center justify-between rounded-md border px-2.5 py-1.5 text-[12px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--text-primary)] bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]'
+                                : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                            )}
+                          >
+                            <span>{item.shortLabel}</span>
+                            {active && <Check className="h-3.5 w-3.5" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2.5">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      将在下一次生成时应用
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void applyStackChange()}
+                      className="rounded-md bg-[var(--action-primary-bg)] px-3 py-1 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+                    >
+                      应用配置
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={goHome}
+              title="新建会话"
+              className="hidden md:inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] px-2 text-[12px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新建</span>
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* 中央：顶栏版本控制条 */}
+      <div className="flex shrink-0 items-center justify-center">
+        {currentSession && <VersionDropdown />}
+      </div>
+
+      {/* 右侧：分享按钮 + 模型状态胶囊 + 主题切换 */}
+      <div className="flex flex-1 items-center justify-end gap-2">
+        {canShare && (
+          <div ref={shareRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setSharePopoverOpen(!sharePopoverOpen)}
+              title={
+                hasActiveShare
+                  ? '查看与管理公开分享链接'
+                  : hasPausedShare
+                    ? '当前分享已暂停公开，点击管理或恢复'
+                    : '发布当前作品公开预览链接'
+              }
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+                hasActiveShare || hasPausedShare || sharePopoverOpen
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
+              )}
+            >
+              {hasActiveShare && (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-success)]" />
+              )}
+              {hasPausedShare && (
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                    latestShare?.status === 'reported'
+                      ? 'bg-[var(--status-danger)]'
+                      : 'bg-[var(--status-warning)]',
+                  )}
+                />
+              )}
+              <Share2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>{hasActiveShare ? '已分享' : hasPausedShare ? '已暂停' : '分享'}</span>
+            </button>
+
+            <SharePopover />
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          className="flex h-7 max-w-[230px] items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          title="配置或切换 AI 模型插件"
+        >
+          <span
+            className={cn(
+              'h-1.5 w-1.5 shrink-0 rounded-full',
+              providerReady ? 'bg-[var(--status-success)]' : 'bg-[var(--status-warning)]',
+            )}
+          />
+          <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span className="truncate font-medium">
+            {activeProvider ? activeProvider.meta.name : '内置演示'}
+          </span>
+          {activeModelName && (
+            <span className="hidden xl:inline truncate font-mono text-[11px] text-[var(--text-muted)]">
+              · {activeModelName}
+            </span>
+          )}
+        </button>
+
+        <a
+          href="/admin"
+          title="管理后台"
+          aria-label="管理后台"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+        >
+          <Shield className="h-3.5 w-3.5" />
+        </a>
+
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切换亮色主题' : '切换深色主题'}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+        >
+          {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </button>
+
+        {/* 账号菜单 / 游客登录入口 */}
+        {authenticated && user ? (
+          <div ref={accountRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setAccountMenuOpen((prev) => !prev)}
+              aria-expanded={accountMenuOpen}
+              aria-haspopup="menu"
+              title={`${user.displayName}${user.email ? ` (${user.email})` : ''}`}
+              className={cn(
+                'flex h-7 max-w-[168px] items-center gap-1.5 rounded-full border pl-1 pr-2 text-[12px] transition-colors cursor-pointer',
+                accountMenuOpen
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
+              )}
+            >
+              <UserAvatar
+                avatarUrl={user.avatarUrl}
+                displayName={user.displayName}
+                email={user.email}
+                seed={user.id}
+                size="xs"
+              />
+              <span className="hidden sm:inline max-w-[100px] truncate font-medium">
+                {user.displayName}
+              </span>
+              <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+            </button>
+
+            {accountMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+              >
+                <div className="rounded-lg bg-[var(--bg-canvas)]/75 px-2.5 py-2 mb-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <UserAvatar
+                      avatarUrl={user.avatarUrl}
+                      displayName={user.displayName}
+                      email={user.email}
+                      seed={user.id}
+                      size="md"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        {user.displayName}
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--text-muted)]">
+                        {user.email || (user.username ? `@${user.username}` : '第三方登录账号')}
+                      </div>
+                    </div>
+                  </div>
+                  {user.email && (
+                    <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-1.5 text-[11px]">
+                      <span className="text-[var(--text-muted)]">邮箱状态</span>
+                      {user.emailVerified ? (
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--status-success)]">
+                          <CheckCircle2 className="h-3 w-3" />
+                          <span>已验证</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            openProfile('profile');
+                          }}
+                          className="inline-flex items-center gap-1 font-medium text-[var(--status-warning)] hover:underline cursor-pointer"
+                        >
+                          <ShieldAlert className="h-3 w-3" />
+                          <span>未验证 · 去验证</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <a
+                  href="/profile"
+                  role="menuitem"
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                      e.preventDefault();
+                      setAccountMenuOpen(false);
+                      openProfile('profile');
+                    }
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  <User className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>个人中心</span>
+                </a>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    openProfile('security');
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>安全与设备</span>
+                </button>
+
+                <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={loggingOut}
+                  onClick={() => {
+                    if (loggingOut) return;
+                    setLoggingOut(true);
+                    setAccountMenuOpen(false);
+                    void logout().finally(() => setLoggingOut(false));
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {loggingOut ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <LogOut className="h-3.5 w-3.5" />
+                  )}
+                  <span>退出登录</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => openAuthModal('login')}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            <span>登录 / 注册</span>
+          </button>
+        )}
+      </div>
+    </header>
+  );
+}
