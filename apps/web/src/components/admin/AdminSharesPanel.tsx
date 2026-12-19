@@ -4,12 +4,14 @@ import {
   AlertTriangle,
   Ban,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Code2,
   Copy,
   ExternalLink,
   Eye,
+  Heart,
   Loader2,
   Lock,
   Monitor,
@@ -22,11 +24,14 @@ import {
   Tablet,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   getLanguageFromPath,
   type AdminShareItem,
   type AdminSharePreviewResponse,
+  type ExploreCategory,
+  type ExploreReviewStatus,
   type ShareStatus,
 } from '@snapbuild/shared';
 import { api, ApiClientError } from '../../lib/api';
@@ -52,6 +57,23 @@ const STATUS_TABS: Array<{ id: '' | ShareStatus; label: string }> = [
   { id: 'disabled', label: '已下架' },
   { id: 'deleted', label: '已删除' },
 ];
+
+const EXPLORE_STATUS_TABS: Array<{ id: '' | ExploreReviewStatus; label: string }> = [
+  { id: '', label: '全部投稿' },
+  { id: 'pending', label: '待审核' },
+  { id: 'approved', label: '已上架' },
+  { id: 'rejected', label: '已驳回' },
+];
+
+const EXPLORE_CATEGORY_LABELS: Record<ExploreCategory, string> = {
+  landing: '落地页',
+  dashboard: '数据看板',
+  saas: 'SaaS',
+  tool: '效率工具',
+  ai: 'AI 应用',
+  ecommerce: '电商',
+  other: '其他',
+};
 
 const PAGE_SIZE = 15;
 
@@ -94,6 +116,39 @@ function StatusBadge({ status }: { status: ShareStatus }) {
   );
 }
 
+function ExploreStatusBadge({ status }: { status?: ExploreReviewStatus }) {
+  const normalized: ExploreReviewStatus = status ?? 'none';
+  const styles: Record<ExploreReviewStatus, { label: string; cls: string }> = {
+    none: {
+      label: '未投稿',
+      cls: 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+    },
+    pending: {
+      label: '待审核',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    approved: {
+      label: '已上架',
+      cls: 'border-[var(--status-success)]/35 bg-[var(--status-success-soft)] text-[var(--status-success)]',
+    },
+    rejected: {
+      label: '已驳回',
+      cls: 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+    },
+  };
+  const item = styles[normalized];
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+        item.cls,
+      )}
+    >
+      {item.label}
+    </span>
+  );
+}
+
 interface SharePreviewDrawerProps {
   shareId: string;
   hasOverlayModal: boolean;
@@ -102,6 +157,8 @@ interface SharePreviewDrawerProps {
   onRequestDisable: (share: AdminShareItem) => void;
   onRestore: (share: AdminShareItem) => Promise<void>;
   onRequestDelete: (share: AdminShareItem) => void;
+  onApproveExplore: (share: AdminShareItem) => Promise<void>;
+  onRequestRejectExplore: (share: AdminShareItem) => void;
   refreshSignal: number;
 }
 
@@ -113,6 +170,8 @@ function SharePreviewDrawer({
   onRequestDisable,
   onRestore,
   onRequestDelete,
+  onApproveExplore,
+  onRequestRejectExplore,
   refreshSignal,
 }: SharePreviewDrawerProps) {
   const theme = useThemeStore((s) => s.theme);
@@ -219,6 +278,7 @@ function SharePreviewDrawer({
       files: detail.files.map((f) => ({ path: f.path, content: f.content })),
       renderToken: nextToken,
       theme,
+      enableInspect: false,
     })
       .then((res) => {
         if (cancelled) return;
@@ -281,6 +341,9 @@ function SharePreviewDrawer({
               {share ? share.title : '分享安全审阅'}
             </h3>
             {share && <StatusBadge status={share.status} />}
+            {share && share.exploreStatus && share.exploreStatus !== 'none' && (
+              <ExploreStatusBadge status={share.exploreStatus} />
+            )}
             {share && (
               <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
                 /s/{share.slug}
@@ -380,6 +443,30 @@ function SharePreviewDrawer({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {share.status !== 'deleted' &&
+                (share.exploreStatus === 'pending' || share.exploreStatus === 'rejected') && (
+                  <button
+                    type="button"
+                    disabled={share.hasPassword}
+                    title={share.hasPassword ? '设密分享不支持上架广场' : '通过投稿并上架广场'}
+                    onClick={() => void onApproveExplore(share)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-success)]/35 bg-[var(--status-success-soft)] px-2.5 text-[11.5px] font-medium text-[var(--status-success)] hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                  >
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>通过上架</span>
+                  </button>
+                )}
+              {share.status !== 'deleted' &&
+                (share.exploreStatus === 'pending' || share.exploreStatus === 'approved') && (
+                  <button
+                    type="button"
+                    onClick={() => onRequestRejectExplore(share)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 text-[11.5px] font-medium text-[var(--status-danger)] hover:opacity-90 cursor-pointer"
+                  >
+                    <XCircle className="h-3 w-3" />
+                    <span>驳回投稿</span>
+                  </button>
+                )}
               {(share.status === 'reported' || share.status === 'disabled') && (
                 <button
                   type="button"
@@ -539,6 +626,7 @@ function SharePreviewDrawer({
 
 export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
   const [statusFilter, setStatusFilter] = useState<'' | ShareStatus>('');
+  const [exploreStatusFilter, setExploreStatusFilter] = useState<'' | ExploreReviewStatus>('');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -548,11 +636,13 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
   const [loading, setLoading] = useState(true);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
 
-  // 预览抽屉、下架弹窗、删除确认
+  // 预览抽屉、下架弹窗、驳回投稿弹窗、删除确认
   const [previewShareId, setPreviewShareId] = useState<string | null>(null);
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0);
   const [disableTarget, setDisableTarget] = useState<AdminShareItem | null>(null);
   const [disableReason, setDisableReason] = useState('');
+  const [rejectTarget, setRejectTarget] = useState<AdminShareItem | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<AdminShareItem | null>(null);
 
   useEffect(() => {
@@ -564,24 +654,27 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
   }, [searchInput]);
 
   useEffect(() => {
-    if (!disableTarget && !deleteTarget) return;
+    if (!disableTarget && !deleteTarget && !rejectTarget) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (deleteTarget) {
         setDeleteTarget(null);
+      } else if (rejectTarget) {
+        setRejectTarget(null);
       } else if (disableTarget) {
         setDisableTarget(null);
       }
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [disableTarget, deleteTarget]);
+  }, [disableTarget, deleteTarget, rejectTarget]);
 
   const loadShares = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.listAdminShares({
         ...(statusFilter ? { status: statusFilter } : {}),
+        ...(exploreStatusFilter ? { exploreStatus: exploreStatusFilter } : {}),
         ...(debouncedQuery ? { q: debouncedQuery } : {}),
         page,
         pageSize: PAGE_SIZE,
@@ -597,7 +690,7 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, debouncedQuery, page, onUnauthorized]);
+  }, [statusFilter, exploreStatusFilter, debouncedQuery, page, onUnauthorized]);
 
   useEffect(() => {
     void loadShares();
@@ -673,6 +766,58 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
     }
   };
 
+  const handleApproveExplore = async (share: AdminShareItem) => {
+    if (mutatingId || share.hasPassword) return;
+    setMutatingId(share.id);
+    try {
+      await api.updateAdminShare(share.id, {
+        exploreStatus: 'approved',
+        exploreRejectReason: null,
+      });
+      if (previewShareId === share.id) {
+        setDrawerRefreshNonce((n) => n + 1);
+      }
+      toast.success(`已通过审核并将 /s/${share.slug} 上架至作品广场`);
+      await loadShares();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('通过上架失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const handleConfirmRejectExplore = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget || mutatingId) return;
+    const reason = rejectReason.trim();
+    setMutatingId(rejectTarget.id);
+    try {
+      await api.updateAdminShare(rejectTarget.id, {
+        exploreStatus: 'rejected',
+        exploreRejectReason: reason || '暂不符合作品广场收录标准',
+      });
+      if (previewShareId === rejectTarget.id) {
+        setDrawerRefreshNonce((n) => n + 1);
+      }
+      setRejectTarget(null);
+      setRejectReason('');
+      toast.success('已驳回该广场投稿');
+      await loadShares();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('驳回投稿失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget || mutatingId) return;
     setMutatingId(deleteTarget.id);
@@ -719,16 +864,69 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
       </div>
 
       {/* 筛选胶囊 + 搜索框 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {STATUS_TABS.map((tab) => {
-            const active = statusFilter === tab.id;
+      <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+              分享状态
+            </span>
+            {STATUS_TABS.map((tab) => {
+              const active = statusFilter === tab.id;
+              return (
+                <button
+                  key={tab.id || 'all'}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(tab.id);
+                    setPage(1);
+                  }}
+                  className={cn(
+                    'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+                    active
+                      ? 'border-[var(--text-primary)] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="搜索标题、slug 或描述…"
+              className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-8 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => setSearchInput('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 广场投稿状态筛选 */}
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+          <span className="mr-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+            广场投稿
+          </span>
+          {EXPLORE_STATUS_TABS.map((tab) => {
+            const active = exploreStatusFilter === tab.id;
             return (
               <button
-                key={tab.id || 'all'}
+                key={tab.id || 'explore-all'}
                 type="button"
                 onClick={() => {
-                  setStatusFilter(tab.id);
+                  setExploreStatusFilter(tab.id);
                   setPage(1);
                 }}
                 className={cn(
@@ -743,26 +941,6 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
             );
           })}
         </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="搜索标题、slug 或描述…"
-            className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-8 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
-          />
-          {searchInput && (
-            <button
-              type="button"
-              onClick={() => setSearchInput('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
       </div>
 
       {/* 数据表格 */}
@@ -774,8 +952,9 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                 <th className="px-4 py-2.5">作品与短链</th>
                 <th className="px-3 py-2.5">技术栈</th>
                 <th className="px-3 py-2.5">状态</th>
+                <th className="px-3 py-2.5">广场审核 / 分类</th>
                 <th className="px-3 py-2.5 text-center">精选</th>
-                <th className="px-3 py-2.5">访问 / Fork / 举报</th>
+                <th className="px-3 py-2.5">访问 / Fork / 赞 / 举报</th>
                 <th className="px-3 py-2.5">更新时间</th>
                 <th className="px-4 py-2.5 text-right">审阅操作</th>
               </tr>
@@ -783,7 +962,7 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {loading && items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--text-muted)]">
+                  <td colSpan={8} className="px-4 py-12 text-center text-[var(--text-muted)]">
                     <span className="inline-flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin" />
                       <span>加载分享数据…</span>
@@ -792,13 +971,16 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--text-muted)]">
+                  <td colSpan={8} className="px-4 py-12 text-center text-[var(--text-muted)]">
                     当前筛选条件下暂无分享记录
                   </td>
                 </tr>
               ) : (
                 items.map((share) => {
                   const busy = mutatingId === share.id;
+                  const exploreStatus: ExploreReviewStatus = share.exploreStatus ?? 'none';
+                  const categoryLabel =
+                    EXPLORE_CATEGORY_LABELS[share.exploreCategory ?? 'other'] ?? '其他';
                   return (
                     <tr
                       key={share.id}
@@ -835,6 +1017,11 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                             下架原因：{share.disableReason}
                           </div>
                         )}
+                        {exploreStatus === 'rejected' && share.exploreRejectReason && (
+                          <div className="mt-1 truncate text-[11px] text-[var(--status-danger)]">
+                            驳回原因：{share.exploreRejectReason}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-3 py-3 align-top">
@@ -847,6 +1034,15 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
 
                       <td className="px-3 py-3 align-top">
                         <StatusBadge status={share.status} />
+                      </td>
+
+                      <td className="px-3 py-3 align-top">
+                        <div className="flex flex-col items-start gap-1">
+                          <ExploreStatusBadge status={exploreStatus} />
+                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--text-secondary)]">
+                            {categoryLabel}
+                          </span>
+                        </div>
                       </td>
 
                       <td className="px-3 py-3 text-center align-top">
@@ -868,11 +1064,19 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                         </button>
                       </td>
 
-                      <td className="px-3 py-3 align-top font-mono tabular-nums text-[11.5px]">
-                        <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+                      <td
+                        className="px-3 py-3 align-top font-mono tabular-nums text-[11.5px]"
+                        title="浏览 / 复刻 / 点赞 / 举报"
+                      >
+                        <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                           <span>{share.viewCount}</span>
                           <span className="text-[var(--border-strong)]">/</span>
                           <span>{share.forkCount}</span>
+                          <span className="text-[var(--border-strong)]">/</span>
+                          <span className="inline-flex items-center gap-0.5 text-rose-500/85">
+                            <Heart className="h-2.5 w-2.5" />
+                            <span>{share.likeCount ?? 0}</span>
+                          </span>
                           <span className="text-[var(--border-strong)]">/</span>
                           <span
                             className={cn(
@@ -894,7 +1098,7 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                       </td>
 
                       <td className="px-4 py-3 text-right align-top whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1">
                           <button
                             type="button"
                             onClick={() => setPreviewShareId(share.id)}
@@ -903,6 +1107,40 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
                             <Eye className="h-3 w-3" />
                             <span>预览</span>
                           </button>
+
+                          {share.status !== 'deleted' &&
+                            (exploreStatus === 'pending' || exploreStatus === 'rejected') && (
+                              <button
+                                type="button"
+                                disabled={busy || share.hasPassword}
+                                title={
+                                  share.hasPassword
+                                    ? '设密分享不支持上架广场'
+                                    : '通过审核并上架到作品广场'
+                                }
+                                onClick={() => void handleApproveExplore(share)}
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-success)]/35 bg-[var(--status-success-soft)] px-2 text-[11.5px] font-medium text-[var(--status-success)] hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>通过上架</span>
+                              </button>
+                            )}
+
+                          {share.status !== 'deleted' &&
+                            (exploreStatus === 'pending' || exploreStatus === 'approved') && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setRejectTarget(share);
+                                  setRejectReason(share.exploreRejectReason ?? '');
+                                }}
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 text-[11.5px] font-medium text-[var(--status-danger)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                              >
+                                <XCircle className="h-3 w-3" />
+                                <span>驳回投稿</span>
+                              </button>
+                            )}
 
                           {(share.status === 'reported' || share.status === 'disabled') && (
                             <button
@@ -986,7 +1224,7 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
       {previewShareId && (
         <SharePreviewDrawer
           shareId={previewShareId}
-          hasOverlayModal={Boolean(disableTarget || deleteTarget)}
+          hasOverlayModal={Boolean(disableTarget || deleteTarget || rejectTarget)}
           onClose={() => setPreviewShareId(null)}
           onUnauthorized={onUnauthorized}
           onRequestDisable={(s) => {
@@ -995,8 +1233,78 @@ export function AdminSharesPanel({ onUnauthorized }: AdminSharesPanelProps) {
           }}
           onRestore={handleRestoreShare}
           onRequestDelete={(s) => setDeleteTarget(s)}
+          onApproveExplore={handleApproveExplore}
+          onRequestRejectExplore={(s) => {
+            setRejectTarget(s);
+            setRejectReason(s.exploreRejectReason ?? '');
+          }}
           refreshSignal={drawerRefreshNonce}
         />
+      )}
+
+      {/* 驳回广场投稿填写原因弹窗 */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={(e) => void handleConfirmRejectExplore(e)}
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
+              <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                驳回广场投稿
+              </span>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-4">
+              <p className="text-[12.5px] text-[var(--text-secondary)]">
+                驳回后作品 <strong className="text-[var(--text-primary)]">{rejectTarget.title}</strong>（
+                <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                  /s/{rejectTarget.slug}
+                </code>
+                ）将不会展示在作品广场，原分享短链仍可独立访问。
+              </p>
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  驳回原因（可选，将展示给创作者以便修改重投）
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={300}
+                  autoFocus
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  placeholder="例如：页面存在空白报错 / 示例内容较简略 / 分类或标签不匹配…"
+                  className="w-full resize-none rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="h-8 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(mutatingId)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3.5 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {mutatingId === rejectTarget.id && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>确认驳回</span>
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* 下架填写原因弹窗 */}

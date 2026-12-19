@@ -17,17 +17,23 @@ import { ModelSettingsModal } from './components/settings/ModelSettingsModal';
 import { SkillManagerModal } from './components/skills/SkillManagerModal';
 import { RestoreConfirmModal } from './components/version/RestoreConfirmModal';
 import { api } from './lib/api';
-import { consumePendingAction, useAuthStore } from './stores/useAuthStore';
+import {
+  consumePendingAction,
+  peekPendingAction,
+  useAuthStore,
+} from './stores/useAuthStore';
 import { useThemeStore } from './stores/useThemeStore';
 import { toast } from './stores/useToastStore';
 import { useWorkspaceStore } from './stores/useWorkspaceStore';
 
 const SharePreviewPage = lazy(() => import('./components/share/SharePreviewPage'));
 const AdminConsolePage = lazy(() => import('./components/admin/AdminConsolePage'));
+const ExplorePage = lazy(() => import('./components/explore/ExplorePage'));
 
 const SHARE_PATH_REGEX = /^\/s\/([a-zA-Z0-9_-]{4,32})\/?$/;
 const ADMIN_PATH_REGEX = /^\/admin(?:\/.*)?$/;
 const PROFILE_PATH_REGEX = /^\/profile\/?$/;
+const EXPLORE_PATH_REGEX = /^\/explore\/?$/;
 const MIN_CHAT_WIDTH = 320;
 const MAX_CHAT_WIDTH = 540;
 
@@ -42,6 +48,10 @@ function matchAdminRoute(pathname: string): boolean {
 
 function matchProfileRoute(pathname: string): boolean {
   return PROFILE_PATH_REGEX.test(pathname);
+}
+
+function matchExploreRoute(pathname: string): boolean {
+  return EXPLORE_PATH_REGEX.test(pathname);
 }
 
 function computeDefaultChatWidth(): number {
@@ -65,7 +75,13 @@ function BrandBootSkeleton({ label = '正在验证登录状态…' }: { label?: 
   );
 }
 
-function SharePreviewShell({ slug }: { slug: string }) {
+function SharePreviewShell({
+  slug,
+  onNavigate,
+}: {
+  slug: string;
+  onNavigate: (path: string) => void;
+}) {
   const initTheme = useThemeStore((s) => s.initTheme);
 
   useEffect(() => {
@@ -82,7 +98,7 @@ function SharePreviewShell({ slug }: { slug: string }) {
           </div>
         }
       >
-        <SharePreviewPage slug={slug} />
+        <SharePreviewPage slug={slug} onNavigate={onNavigate} />
       </Suspense>
       <ToastContainer />
     </>
@@ -150,7 +166,111 @@ function ProfileRouteShell({ onNavigateHome }: { onNavigateHome: () => void }) {
   );
 }
 
-function WorkspaceApp() {
+function ExploreRouteShell({ onNavigate }: { onNavigate: (path: string) => void }) {
+  const initTheme = useThemeStore((s) => s.initTheme);
+  const initialized = useAuthStore((s) => s.initialized);
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const fetchMe = useAuthStore((s) => s.fetchMe);
+  const authModalOpen = useAuthStore((s) => s.authModalOpen);
+  const authModalTab = useAuthStore((s) => s.authModalTab);
+  const authModalHint = useAuthStore((s) => s.authModalHint);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
+  const closeAuthModal = useAuthStore((s) => s.closeAuthModal);
+
+  const consumingPendingRef = useRef(false);
+
+  useEffect(() => {
+    initTheme();
+    void fetchMe();
+  }, [initTheme, fetchMe]);
+
+  // 消费 /explore URL 上的 OAuth 错误或登录引导参数
+  useEffect(() => {
+    if (!initialized || authenticated || typeof window === 'undefined') {
+      return;
+    }
+    const url = new URL(window.location.href);
+    let mutated = false;
+
+    const authErr = url.searchParams.get('auth_error');
+    if (authErr) {
+      const friendly = mapAuthErrorMessage(authErr) ?? '登录授权未完成，请重试';
+      toast.error('第三方登录失败', friendly);
+      url.searchParams.delete('auth_error');
+      mutated = true;
+    }
+
+    const authIntent = url.searchParams.get('auth');
+    if (authIntent === 'login' || authIntent === 'register') {
+      openAuthModal(authIntent);
+      url.searchParams.delete('auth');
+      mutated = true;
+    }
+
+    if (mutated) {
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, [initialized, authenticated, openAuthModal]);
+
+  // 登录或 OAuth 回调完成后自动消费 pendingAction：复刻作品并导航回工作台进入对应会话
+  useEffect(() => {
+    if (!initialized || !authenticated || consumingPendingRef.current) return;
+    const pending = peekPendingAction();
+    if (!pending) return;
+
+    if (pending.type === 'generate') {
+      onNavigate('/');
+      return;
+    }
+
+    if (pending.type === 'fork') {
+      consumingPendingRef.current = true;
+      consumePendingAction();
+      toast.info('已登录，正在为你复刻作品…');
+      void api
+        .forkPublicShare(pending.slug)
+        .then((res) => {
+          toast.success('复刻成功，已进入你的工作台');
+          onNavigate(`/?session=${encodeURIComponent(res.session.id)}`);
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : '自动复刻作品失败';
+          toast.error('复刻作品失败', msg);
+        })
+        .finally(() => {
+          consumingPendingRef.current = false;
+        });
+    }
+  }, [initialized, authenticated, onNavigate]);
+
+  return (
+    <>
+      <Suspense
+        fallback={
+          <div className="flex h-screen w-screen items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
+            <span>正在加载作品广场…</span>
+          </div>
+        }
+      >
+        <ExplorePage onNavigate={onNavigate} />
+      </Suspense>
+
+      {!authenticated && authModalOpen && (
+        <AuthGatePage
+          mode="modal"
+          initialTab={authModalTab}
+          hint={authModalHint}
+          onClose={closeAuthModal}
+        />
+      )}
+
+      <ToastContainer />
+    </>
+  );
+}
+
+function WorkspaceApp({ onNavigate }: { onNavigate: (path: string) => void }) {
   const initTheme = useThemeStore((s) => s.initTheme);
   const initialized = useAuthStore((s) => s.initialized);
   const authenticated = useAuthStore((s) => s.authenticated);
@@ -312,7 +432,7 @@ function WorkspaceApp() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <TopHeader />
+      <TopHeader onNavigate={onNavigate} />
       <SiteAnnouncementBar />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -350,7 +470,7 @@ function WorkspaceApp() {
               <ArtifactWorkbench />
             </div>
           ) : (
-            <LandingWorkspace />
+            <LandingWorkspace onNavigate={onNavigate} />
           )}
         </main>
       </div>
@@ -395,17 +515,25 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigateHome = useCallback(() => {
-    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-      window.history.pushState(null, '', '/');
-      setPathname('/');
+  const navigate = useCallback((target: string) => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(target, window.location.origin);
+    const nextFull = `${url.pathname}${url.search}${url.hash}`;
+    const currentFull = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextFull !== currentFull) {
+      window.history.pushState(null, '', nextFull);
     }
+    setPathname(url.pathname);
   }, []);
 
-  // 严格四路隔离：1) 公开分享预览 /s/:slug  2) 管理后台 /admin*  3) 个人中心 /profile  4) 主工作台 /
+  const navigateHome = useCallback(() => {
+    navigate('/');
+  }, [navigate]);
+
+  // 严格五路隔离：1) 公开分享预览 /s/:slug  2) 管理后台 /admin*  3) 个人中心 /profile  4) 作品广场 /explore  5) 主工作台 /
   const shareSlug = matchPublicShareSlug(pathname);
   if (shareSlug) {
-    return <SharePreviewShell slug={shareSlug} />;
+    return <SharePreviewShell slug={shareSlug} onNavigate={navigate} />;
   }
   if (matchAdminRoute(pathname)) {
     return <AdminConsoleShell />;
@@ -413,7 +541,10 @@ export function App() {
   if (matchProfileRoute(pathname)) {
     return <ProfileRouteShell onNavigateHome={navigateHome} />;
   }
-  return <WorkspaceApp />;
+  if (matchExploreRoute(pathname)) {
+    return <ExploreRouteShell onNavigate={navigate} />;
+  }
+  return <WorkspaceApp onNavigate={navigate} />;
 }
 
 export default App;

@@ -5,11 +5,13 @@ import {
   ArrowRight,
   Check,
   Code2,
+  Compass,
   Copy,
   Eye,
   EyeOff,
   Flag,
   GitFork,
+  Heart,
   Loader2,
   Lock,
   Monitor,
@@ -47,6 +49,7 @@ import { compileSandboxHtml } from '../preview/sandboxCompiler';
 
 interface SharePreviewPageProps {
   slug: string;
+  onNavigate?: (path: string) => void;
 }
 
 type PageStatus = 'loading' | 'locked' | 'ready' | 'not_found' | 'disabled' | 'error';
@@ -92,7 +95,7 @@ function SnapBuildMark({ className }: { className?: string }) {
   );
 }
 
-export function SharePreviewPage({ slug }: SharePreviewPageProps) {
+export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
 
@@ -136,7 +139,8 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [copiedFile, setCopiedFile] = useState(false);
 
-  // 复刻与更多菜单
+  // 点赞、复刻与更多菜单
+  const [liking, setLiking] = useState(false);
   const [forking, setForking] = useState(false);
   const [forkAuthModalOpen, setForkAuthModalOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -296,6 +300,7 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
       files: files.map((f) => ({ path: f.path, content: f.content })),
       renderToken: nextToken,
       theme,
+      enableInspect: false,
     })
       .then((res) => {
         if (cancelled) return;
@@ -398,6 +403,40 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
       return;
     }
     await executeFork();
+  };
+
+  const handleToggleLike = async () => {
+    if (!share || liking) return;
+    const prevLiked = Boolean(share.likedByMe);
+    const prevCount = share.likeCount ?? 0;
+    const optimisticLiked = !prevLiked;
+    const optimisticCount = Math.max(0, prevCount + (optimisticLiked ? 1 : -1));
+
+    setLiking(true);
+    setShare((prev) =>
+      prev ? { ...prev, likedByMe: optimisticLiked, likeCount: optimisticCount } : prev,
+    );
+
+    try {
+      const res = await api.toggleShareLike(slug);
+      setShare((prev) =>
+        prev ? { ...prev, likedByMe: res.liked, likeCount: res.likeCount } : prev,
+      );
+    } catch (err) {
+      setShare((prev) =>
+        prev ? { ...prev, likedByMe: prevLiked, likeCount: prevCount } : prev,
+      );
+      toast.error('点赞失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLiking(false);
+    }
+  };
+
+  const handleNavigateExplore = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0 && onNavigate) {
+      e.preventDefault();
+      onNavigate('/explore');
+    }
   };
 
   const handleCopyShareUrl = async () => {
@@ -697,8 +736,42 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
           })}
         </div>
 
-        {/* 右区：查看源码 + 一键复刻 + 更多操作 */}
+        {/* 右区：作品广场轻链接 + 点赞 + 查看源码 + 一键复刻 + 更多操作 */}
         <div className="flex flex-1 items-center justify-end gap-1.5">
+          <a
+            href="/explore"
+            onClick={handleNavigateExplore}
+            title="前往作品广场发现更多作品"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <Compass className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">作品广场</span>
+          </a>
+
+          {share && (
+            <button
+              type="button"
+              disabled={liking}
+              onClick={() => void handleToggleLike()}
+              title={share.likedByMe ? '取消点赞' : '为该作品点赞'}
+              aria-pressed={Boolean(share.likedByMe)}
+              className={cn(
+                'inline-flex h-7 items-center gap-1 rounded-md border px-2 font-mono tabular-nums text-[12px] transition-colors cursor-pointer disabled:opacity-60',
+                share.likedByMe
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-500'
+                  : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Heart
+                className={cn(
+                  'h-3.5 w-3.5',
+                  share.likedByMe && 'fill-rose-500 text-rose-500',
+                )}
+              />
+              <span>{share.likeCount ?? 0}</span>
+            </button>
+          )}
+
           {share?.allowCodeView && (
             <button
               type="button"

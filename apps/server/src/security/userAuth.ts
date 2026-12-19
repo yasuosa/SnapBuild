@@ -281,7 +281,8 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
       normalizedPath === '/api/health' ||
       normalizedPath === '/api/stacks' ||
       normalizedPath === '/api/site/config' ||
-      normalizedPath === '/api/public/showcase'
+      normalizedPath === '/api/public/showcase' ||
+      normalizedPath === '/api/public/explore'
     ) {
       return true;
     }
@@ -295,8 +296,8 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
   }
 
   if (upperMethod === 'POST') {
-    // 仅放行密码解锁与举报；POST /api/public/shares/:slug/fork 必须受 requireLogin 拦截
-    if (/^\/api\/public\/shares\/[^/]+\/(?:unlock|report)$/.test(normalizedPath)) {
+    // 仅放行密码解锁、举报与点赞；POST /api/public/shares/:slug/fork 必须受 requireLogin 拦截
+    if (/^\/api\/public\/shares\/[^/]+\/(?:unlock|report|like)$/.test(normalizedPath)) {
       return true;
     }
   }

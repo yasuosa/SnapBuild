@@ -4,9 +4,19 @@ import {
   ArrowUp,
   Bot,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  ClipboardList,
+  Crosshair,
+  FileCode2,
   FolderUp,
   GitBranch,
   KeyRound,
+  ListChecks,
+  Loader2,
+  Minimize2,
   Paperclip,
   Pin,
   Plug,
@@ -20,13 +30,14 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { McpTransportType, SkillItem } from '@snapbuild/shared';
+import type { McpTransportType, SkillItem, VisualInspectAnchor } from '@snapbuild/shared';
 import {
   extractClipboardAttachmentFiles,
   extractDataTransferAttachmentFiles,
   prepareFileListForUpload,
 } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
+import { getFileBadgeInfo } from '../../lib/fileDiff';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from './AttachmentTray';
@@ -35,13 +46,13 @@ interface ChatComposerProps {
   onSubmitted?: () => void;
 }
 
-interface SlashMatch {
+interface TriggerMatch {
   start: number;
   end: number;
   query: string;
 }
 
-function detectSlashTrigger(text: string, caret: number): SlashMatch | null {
+function detectSlashTrigger(text: string, caret: number): TriggerMatch | null {
   const before = text.slice(0, caret);
   const match = /(^|[\s\n])\/([a-zA-Z0-9_-]*)$/.exec(before);
   if (!match) return null;
@@ -52,6 +63,61 @@ function detectSlashTrigger(text: string, caret: number): SlashMatch | null {
     end: caret,
     query: match[2] ?? '',
   };
+}
+
+function detectMentionTrigger(text: string, caret: number): TriggerMatch | null {
+  const before = text.slice(0, caret);
+  const match = /(^|[\s\n])@([a-zA-Z0-9_./-]*)$/.exec(before);
+  if (!match) return null;
+  const prefixLen = match[1].length;
+  const start = before.length - match[0].length + prefixLen;
+  return {
+    start,
+    end: caret,
+    query: match[2] ?? '',
+  };
+}
+
+function extractMentionedFilesFromText(text: string, availablePaths: string[]): string[] {
+  if (!text || availablePaths.length === 0) return [];
+  const availableSet = new Set(availablePaths);
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const re = /(?:^|[\s\n])@([a-zA-Z0-9_./-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const raw = match[1]?.replace(/[.,;:!?)\]]+$/, '') ?? '';
+    if (!raw || seen.has(raw)) continue;
+    if (availableSet.has(raw)) {
+      seen.add(raw);
+      found.push(raw);
+      if (found.length >= 10) break;
+    }
+  }
+  return found;
+}
+
+function formatAnchorChipLabel(anchor: VisualInspectAnchor): string {
+  if (anchor.sourceLoc && anchor.sourceLoc.trim()) {
+    const loc = anchor.sourceLoc.trim();
+    const parts = loc.split('/');
+    return parts.length > 2 ? parts.slice(-2).join('/') : loc;
+  }
+  const tag = `<${(anchor.tagName || 'el').toLowerCase()}>`;
+  if (anchor.textPreview && anchor.textPreview.trim()) {
+    const short = anchor.textPreview.trim().slice(0, 14);
+    return `${tag} ${short}${anchor.textPreview.trim().length > 14 ? '…' : ''}`;
+  }
+  return tag;
+}
+
+function formatAnchorTooltip(anchor: VisualInspectAnchor): string {
+  const lines: string[] = [`元素：<${anchor.tagName}>`];
+  if (anchor.sourceLoc) lines.push(`源码：${anchor.sourceLoc}`);
+  if (anchor.textPreview) lines.push(`文本：${anchor.textPreview}`);
+  if (anchor.selectorHint) lines.push(`选择器：${anchor.selectorHint}`);
+  lines.push('悬停可在右侧预览画布高亮定位');
+  return lines.join('\n');
 }
 
 function formatTransportShort(transport: McpTransportType): string {
@@ -65,10 +131,23 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const versions = useWorkspaceStore((s) => s.versions);
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
+  const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
+  const draftFiles = useWorkspaceStore((s) => s.draftFiles);
+  const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
   const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
   const stopGeneration = useWorkspaceStore((s) => s.stopGeneration);
   const returnToLatestVersion = useWorkspaceStore((s) => s.returnToLatestVersion);
+
+  const inspectAnchors = useWorkspaceStore((s) => s.inspectAnchors);
+  const removeInspectAnchor = useWorkspaceStore((s) => s.removeInspectAnchor);
+  const clearInspectAnchors = useWorkspaceStore((s) => s.clearInspectAnchors);
+  const setHoveredInspectAnchor = useWorkspaceStore((s) => s.setHoveredInspectAnchor);
+  const focusComposerSignal = useWorkspaceStore((s) => s.focusComposerSignal);
+  const liveTasks = useWorkspaceStore((s) => s.liveTasks);
+  const contextStatus = useWorkspaceStore((s) => s.contextStatus);
+  const compactingContext = useWorkspaceStore((s) => s.compactingContext);
+  const compactCurrentSession = useWorkspaceStore((s) => s.compactCurrentSession);
 
   const agentMode = useWorkspaceStore((s) => s.agentMode);
   const setAgentMode = useWorkspaceStore((s) => s.setAgentMode);
@@ -125,8 +204,11 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   }, [authenticated, quota, allowUserByok]);
 
   const [input, setInput] = useState('');
-  const [slashMatch, setSlashMatch] = useState<SlashMatch | null>(null);
+  const [slashMatch, setSlashMatch] = useState<TriggerMatch | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [mentionMatch, setMentionMatch] = useState<TriggerMatch | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [tasksExpanded, setTasksExpanded] = useState(false);
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
   const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -144,6 +226,70 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
       folderInputRef.current.setAttribute('directory', '');
     }
   }, []);
+
+  // 响应外部聚焦信号（如画布视觉点选、执行计划卡「补充调整」）
+  useEffect(() => {
+    if (focusComposerSignal > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusComposerSignal]);
+
+  // 任务清单清空时收拢展开状态，避免下次复用残留
+  useEffect(() => {
+    if (liveTasks.length === 0) {
+      setTasksExpanded(false);
+    }
+  }, [liveTasks.length]);
+
+  const currentVersionFilePaths = useMemo(() => {
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const deletedSet = new Set(draftDeletedPaths);
+    const paths = new Set<string>();
+    for (const f of baseFiles) {
+      if (!deletedSet.has(f.path)) paths.add(f.path);
+    }
+    for (const p of Object.keys(draftFiles)) {
+      paths.add(p);
+    }
+    return Array.from(paths).sort((a, b) => a.localeCompare(b));
+  }, [viewingVersionId, versionFilesCache, draftFiles, draftDeletedPaths]);
+
+  const hasUnsavedCodeDrafts = useMemo(() => {
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const baseMap = new Map(baseFiles.map((f) => [f.path, f.content]));
+    for (const [p, content] of Object.entries(draftFiles)) {
+      if (!baseMap.has(p) || baseMap.get(p) !== content) return true;
+    }
+    for (const delPath of draftDeletedPaths) {
+      if (baseMap.has(delPath) && !(delPath in draftFiles)) return true;
+    }
+    return false;
+  }, [viewingVersionId, versionFilesCache, draftFiles, draftDeletedPaths]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionMatch) return [];
+    const q = mentionMatch.query.trim().toLowerCase();
+    const matched = q
+      ? currentVersionFilePaths.filter((p) => p.toLowerCase().includes(q))
+      : currentVersionFilePaths;
+    return matched.slice(0, 12);
+  }, [mentionMatch, currentVersionFilePaths]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionMatch?.query, mentionCandidates.length]);
+
+  const liveTaskStats = useMemo(() => {
+    if (liveTasks.length === 0) return null;
+    const completed = liveTasks.filter((t) => t.status === 'completed').length;
+    const total = liveTasks.length;
+    const activeTask =
+      liveTasks.find((t) => t.status === 'in_progress') ??
+      liveTasks.find((t) => t.status === 'pending') ??
+      liveTasks[liveTasks.length - 1];
+    const progressPct = Math.round((completed / total) * 100);
+    return { completed, total, activeTask, progressPct };
+  }, [liveTasks]);
 
   const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
   const enabledMcpServers = useMemo(() => mcpServers.filter((srv) => srv.enabled), [mcpServers]);
@@ -249,6 +395,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
     const caret = e.target.selectionStart ?? nextVal.length;
     setInput(nextVal);
     setSlashMatch(detectSlashTrigger(nextVal, caret));
+    setMentionMatch(detectMentionTrigger(nextVal, caret));
   };
 
   const handleSelectSlashSkill = (skill: SkillItem) => {
@@ -269,6 +416,23 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
     setSlashMatch(null);
   };
 
+  const handleSelectMentionFile = (filePath: string) => {
+    if (!mentionMatch) return;
+    const before = input.slice(0, mentionMatch.start);
+    const after = input.slice(mentionMatch.end);
+    const inserted = `@${filePath} `;
+    const nextText = `${before}${inserted}${after}`;
+    setInput(nextText);
+    setMentionMatch(null);
+    const nextCaret = before.length + inserted.length;
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
   const canSubmit =
     (input.trim().length > 0 || draftAttachments.length > 0) &&
     !isGenerating &&
@@ -277,12 +441,25 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const handleSubmit = async () => {
     const trimmed = input.trim();
     if ((!trimmed && draftAttachments.length === 0) || isGenerating || uploadingAttachments) return;
+
+    if (hasUnsavedCodeDrafts) {
+      const confirmed = window.confirm(
+        '代码视图中还有未保存的本地草稿，直接发起 AI 生成将基于已保存版本执行并可能覆盖未保存改动，确定继续吗？',
+      );
+      if (!confirmed) return;
+    }
+
+    const mentionedFiles = extractMentionedFilesFromText(trimmed, currentVersionFilePaths);
     setInput('');
     setSlashMatch(null);
+    setMentionMatch(null);
     setSkillPickerOpen(false);
     setMcpPickerOpen(false);
     onSubmitted?.();
-    await sendPrompt(trimmed);
+    await sendPrompt(trimmed, {
+      ...(mentionedFiles.length > 0 ? { mentionedFiles } : {}),
+      ...(hasUnsavedCodeDrafts ? { confirmOverwriteDrafts: true } : {}),
+    });
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -344,6 +521,34 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMatch && !e.nativeEvent.isComposing && currentVersionFilePaths.length > 0) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionMatch(null);
+        return;
+      }
+      if (mentionCandidates.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setMentionIndex(
+            (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
+          );
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+          if (chosen) handleSelectMentionFile(chosen);
+          return;
+        }
+      }
+    }
+
     if (slashMatch && !e.nativeEvent.isComposing) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -377,6 +582,12 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   };
 
   const showSlashPopover = Boolean(slashMatch) && !isGenerating && enabledSkills.length > 0;
+  const showMentionPopover =
+    Boolean(mentionMatch) && !isGenerating && currentVersionFilePaths.length > 0;
+
+  const contextUsagePct = contextStatus?.usagePercent ?? null;
+  const isContextHigh = contextUsagePct !== null && contextUsagePct >= 85;
+  const isContextMedium = contextUsagePct !== null && contextUsagePct >= 70 && contextUsagePct < 85;
 
   return (
     <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
@@ -387,6 +598,83 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
           <span className="truncate font-medium">
             请先处理上方工具/脚本执行确认（或点击停止生成）
           </span>
+        </div>
+      )}
+
+      {/* 单实例可折叠实时任务清单条（与审批条同位挂载） */}
+      {liveTaskStats && (
+        <div className="mb-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+          <button
+            type="button"
+            onClick={() => setTasksExpanded((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--bg-hover)]/60 transition-colors cursor-pointer"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {liveTaskStats.completed === liveTaskStats.total ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+              ) : isGenerating ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-focus)]" />
+              ) : (
+                <ListChecks className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+              )}
+              <span className="truncate font-medium text-[var(--text-primary)]">
+                {liveTaskStats.activeTask?.title || '正在推进任务清单'}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <div className="hidden sm:block h-1 w-14 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                <div
+                  style={{ width: `${liveTaskStats.progressPct}%` }}
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    liveTaskStats.completed === liveTaskStats.total
+                      ? 'bg-[var(--status-success)]'
+                      : 'bg-[var(--accent-focus)]',
+                  )}
+                />
+              </div>
+              <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                {liveTaskStats.completed}/{liveTaskStats.total}
+              </span>
+              {tasksExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              )}
+            </div>
+          </button>
+
+          {tasksExpanded && (
+            <div className="max-h-40 space-y-1 overflow-y-auto border-t border-[var(--border-subtle)] px-3 py-2">
+              {liveTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="flex items-start gap-2 text-[11.5px] leading-snug"
+                >
+                  {task.status === 'completed' ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+                  ) : task.status === 'in_progress' ? (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-focus)]" />
+                  ) : (
+                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  )}
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 break-words',
+                      task.status === 'completed'
+                        ? 'text-[var(--text-muted)] line-through decoration-[var(--border-strong)]'
+                        : task.status === 'in_progress'
+                          ? 'font-medium text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)]',
+                    )}
+                  >
+                    {task.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -419,6 +707,68 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
       )}
 
       <div className="relative">
+        {/* `@` 快捷文件引用联想浮层 */}
+        {showMentionPopover && (
+          <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                <FileCode2 className="h-3 w-3" />
+                <span>@ 引用当前版本文件</span>
+              </span>
+              <span className="font-mono tabular-nums">
+                {mentionCandidates.length}/{currentVersionFilePaths.length}
+              </span>
+            </div>
+
+            {mentionCandidates.length === 0 ? (
+              <div className="px-3 py-3 text-center text-[12px] text-[var(--text-muted)]">
+                未找到匹配 <code className="font-mono">@{mentionMatch?.query}</code> 的文件
+              </div>
+            ) : (
+              <div className="max-h-52 overflow-y-auto p-1">
+                {mentionCandidates.map((filePath, idx) => {
+                  const active = idx === mentionIndex;
+                  const badge = getFileBadgeInfo(filePath);
+                  return (
+                    <button
+                      key={filePath}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectMentionFile(filePath);
+                      }}
+                      onMouseEnter={() => setMentionIndex(idx)}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors cursor-pointer',
+                        active ? 'bg-[var(--bg-hover)]' : 'hover:bg-[var(--bg-hover)]/60',
+                      )}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className={cn('shrink-0 font-mono text-[10px] font-bold', badge.colorClass)}>
+                          {badge.tag}
+                        </span>
+                        <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                          {badge.fileName}
+                        </span>
+                      </div>
+                      {badge.dirPath && (
+                        <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {badge.dirPath}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-1 text-[10.5px] text-[var(--text-muted)]">
+              <span>↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+              <span>最多引用 10 个文件</span>
+            </div>
+          </div>
+        )}
+
         {/* `/` 快捷技能联想浮层 */}
         {showSlashPopover && (
           <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
@@ -542,58 +892,150 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
               </p>
             </div>
           )}
-          {/* 基准版本锚点状态条 */}
+          {/* 基准版本锚点状态条 + 规划提示 + 上下文占比微标 */}
           <div
             className={cn(
               'flex items-center justify-between gap-2 rounded-t-[11px] border-b px-3 py-1.5 text-[11.5px]',
               isHistoryBranch
                 ? 'border-amber-500/25 bg-[var(--status-warning-soft)] text-[var(--text-primary)]'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]',
+                : agentMode === 'plan'
+                  ? 'border-[var(--accent-focus)]/20 bg-[var(--accent-soft)]/50 text-[var(--text-secondary)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]',
             )}
           >
             <div className="flex min-w-0 items-center gap-1.5">
-              <GitBranch
-                className={cn(
-                  'h-3 w-3 shrink-0',
-                  isHistoryBranch ? 'text-[var(--status-warning)]' : 'text-[var(--text-muted)]',
-                )}
-              />
-              {isHistoryBranch && viewingVersion ? (
-                <span className="truncate font-medium">
-                  将基于{' '}
-                  <strong className="font-mono tabular-nums text-[var(--status-warning)]">
-                    v{viewingVersion.versionNumber}
-                  </strong>{' '}
-                  生成{' '}
-                  <strong className="font-mono tabular-nums">v{nextVersionNumber}</strong>
-                </span>
-              ) : viewingVersion ? (
-                <span className="truncate">
-                  当前基于{' '}
-                  <strong className="font-mono tabular-nums text-[var(--text-secondary)]">
-                    v{viewingVersion.versionNumber}
-                  </strong>{' '}
-                  继续修改
-                </span>
+              {agentMode === 'plan' && !isHistoryBranch ? (
+                <>
+                  <ClipboardList className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+                  <span className="truncate text-[var(--accent-focus)] font-medium">
+                    只读分析出方案，确认后再动手改码
+                  </span>
+                </>
               ) : (
-                <span className="truncate">
-                  准备生成首个版本{' '}
-                  <strong className="font-mono tabular-nums text-[var(--text-secondary)]">v1</strong>
-                </span>
+                <>
+                  <GitBranch
+                    className={cn(
+                      'h-3 w-3 shrink-0',
+                      isHistoryBranch ? 'text-[var(--status-warning)]' : 'text-[var(--text-muted)]',
+                    )}
+                  />
+                  {isHistoryBranch && viewingVersion ? (
+                    <span className="truncate font-medium">
+                      将基于{' '}
+                      <strong className="font-mono tabular-nums text-[var(--status-warning)]">
+                        v{viewingVersion.versionNumber}
+                      </strong>{' '}
+                      生成{' '}
+                      <strong className="font-mono tabular-nums">v{nextVersionNumber}</strong>
+                    </span>
+                  ) : viewingVersion ? (
+                    <span className="truncate">
+                      当前基于{' '}
+                      <strong className="font-mono tabular-nums text-[var(--text-secondary)]">
+                        v{viewingVersion.versionNumber}
+                      </strong>{' '}
+                      继续修改
+                    </span>
+                  ) : (
+                    <span className="truncate">
+                      准备生成首个版本{' '}
+                      <strong className="font-mono tabular-nums text-[var(--text-secondary)]">v1</strong>
+                    </span>
+                  )}
+                </>
               )}
             </div>
 
-            {isHistoryBranch && activeVersion && (
-              <button
-                type="button"
-                onClick={() => void returnToLatestVersion()}
-                className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-              >
-                <span>切回最新 v{activeVersion.versionNumber}</span>
-                <ArrowRight className="h-3 w-3" />
-              </button>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {/* 极简上下文占比微标：<70% 静音灰，>=85% 琥珀色并支持点击压缩 */}
+              {contextUsagePct !== null && (
+                isContextHigh || isContextMedium ? (
+                  <button
+                    type="button"
+                    disabled={isGenerating || compactingContext}
+                    onClick={() => void compactCurrentSession()}
+                    title={`上下文估算占比 ${contextUsagePct}%（${contextStatus?.estimatedTokens.toLocaleString() ?? 0} / ${contextStatus?.contextBudgetTokens.toLocaleString() ?? 100000} tok），点击立即压缩历史记忆`}
+                    className={cn(
+                      'inline-flex h-5 shrink-0 items-center gap-1 rounded-full border px-1.5 font-mono tabular-nums text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
+                      isContextHigh
+                        ? 'border-[var(--status-warning)]/45 bg-[var(--status-warning-soft)] text-[var(--status-warning)] hover:brightness-105'
+                        : 'border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {compactingContext ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Minimize2 className="h-2.5 w-2.5" />
+                    )}
+                    <span>
+                      {compactingContext
+                        ? '压缩中…'
+                        : isContextHigh
+                          ? `上下文 ${contextUsagePct}% · 压缩`
+                          : `上下文 ${contextUsagePct}%`}
+                    </span>
+                  </button>
+                ) : (
+                  <span
+                    title={`上下文估算占比 ${contextUsagePct}%（${contextStatus?.estimatedTokens.toLocaleString() ?? 0} / ${contextStatus?.contextBudgetTokens.toLocaleString() ?? 100000} tok）`}
+                    className="inline-flex shrink-0 items-center font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]"
+                  >
+                    上下文 {contextUsagePct}%
+                  </span>
+                )
+              )}
+
+              {isHistoryBranch && activeVersion && (
+                <button
+                  type="button"
+                  onClick={() => void returnToLatestVersion()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  <span>切回最新 v{activeVersion.versionNumber}</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* 视觉点选定位锚点芯片栏（悬停反向高亮预览元素） */}
+          {inspectAnchors.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-subtle)]/70 bg-[var(--accent-soft)]/35 px-2.5 py-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {inspectAnchors.map((anchor) => (
+                  <span
+                    key={anchor.id}
+                    title={formatAnchorTooltip(anchor)}
+                    onMouseEnter={() => setHoveredInspectAnchor(anchor)}
+                    onMouseLeave={() => setHoveredInspectAnchor(null)}
+                    className="inline-flex max-w-[230px] items-center gap-1 rounded-full border border-[var(--accent-focus)]/35 bg-[var(--bg-surface)] pl-2 pr-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)] hover:border-[var(--accent-focus)] transition-colors"
+                  >
+                    <Crosshair className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+                    <span className="truncate">{formatAnchorChipLabel(anchor)}</span>
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => removeInspectAnchor(anchor.id)}
+                      aria-label={`移除定位元素 ${anchor.tagName}`}
+                      className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              {inspectAnchors.length > 1 && (
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => clearInspectAnchors()}
+                  className="shrink-0 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          )}
 
           {/* 已挂载 Skill 胶囊栏 + 作用域切换 */}
           {selectedSkillSlugs.length > 0 && (
@@ -673,12 +1115,16 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
             onPaste={handlePaste}
             onClick={(e) => {
               const target = e.currentTarget;
-              setSlashMatch(detectSlashTrigger(target.value, target.selectionStart ?? target.value.length));
+              const caret = target.selectionStart ?? target.value.length;
+              setSlashMatch(detectSlashTrigger(target.value, caret));
+              setMentionMatch(detectMentionTrigger(target.value, caret));
             }}
             placeholder={
               isGenerating
                 ? '正在流式生成中，可随时点击右侧按钮停止…'
-                : '描述需求，或直接粘贴截图 / 拖入文件与文件夹…（输入 / 快捷挂载 Skill）'
+                : agentMode === 'plan'
+                  ? '描述想改造的功能，AI 将只读分析并先给出执行计划…（支持 @ 引用文件、/ 挂载 Skill）'
+                  : '描述需求，或直接粘贴截图 / 拖入文件…（输入 @ 引用文件，/ 挂载 Skill）'
             }
             className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-65"
           />
@@ -686,7 +1132,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
           {/* 底部操作栏：模式切换 + Skill/MCP 快捷挂载 + 发送/停止（窄栏自动折行零重叠） */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pb-2.5 pt-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              {/* Agent / 快速 模式切换胶囊 */}
+              {/* 规划 / 构建 / 快速 三段模式切换胶囊 */}
               <div
                 className="inline-flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
                 role="group"
@@ -695,8 +1141,23 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 <button
                   type="button"
                   disabled={isGenerating}
+                  onClick={() => setAgentMode('plan')}
+                  title="规划模式：只读分析项目并输出结构化方案，确认后再动手改码"
+                  className={cn(
+                    'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                    agentMode === 'plan'
+                      ? 'bg-[var(--bg-elevated)] text-[var(--accent-focus)] shadow-xs border border-[var(--accent-focus)]/35'
+                      : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  <ClipboardList className="h-3 w-3" />
+                  <span>规划</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isGenerating}
                   onClick={() => setAgentMode('agent')}
-                  title="Agent 模式：多步工具探索、增量改码与构建预检自愈"
+                  title="构建模式：多步工具探索、增量改码与构建预检自愈"
                   className={cn(
                     'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
                     agentMode === 'agent'
@@ -705,7 +1166,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   )}
                 >
                   <Bot className="h-3 w-3" />
-                  <span>Agent</span>
+                  <span>构建</span>
                 </button>
                 <button
                   type="button"

@@ -497,6 +497,67 @@ CREATE TABLE IF NOT EXISTS user_byok_prefs (
 );
 `;
 
+const MIGRATION_7_NEW_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS share_likes (
+  share_id TEXT NOT NULL REFERENCES shared_artifacts(id) ON DELETE CASCADE,
+  actor_key TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (share_id, actor_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_share_likes_share
+  ON share_likes(share_id);
+`;
+
+const MIGRATION_7_REBUILD_RUNS_SQL = `
+DROP TABLE IF EXISTS generation_runs_v7;
+
+CREATE TABLE generation_runs_v7 (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id TEXT NULL,
+  base_version_id TEXT NULL,
+  result_version_id TEXT NULL,
+  mode TEXT NOT NULL DEFAULT 'agent' CHECK(mode IN ('agent', 'fast', 'plan')),
+  provider_id TEXT NOT NULL,
+  model_name TEXT NOT NULL,
+  active_skills_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'aborted', 'error')),
+  step_count INTEGER NOT NULL DEFAULT 0,
+  tool_call_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  is_byok INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT NULL,
+  error_message TEXT NULL,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER NULL
+);
+
+INSERT INTO generation_runs_v7 (
+  id, session_id, message_id, base_version_id, result_version_id,
+  mode, provider_id, model_name, active_skills_json, status,
+  step_count, tool_call_count, input_tokens, output_tokens,
+  cached_input_tokens, is_byok, duration_ms, error_code, error_message,
+  created_at, finished_at
+)
+SELECT
+  id, session_id, message_id, base_version_id, result_version_id,
+  mode, provider_id, model_name, active_skills_json, status,
+  step_count, tool_call_count, input_tokens, output_tokens,
+  cached_input_tokens, is_byok, duration_ms, error_code, error_message,
+  created_at, finished_at
+FROM generation_runs;
+
+DROP TABLE generation_runs;
+ALTER TABLE generation_runs_v7 RENAME TO generation_runs;
+
+CREATE INDEX IF NOT EXISTS idx_runs_session_created
+  ON generation_runs(session_id, created_at DESC);
+`;
+
 function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
   const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: unknown }>;
   const cols = new Set<string>();
@@ -618,6 +679,54 @@ function runMigrations(db: DatabaseSync): void {
         `INSERT INTO schema_migrations (version, name, applied_at) VALUES (6, '006_m41_quotas_byok_and_ops', ?)`,
       ).run(Date.now());
     });
+  }
+
+  if (!applied.has(7)) {
+    // SQLite 仅在事务外允许切换 foreign_keys；重建 generation_runs 扩展 mode 支持 'plan' 时避免级联误删 generation_steps
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      withTransaction(db, () => {
+        const sessionCols = getTableColumns(db, 'sessions');
+        if (!sessionCols.has('context_summary')) {
+          db.exec("ALTER TABLE sessions ADD COLUMN context_summary TEXT NOT NULL DEFAULT '';");
+        }
+        if (!sessionCols.has('context_compacted_count')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN context_compacted_count INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!sessionCols.has('context_summary_updated_at')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN context_summary_updated_at INTEGER NULL;');
+        }
+
+        const shareCols = getTableColumns(db, 'shared_artifacts');
+        if (!shareCols.has('explore_status')) {
+          db.exec("ALTER TABLE shared_artifacts ADD COLUMN explore_status TEXT NOT NULL DEFAULT 'none';");
+        }
+        if (!shareCols.has('explore_category')) {
+          db.exec("ALTER TABLE shared_artifacts ADD COLUMN explore_category TEXT NOT NULL DEFAULT 'other';");
+        }
+        if (!shareCols.has('explore_tags_json')) {
+          db.exec("ALTER TABLE shared_artifacts ADD COLUMN explore_tags_json TEXT NOT NULL DEFAULT '[]';");
+        }
+        if (!shareCols.has('explore_reject_reason')) {
+          db.exec('ALTER TABLE shared_artifacts ADD COLUMN explore_reject_reason TEXT NULL;');
+        }
+        if (!shareCols.has('like_count')) {
+          db.exec('ALTER TABLE shared_artifacts ADD COLUMN like_count INTEGER NOT NULL DEFAULT 0;');
+        }
+
+        db.exec(
+          'CREATE INDEX IF NOT EXISTS idx_shared_artifacts_explore ON shared_artifacts(explore_status, featured DESC, status, updated_at DESC);',
+        );
+        db.exec(MIGRATION_7_NEW_TABLES_SQL);
+        db.exec(MIGRATION_7_REBUILD_RUNS_SQL);
+
+        db.prepare(
+          `INSERT INTO schema_migrations (version, name, applied_at) VALUES (7, '007_m42_plan_context_and_explore', ?)`,
+        ).run(Date.now());
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
   }
 }
 

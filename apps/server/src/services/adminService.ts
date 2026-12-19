@@ -222,6 +222,7 @@ export function listAdminShares(
   db: DatabaseSync,
   filter: {
     status?: ShareStatus;
+    exploreStatus?: import('@snapbuild/shared').ExploreReviewStatus;
     q?: string;
     page: number;
     pageSize: number;
@@ -273,10 +274,47 @@ export function updateAdminShare(
         ? null
         : explicitReason;
 
+  if (
+    (params.input.exploreStatus === 'approved' || params.input.featured === true) &&
+    existing.hasPassword
+  ) {
+    throw new AppError(
+      400,
+      'EXPLORE_PASSWORD_FORBIDDEN',
+      '设置了访问密码的分享不可通过上架到作品广场或设为精选',
+    );
+  }
+
+  let nextExploreStatus = params.input.exploreStatus;
+  let nextFeatured = params.input.featured;
+
+  // 审核驳回或撤出广场时联动取消精选；单独开启精选且未指定审核态时自动通过上架，确保精选与过审一致
+  if (nextExploreStatus === 'rejected' || nextExploreStatus === 'none') {
+    nextFeatured = false;
+  } else if (
+    nextFeatured === true &&
+    nextExploreStatus === undefined &&
+    existing.exploreStatus !== 'approved'
+  ) {
+    nextExploreStatus = 'approved';
+  }
+
+  const normalizedExploreRejectReason =
+    nextExploreStatus === 'rejected'
+      ? (params.input.exploreRejectReason?.trim() || '暂不符合作品广场收录标准')
+      : nextExploreStatus !== undefined
+        ? null
+        : params.input.exploreRejectReason !== undefined
+          ? params.input.exploreRejectReason?.trim() || null
+          : undefined;
+
   const updated = adminUpdateShareRecord(db, params.shareId, {
     status: params.input.status,
     disableReason: normalizedReason,
-    featured: params.input.featured,
+    featured: nextFeatured,
+    exploreStatus: nextExploreStatus,
+    exploreCategory: params.input.exploreCategory,
+    exploreRejectReason: normalizedExploreRejectReason,
   });
   if (!updated) {
     throw new AppError(404, 'SHARE_NOT_FOUND', '分享记录不存在');
@@ -294,11 +332,16 @@ export function updateAdminShare(
         status: existing.status,
         disableReason: existing.disableReason,
         featured: existing.featured,
+        exploreStatus: existing.exploreStatus,
+        exploreCategory: existing.exploreCategory,
       },
       after: {
         status: updated.status,
         disableReason: updated.disableReason,
         featured: updated.featured,
+        exploreStatus: updated.exploreStatus,
+        exploreCategory: updated.exploreCategory,
+        exploreRejectReason: updated.exploreRejectReason,
       },
     },
     ipHash: params.ipHash,

@@ -24,6 +24,7 @@ export interface SandboxCompileInput {
   files: SandboxVirtualFile[];
   renderToken: string;
   theme?: 'dark' | 'light';
+  enableInspect?: boolean;
 }
 
 export interface SandboxCompileResult {
@@ -112,12 +113,556 @@ function buildCspContent(origin: string, allowEval: boolean): string {
   ].join('; ');
 }
 
+const SKIP_HTML_LOC_TAGS = new Set([
+  'html',
+  'head',
+  'meta',
+  'link',
+  'title',
+  'base',
+  'noscript',
+  'script',
+  'style',
+  'template',
+  'slot',
+  'br',
+  'wbr',
+  'param',
+  'source',
+  'track',
+  'col',
+  'transition',
+  'transition-group',
+  'keep-alive',
+  'teleport',
+  'suspense',
+  'component',
+]);
+
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+
+function countNewlines(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function escapeHtmlAttrValue(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function findRawTextCloseEnd(source: string, tagNameLower: string, fromIndex: number): number {
+  const closeRe = new RegExp(`</${tagNameLower}\\s*>`, 'gi');
+  closeRe.lastIndex = fromIndex;
+  const match = closeRe.exec(source);
+  return match ? match.index + match[0].length : source.length;
+}
+
 /**
- * 注入到隔离 iframe 内的通信桥与错误捕获脚本。
- * 每帧携带随机 renderToken，宿主严格校验 event.source 与 renderToken 后才采信。
+ * 为原生 HTML 或 Vue <template> 的可见开始标签按原始行号轻量注入 data-snap-loc="路径:行号"。
+ * 使用引号感知扫描，避免误伤属性表达式（如 Vue @click="a > b"）、注释与 script/style 内容体。
  */
-function buildBridgeScript(renderToken: string, hostOrigin: string): string {
+function injectHtmlSourceLocs(source: string, filePath: string, startLine = 1): string {
+  if (!source) return source;
+  const len = source.length;
+  const safePath = escapeHtmlAttrValue(filePath);
+  const chunks: string[] = [];
+  let lastEmit = 0;
+  let i = 0;
+  let line = startLine;
+
+  while (i < len) {
+    const lt = source.indexOf('<', i);
+    if (lt === -1) break;
+    line += countNewlines(source, i, lt);
+    i = lt;
+
+    // 跳过 HTML 注释并同步维护行号
+    if (source.startsWith('<!--', i)) {
+      const end = source.indexOf('-->', i + 4);
+      const next = end === -1 ? len : end + 3;
+      line += countNewlines(source, i, next);
+      i = next;
+      continue;
+    }
+
+    const nextChar = source[i + 1];
+    // 跳过 DOCTYPE / CDATA / 处理指令
+    if (nextChar === '!' || nextChar === '?') {
+      if (source.startsWith('<![CDATA[', i)) {
+        const end = source.indexOf(']]>', i + 9);
+        const next = end === -1 ? len : end + 3;
+        line += countNewlines(source, i, next);
+        i = next;
+      } else {
+        const end = source.indexOf('>', i + 2);
+        const next = end === -1 ? len : end + 1;
+        line += countNewlines(source, i, next);
+        i = next;
+      }
+      continue;
+    }
+
+    // 跳过闭合标签
+    if (nextChar === '/') {
+      const end = source.indexOf('>', i + 2);
+      const next = end === -1 ? len : end + 1;
+      line += countNewlines(source, i, next);
+      i = next;
+      continue;
+    }
+
+    // 文本里的孤立 '<'（例如 `a < 5`）直接略过
+    if (!nextChar || !/[A-Za-z]/.test(nextChar)) {
+      i++;
+      continue;
+    }
+
+    const tagStartLine = line;
+    let nameEnd = i + 2;
+    while (nameEnd < len && /[A-Za-z0-9:_-]/.test(source[nameEnd])) {
+      nameEnd++;
+    }
+    const tagNameLower = source.slice(i + 1, nameEnd).toLowerCase();
+    const afterName = source[nameEnd];
+    if (afterName && !/[\s/>]/.test(afterName)) {
+      i = nameEnd;
+      continue;
+    }
+
+    let j = nameEnd;
+    let quote: '"' | "'" | null = null;
+    let tagNewlines = 0;
+    let lastUnquotedNonWsIdx = -1;
+
+    while (j < len) {
+      const ch = source[j];
+      if (ch === '\n') tagNewlines++;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      } else if (!/\s/.test(ch)) {
+        lastUnquotedNonWsIdx = j;
+      }
+      j++;
+    }
+
+    if (j >= len) break;
+
+    const tagEnd = j;
+    const isSelfClosing = lastUnquotedNonWsIdx !== -1 && source[lastUnquotedNonWsIdx] === '/';
+    const attrSlice = source.slice(nameEnd, tagEnd);
+
+    if (!SKIP_HTML_LOC_TAGS.has(tagNameLower) && !/\bdata-snap-loc\s*=/i.test(attrSlice)) {
+      const insertPos = isSelfClosing ? lastUnquotedNonWsIdx : tagEnd;
+      chunks.push(source.slice(lastEmit, insertPos));
+      chunks.push(
+        isSelfClosing
+          ? ` data-snap-loc="${safePath}:${tagStartLine}" `
+          : ` data-snap-loc="${safePath}:${tagStartLine}"`,
+      );
+      lastEmit = insertPos;
+    }
+
+    line += tagNewlines;
+    i = tagEnd + 1;
+
+    if (!isSelfClosing && RAW_TEXT_TAGS.has(tagNameLower)) {
+      const closeEnd = findRawTextCloseEnd(source, tagNameLower, i);
+      line += countNewlines(source, i, closeEnd);
+      i = closeEnd;
+    }
+  }
+
+  if (lastEmit === 0) return source;
+  chunks.push(source.slice(lastEmit));
+  return chunks.join('');
+}
+
+function extractVueTemplateBlock(source: string): { body: string; startLine: number } | null {
+  const openMatch = /<template(?:\s[^>]*)?>/i.exec(source);
+  if (!openMatch || openMatch.index === undefined) return null;
+
+  const contentStart = openMatch.index + openMatch[0].length;
+  const tokenRe = /<\/?template(?:\s[^>]*)?>/gi;
+  tokenRe.lastIndex = contentStart;
+
+  let depth = 1;
+  let contentEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(source)) !== null) {
+    if (match[0].startsWith('</')) {
+      depth--;
+      if (depth === 0) {
+        contentEnd = match.index;
+        break;
+      }
+    } else if (!match[0].endsWith('/>')) {
+      depth++;
+    }
+  }
+
+  if (contentEnd === -1) return null;
+
+  return {
+    body: source.slice(contentStart, contentEnd),
+    startLine: 1 + countNewlines(source, 0, contentStart),
+  };
+}
+
+/**
+ * 注入到隔离 iframe 内的通信桥、错误捕获与（工作台专用）视觉点选定位脚本。
+ * 每帧携带随机 renderToken，宿主与沙箱双向严格校验来源与 renderToken。
+ */
+function buildBridgeScript(
+  renderToken: string,
+  hostOrigin: string,
+  enableInspect: boolean,
+): string {
   const safeOrigin = hostOrigin && hostOrigin !== 'null' ? hostOrigin : '*';
+  const inspectBlock = enableInspect
+    ? `
+  var inspectEnabled = false;
+  var overlayStyle = null;
+  var overlayBox = null;
+  var overlayLabel = null;
+  var hoveredEl = null;
+  var flashTimer = null;
+  var isFlashing = false;
+
+  function ensureOverlay() {
+    var root = document.documentElement || document.body;
+    if (!root) return false;
+    if (!overlayStyle || !overlayStyle.isConnected) {
+      overlayStyle = document.createElement('style');
+      overlayStyle.setAttribute('data-snap-inspect-ui', '1');
+      overlayStyle.textContent =
+        'html[data-snap-inspect-active="1"], html[data-snap-inspect-active="1"] * { cursor: crosshair !important; }' +
+        '@keyframes snapInspectPulse { 0% { box-shadow: 0 0 0 0 rgba(99,102,241,0.55); opacity: 1; } 50% { box-shadow: 0 0 0 6px rgba(99,102,241,0.18); opacity: 0.92; } 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0); opacity: 1; } }';
+      (document.head || root).appendChild(overlayStyle);
+    }
+    if (!overlayBox || !overlayBox.isConnected) {
+      overlayBox = document.createElement('div');
+      overlayBox.setAttribute('data-snap-inspect-ui', '1');
+      overlayBox.style.cssText =
+        'position:fixed;z-index:2147483646;pointer-events:none;box-sizing:border-box;display:none;' +
+        'border:2px solid #6366f1;background:rgba(99,102,241,0.14);border-radius:4px;' +
+        'transition:top 60ms ease,left 60ms ease,width 60ms ease,height 60ms ease,opacity 120ms ease;';
+      root.appendChild(overlayBox);
+    }
+    if (!overlayLabel || !overlayLabel.isConnected) {
+      overlayLabel = document.createElement('div');
+      overlayLabel.setAttribute('data-snap-inspect-ui', '1');
+      overlayLabel.style.cssText =
+        'position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;display:none;' +
+        'font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;' +
+        'font-size:11px;line-height:1.3;font-weight:500;white-space:nowrap;' +
+        'max-width:min(360px,calc(100vw - 16px));overflow:hidden;text-overflow:ellipsis;' +
+        'padding:2px 7px;border-radius:4px;background:#4f46e5;color:#ffffff;' +
+        'box-shadow:0 4px 12px rgba(15,23,42,0.28);';
+      root.appendChild(overlayLabel);
+    }
+    return true;
+  }
+
+  function hideOverlay() {
+    if (overlayBox) {
+      overlayBox.style.display = 'none';
+      overlayBox.style.animation = '';
+    }
+    if (overlayLabel) {
+      overlayLabel.style.display = 'none';
+    }
+  }
+
+  function getClassString(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    if (el.getAttribute) return el.getAttribute('class') || '';
+    return '';
+  }
+
+  function getSourceLoc(el) {
+    if (!el) return null;
+    var own = el.getAttribute ? el.getAttribute('data-snap-loc') : null;
+    if (own) return own;
+    var anc = el.closest ? el.closest('[data-snap-loc]') : null;
+    return anc ? anc.getAttribute('data-snap-loc') : null;
+  }
+
+  function resolveInspectTarget(raw) {
+    var el = raw;
+    if (!el) return null;
+    if (el.nodeType !== 1) el = el.parentElement;
+    if (!el || el.nodeType !== 1) return null;
+    if (el.closest && el.closest('[data-snap-inspect-ui]')) return null;
+    if (el === document.documentElement) return null;
+    var tag = (el.tagName || '').toLowerCase();
+    if (
+      !el.getAttribute('data-snap-loc') &&
+      (tag === 'path' || tag === 'circle' || tag === 'rect' || tag === 'line' ||
+       tag === 'polyline' || tag === 'polygon' || tag === 'g' || tag === 'ellipse')
+    ) {
+      var locHost = el.closest ? el.closest('[data-snap-loc]') : null;
+      if (locHost) return locHost;
+      var svgHost = el.closest ? el.closest('svg') : null;
+      if (svgHost) return svgHost;
+    }
+    return el;
+  }
+
+  function buildSelectorHint(el) {
+    var parts = [];
+    var curr = el;
+    var depth = 0;
+    while (curr && curr.nodeType === 1 && depth < 4) {
+      var tag = (curr.tagName || 'div').toLowerCase();
+      if (tag === 'html' || tag === 'body') break;
+      var id = curr.getAttribute ? curr.getAttribute('id') : '';
+      if (id && /^[A-Za-z_][A-Za-z0-9_-]{0,40}$/.test(id)) {
+        parts.unshift(tag + '#' + id);
+        break;
+      }
+      var part = tag;
+      var clsStr = getClassString(curr).trim();
+      if (clsStr) {
+        var tokens = clsStr.split(/\\s+/).filter(function(c) {
+          return /^[A-Za-z_-][A-Za-z0-9_-]{1,28}$/.test(c);
+        }).slice(0, 2);
+        if (tokens.length > 0) {
+          part += '.' + tokens.join('.');
+        }
+      }
+      var parent = curr.parentElement;
+      if (parent) {
+        var sameTagIdx = 0;
+        var sameTagTotal = 0;
+        var children = parent.children;
+        for (var k = 0; k < children.length; k++) {
+          if (children[k].tagName === curr.tagName) {
+            sameTagTotal++;
+            if (children[k] === curr) sameTagIdx = sameTagTotal;
+          }
+        }
+        if (sameTagTotal > 1 && sameTagIdx > 0) {
+          part += ':nth-of-type(' + sameTagIdx + ')';
+        }
+      }
+      parts.unshift(part);
+      curr = parent;
+      depth++;
+    }
+    return parts.join(' > ').slice(0, 140);
+  }
+
+  function paintOverlay(el, pulse) {
+    if (!el || !el.getBoundingClientRect) {
+      hideOverlay();
+      return;
+    }
+    if (!ensureOverlay()) return;
+    var rect = el.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) {
+      hideOverlay();
+      return;
+    }
+    overlayBox.style.display = 'block';
+    overlayBox.style.top = rect.top + 'px';
+    overlayBox.style.left = rect.left + 'px';
+    overlayBox.style.width = rect.width + 'px';
+    overlayBox.style.height = rect.height + 'px';
+    overlayBox.style.animation = pulse ? 'snapInspectPulse 450ms ease-in-out 2' : '';
+
+    var tag = (el.tagName || 'element').toLowerCase();
+    var loc = getSourceLoc(el);
+    var clsFirst = getClassString(el).trim().split(/\\s+/)[0] || '';
+    var labelText = '<' + tag + '>' + (loc ? (' · ' + loc) : (clsFirst ? ('.' + clsFirst.slice(0, 24)) : ''));
+    overlayLabel.textContent = labelText;
+    overlayLabel.style.display = 'block';
+
+    var labelH = overlayLabel.offsetHeight || 20;
+    var labelW = overlayLabel.offsetWidth || 120;
+    var topPos = rect.top - labelH - 6;
+    if (topPos < 6) {
+      var belowPos = rect.bottom + 6;
+      topPos = belowPos + labelH <= window.innerHeight - 4 ? belowPos : Math.max(6, rect.top + 6);
+    }
+    var leftPos = Math.max(6, Math.min(rect.left, window.innerWidth - labelW - 6));
+    overlayLabel.style.top = topPos + 'px';
+    overlayLabel.style.left = leftPos + 'px';
+  }
+
+  function onPointerMove(e) {
+    if (!inspectEnabled) return;
+    e.stopPropagation();
+    var target = resolveInspectTarget(e.target);
+    if (target !== hoveredEl) {
+      hoveredEl = target;
+    }
+    if (target) {
+      paintOverlay(target, false);
+    } else if (!isFlashing) {
+      hideOverlay();
+    }
+  }
+
+  function onBlockPointer(e) {
+    if (!inspectEnabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+  }
+
+  function onInspectClick(e) {
+    if (!inspectEnabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    var target = resolveInspectTarget(e.target) || hoveredEl;
+    if (!target) return;
+    var tagName = (target.tagName || 'div').toLowerCase();
+    var sourceLoc = getSourceLoc(target);
+    var rawText = (typeof target.innerText === 'string' && target.innerText) || target.textContent || '';
+    var textPreview = rawText.replace(/\\s+/g, ' ').trim().slice(0, 60);
+    var classPreview = getClassString(target).replace(/\\s+/g, ' ').trim().slice(0, 80);
+    var selectorHint = buildSelectorHint(target);
+    paintOverlay(target, true);
+    post('inspect_select', {
+      tagName: tagName,
+      sourceLoc: sourceLoc,
+      textPreview: textPreview,
+      selectorHint: selectorHint,
+      classPreview: classPreview,
+      shiftKey: Boolean(e.shiftKey)
+    });
+  }
+
+  function onInspectScrollOrResize() {
+    if (inspectEnabled && hoveredEl && hoveredEl.isConnected && !isFlashing) {
+      paintOverlay(hoveredEl, false);
+    }
+  }
+
+  function onInspectPointerLeave() {
+    if (inspectEnabled && !isFlashing) {
+      hoveredEl = null;
+      hideOverlay();
+    }
+  }
+
+  function setInspectEnabled(next) {
+    var enabled = Boolean(next);
+    if (inspectEnabled === enabled) return;
+    inspectEnabled = enabled;
+    var docEl = document.documentElement;
+    if (enabled) {
+      ensureOverlay();
+      if (docEl) docEl.setAttribute('data-snap-inspect-active', '1');
+      window.addEventListener('pointermove', onPointerMove, true);
+      window.addEventListener('pointerdown', onBlockPointer, true);
+      window.addEventListener('mousedown', onBlockPointer, true);
+      window.addEventListener('click', onInspectClick, true);
+      window.addEventListener('scroll', onInspectScrollOrResize, true);
+      window.addEventListener('resize', onInspectScrollOrResize, true);
+      document.addEventListener('pointerleave', onInspectPointerLeave, true);
+    } else {
+      if (docEl) docEl.removeAttribute('data-snap-inspect-active');
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerdown', onBlockPointer, true);
+      window.removeEventListener('mousedown', onBlockPointer, true);
+      window.removeEventListener('click', onInspectClick, true);
+      window.removeEventListener('scroll', onInspectScrollOrResize, true);
+      window.removeEventListener('resize', onInspectScrollOrResize, true);
+      document.removeEventListener('pointerleave', onInspectPointerLeave, true);
+      hoveredEl = null;
+      if (!isFlashing) hideOverlay();
+    }
+  }
+
+  function highlightAnchor(payload) {
+    if (flashTimer) {
+      window.clearTimeout(flashTimer);
+      flashTimer = null;
+    }
+    isFlashing = false;
+    if (!payload || (!payload.sourceLoc && !payload.selectorHint)) {
+      if (!inspectEnabled) hideOverlay();
+      return;
+    }
+    var target = null;
+    if (payload.selectorHint) {
+      try {
+        var bySel = document.querySelector(payload.selectorHint);
+        if (bySel && (!payload.sourceLoc || getSourceLoc(bySel) === payload.sourceLoc)) {
+          target = bySel;
+        }
+      } catch (_) {}
+    }
+    if (!target && payload.sourceLoc) {
+      var escapedLoc = String(payload.sourceLoc).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+      try {
+        target = document.querySelector('[data-snap-loc="' + escapedLoc + '"]');
+      } catch (_) {}
+    }
+    if (!target && payload.selectorHint) {
+      try {
+        target = document.querySelector(payload.selectorHint);
+      } catch (_) {}
+    }
+    if (!target) {
+      if (!inspectEnabled) hideOverlay();
+      return;
+    }
+    try {
+      target.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    } catch (_) {}
+    isFlashing = true;
+    paintOverlay(target, true);
+    flashTimer = window.setTimeout(function() {
+      flashTimer = null;
+      isFlashing = false;
+      if (inspectEnabled && hoveredEl && hoveredEl.isConnected) {
+        paintOverlay(hoveredEl, false);
+      } else {
+        hideOverlay();
+      }
+    }, 900);
+  }
+
+  window.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && inspectEnabled) {
+      e.preventDefault();
+      post('inspect_escape', {});
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'i' || e.key === 'I' || e.code === 'KeyI')) {
+      e.preventDefault();
+      post('inspect_toggle_shortcut', {});
+    }
+  }, true);
+
+  window.addEventListener('message', function(event) {
+    if (event.source !== window.parent) return;
+    if (TARGET_ORIGIN !== '*' && event.origin !== TARGET_ORIGIN) return;
+    var d = event.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.source !== 'snapbuild-host' || d.renderToken !== TOKEN) return;
+    if (d.type === 'toggle_inspect') {
+      setInspectEnabled(Boolean(d.payload && d.payload.enabled));
+    } else if (d.type === 'highlight_anchor') {
+      highlightAnchor(d.payload || null);
+    }
+  });
+`
+    : '';
+
   return `
 (function() {
   var TOKEN = ${JSON.stringify(renderToken)};
@@ -173,18 +718,19 @@ function buildBridgeScript(renderToken: string, hostOrigin: string): string {
     if (typeof orig !== 'function') return;
     console[level] = function() {
       try {
-        if (consoleCount < 80) {
+        if (consoleCount < 120) {
           consoleCount++;
           var args = Array.prototype.slice.call(arguments, 0, 5).map(function(arg) {
             if (typeof arg === 'string') return arg.slice(0, 300);
             try { return JSON.stringify(arg).slice(0, 300); } catch (_) { return String(arg).slice(0, 300); }
           });
-          post('console', { level: level, args: args });
+          post('console', { level: level, args: args, timestamp: Date.now() });
         }
       } catch (_) {}
       return orig.apply(console, arguments);
     };
   });
+${inspectBlock}
 })();
 `.trim();
 }
@@ -300,8 +846,9 @@ function transformVueSfc(
   source: string,
   filePath: string,
   collectedCss: Map<string, string>,
+  enableInspect: boolean,
 ): { code: string; loader: esbuild.Loader } {
-  const templateMatch = /<template[^>]*>([\s\S]*?)<\/template>/i.exec(source);
+  const templateBlock = extractVueTemplateBlock(source);
   const scriptMatch = /<script([^>]*)>([\s\S]*?)<\/script>/i.exec(source);
   const styleRegex = /<style[^>]*>([\s\S]*?)<\/style>/gi;
 
@@ -314,7 +861,12 @@ function transformVueSfc(
     }
   }
 
-  const templateHtml = templateMatch?.[1]?.trim() ?? '';
+  const rawTemplateBody = templateBlock?.body ?? '';
+  const instrumentedTemplate =
+    enableInspect && templateBlock
+      ? injectHtmlSourceLocs(rawTemplateBody, filePath, templateBlock.startLine)
+      : rawTemplateBody;
+  const templateHtml = instrumentedTemplate.trim();
   if (!scriptMatch) {
     return {
       code: `export default { template: ${JSON.stringify(templateHtml)} };`,
@@ -398,15 +950,17 @@ function compileHtmlStack(
   origin: string,
   renderToken: string,
   theme: 'dark' | 'light',
+  enableInspect: boolean,
 ): SandboxCompileResult {
   const warnings: string[] = [];
   const rawHtml = fileMap.get(entryPath) ?? '';
   const entryDir = dirname(entryPath);
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, false);
-  const bridgeScript = buildBridgeScript(renderToken, origin);
+  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect);
 
-  let html = rawHtml;
+  // 先在原始源码上按真实行号注入定位标记，避免后续内联脚本/头标签导致行号偏移
+  let html = enableInspect ? injectHtmlSourceLocs(rawHtml, entryPath, 1) : rawHtml;
 
   // 移除可能触发 CSP 报错的外网 CDN 脚本（如 cdn.tailwindcss.com）
   html = html.replace(
@@ -673,7 +1227,15 @@ function formatEsbuildError(err: unknown): Error {
 export async function compileSandboxHtml(
   input: SandboxCompileInput,
 ): Promise<SandboxCompileResult> {
-  const { frontendStack, backendStack, entryFile, files, renderToken, theme = 'dark' } = input;
+  const {
+    frontendStack,
+    backendStack,
+    entryFile,
+    files,
+    renderToken,
+    theme = 'dark',
+    enableInspect = false,
+  } = input;
   const origin = window.location.origin;
   const fileMap = buildFrontendFileMap(files);
 
@@ -687,7 +1249,7 @@ export async function compileSandboxHtml(
   }
 
   if (frontendStack === 'html') {
-    return compileHtmlStack(fileMap, resolvedEntry, origin, renderToken, theme);
+    return compileHtmlStack(fileMap, resolvedEntry, origin, renderToken, theme, enableInspect);
   }
 
   const esbuildApi = await getEsbuild();
@@ -801,6 +1363,44 @@ module.exports.default = fn;
           };
         }
 
+        // React 19 生产包中 react/jsx-dev-runtime.jsxDEV 为 undefined，
+        // 统一包装并桥接到 react/jsx-runtime，同时在工作台点选模式下为原生标签附加 data-snap-loc。
+        if (args.path === 'react/jsx-dev-runtime') {
+          return {
+            contents: `
+const devRt = window.__SNAP_VENDOR__["react/jsx-dev-runtime"] || {};
+const prodRt = window.__SNAP_VENDOR__["react/jsx-runtime"] || {};
+const rawJsxDEV = typeof devRt.jsxDEV === "function" ? devRt.jsxDEV : null;
+const fallbackJsx = typeof prodRt.jsx === "function" ? prodRt.jsx : null;
+const fallbackJsxs = typeof prodRt.jsxs === "function" ? prodRt.jsxs : fallbackJsx;
+const Fragment = devRt.Fragment || prodRt.Fragment;
+const injectLoc = ${enableInspect ? 'true' : 'false'};
+function jsxDEV(type, props, key, isStaticChildren, source, self) {
+  var nextProps = props;
+  if (
+    injectLoc &&
+    typeof type === "string" &&
+    source &&
+    source.fileName &&
+    typeof source.lineNumber === "number" &&
+    (!props || props["data-snap-loc"] == null)
+  ) {
+    nextProps = Object.assign({}, props, {
+      "data-snap-loc": source.fileName + ":" + source.lineNumber
+    });
+  }
+  if (rawJsxDEV) {
+    return rawJsxDEV(type, nextProps, key, isStaticChildren, source, self);
+  }
+  var fn = isStaticChildren ? fallbackJsxs : fallbackJsx;
+  return fn(type, nextProps || {}, key);
+}
+module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
+`,
+            loader: 'js',
+          };
+        }
+
         return {
           contents: `module.exports = window.__SNAP_VENDOR__[${JSON.stringify(args.path)}];`,
           loader: 'js',
@@ -836,15 +1436,21 @@ module.exports.default = fn;
         let loader: esbuild.Loader = getLoaderFromPath(filePath);
 
         if (filePath.toLowerCase().endsWith('.vue')) {
-          const sfc = transformVueSfc(source, filePath, collectedCss);
+          const sfc = transformVueSfc(source, filePath, collectedCss, enableInspect);
           codeToTransform = sfc.code;
           loader = sfc.loader;
         }
+
+        const useJsxDev =
+          enableInspect &&
+          (frontendStack === 'react-ts' || frontendStack === 'react-js') &&
+          (loader === 'tsx' || loader === 'jsx');
 
         // 先用 esbuild.transform 剥离 TS 类型与 JSX，再交给 acorn 注入循环计数器
         const transformed = await esbuildApi.transform(codeToTransform, {
           loader,
           jsx: 'automatic',
+          jsxDev: useJsxDev,
           target: 'es2022',
           format: 'esm',
           sourcefile: filePath,
@@ -912,7 +1518,7 @@ module.exports.default = fn;
   const vendorUrl = `${origin}/sandbox/vendor.js`;
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, frontendStack === 'vue-ts');
-  const bridgeScript = buildBridgeScript(renderToken, origin);
+  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect);
   const resolvedPlainCss = rewriteVirtualAssetUrls(plainStyles.join('\n\n'), origin);
   const resolvedTailwindCss = rewriteVirtualAssetUrls(tailwindStyles.join('\n\n'), origin);
   const resolvedBundledCode = rewriteVirtualAssetUrls(bundledCode, origin);

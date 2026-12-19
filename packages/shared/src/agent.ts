@@ -1,4 +1,4 @@
-export type AgentMode = 'agent' | 'fast';
+export type AgentMode = 'agent' | 'fast' | 'plan';
 export type AgentToolSource = 'builtin' | 'skill' | 'mcp' | 'plugin';
 export type GenerationRunStatus = 'running' | 'completed' | 'aborted' | 'error';
 export type GenerationStepKind = 'tool_call' | 'verify' | 'fallback' | 'approval';
@@ -66,6 +66,47 @@ export interface CancelRunResponse {
   ok: true;
   runId: string;
   cancelled: boolean;
+}
+
+export interface AgentPlanFileItem {
+  path: string;
+  action: 'create' | 'modify' | 'delete';
+  description: string;
+}
+
+export interface AgentPlanSummary {
+  title: string;
+  goal: string;
+  files: AgentPlanFileItem[];
+  steps: string[];
+  risks?: string[];
+}
+
+export type AgentTaskStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface AgentTaskItem {
+  id: string;
+  title: string;
+  status: AgentTaskStatus;
+}
+
+export interface VisualInspectAnchor {
+  id: string;
+  tagName: string;
+  sourceLoc?: string | null;
+  textPreview?: string;
+  selectorHint?: string;
+  classPreview?: string;
+}
+
+export interface ContextCompactionStatus {
+  hasSummary: boolean;
+  summaryText: string | null;
+  compactedMessageCount: number;
+  estimatedTokens: number;
+  contextBudgetTokens: number;
+  usagePercent: number;
+  updatedAt: number | null;
 }
 
 export interface SubmitApprovalRequest {

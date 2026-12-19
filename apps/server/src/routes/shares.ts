@@ -1,19 +1,21 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type {
+  PublicExploreResponse,
   PublicShowcaseResponse,
   ShareDetailResponse,
   ShareListResponse,
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
-import { listPublicShowcaseShares } from '../db/repositories.js';
+import { listPublicExploreShares, listPublicShowcaseShares } from '../db/repositories.js';
+import { isAdminRequest } from '../security/adminRoleGuard.js';
 import {
   buildSetCookieString,
   isHttpsRequest,
   parseCookieHeader,
 } from '../security/anonIdentity.js';
-import { getClientIp } from '../security/clientIp.js';
-import { getEffectiveOwnerId } from '../security/userAuth.js';
+import { getClientIp, hashIp } from '../security/clientIp.js';
+import { getCurrentUser, getEffectiveOwnerId } from '../security/userAuth.js';
 import {
   createShareForVersion,
   deleteShareByOwner,
@@ -22,10 +24,25 @@ import {
   getShareUnlockCookieName,
   listSessionShares,
   reportPublicShare,
+  togglePublicShareLike,
   unlockPublicShare,
   updateShareByOwner,
 } from '../services/shareService.js';
 import { AppError } from '../utils/httpError.js';
+
+const exploreCategorySchema = z.enum([
+  'landing',
+  'dashboard',
+  'saas',
+  'tool',
+  'ai',
+  'ecommerce',
+  'other',
+]);
+
+const exploreTagsSchema = z
+  .array(z.string().trim().min(1).max(24))
+  .max(5, '最多设置 5 个广场标签');
 
 const createShareSchema = z.object({
   title: z.string().trim().min(1, '分享标题不能为空').max(120, '分享标题不能超过 120 字').optional(),
@@ -46,6 +63,9 @@ const createShareSchema = z.object({
     .max(365, '有效期最长为 365 天')
     .nullable()
     .optional(),
+  submitToExplore: z.boolean().optional(),
+  exploreCategory: exploreCategorySchema.optional(),
+  exploreTags: exploreTagsSchema.optional(),
 });
 
 const updateShareSchema = z.object({
@@ -70,6 +90,9 @@ const updateShareSchema = z.object({
     .nullable()
     .optional(),
   status: z.enum(['active', 'disabled']).optional(),
+  submitToExplore: z.boolean().optional(),
+  exploreCategory: exploreCategorySchema.optional(),
+  exploreTags: exploreTagsSchema.optional(),
 });
 
 const unlockShareSchema = z.object({
@@ -95,6 +118,14 @@ function getUnlockCookieToken(c: Context, slug: string): string | undefined {
   return cookies[getShareUnlockCookieName(slug)];
 }
 
+function resolveLikeActorKey(c: Context): string {
+  const user = getCurrentUser(c);
+  if (user) {
+    return `usr:${user.id}`;
+  }
+  return `ip:${hashIp(getClientIp(c))}`;
+}
+
 export function createShareRoutes(): Hono {
   const router = new Hono();
 
@@ -112,6 +143,7 @@ export function createShareRoutes(): Hono {
       versionId,
       ownerId,
       input,
+      isAdmin: isAdminRequest(c),
     });
     const body: ShareDetailResponse = { share };
     return c.json(body, 201);
@@ -137,6 +169,7 @@ export function createShareRoutes(): Hono {
       shareId,
       ownerId,
       input,
+      isAdmin: isAdminRequest(c),
     });
     const body: ShareDetailResponse = { share };
     return c.json(body);
@@ -158,7 +191,40 @@ export function createShareRoutes(): Hono {
     const limit =
       Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(24, Math.floor(rawLimit)) : 6;
     const db = getDb();
-    const body: PublicShowcaseResponse = listPublicShowcaseShares(db, limit);
+    const body: PublicShowcaseResponse = listPublicShowcaseShares(
+      db,
+      limit,
+      Date.now(),
+      resolveLikeActorKey(c),
+    );
+    return c.json(body);
+  });
+
+  router.get('/public/explore', (c) => {
+    const db = getDb();
+    const rawPage = Number(c.req.query('page') ?? 1);
+    const rawPageSize = Number(c.req.query('pageSize') ?? 12);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const pageSize =
+      Number.isFinite(rawPageSize) && rawPageSize >= 1
+        ? Math.min(36, Math.floor(rawPageSize))
+        : 12;
+    const rawSort = (c.req.query('sort') ?? 'featured').trim();
+    const sort: 'featured' | 'popular' | 'newest' =
+      rawSort === 'popular' || rawSort === 'newest' ? rawSort : 'featured';
+    const q = (c.req.query('q') ?? '').trim() || undefined;
+    const category = (c.req.query('category') ?? '').trim() || undefined;
+    const stack = (c.req.query('stack') ?? '').trim() || undefined;
+
+    const body: PublicExploreResponse = listPublicExploreShares(db, {
+      q,
+      category,
+      stack,
+      sort,
+      page,
+      pageSize,
+      actorKey: resolveLikeActorKey(c),
+    });
     return c.json(body);
   });
 
@@ -171,8 +237,20 @@ export function createShareRoutes(): Hono {
       userAgent: c.req.header('user-agent') ?? '',
       headerPassword: c.req.header('x-share-password'),
       unlockCookieToken: getUnlockCookieToken(c, slug),
+      actorKey: resolveLikeActorKey(c),
     });
     return c.json(detail);
+  });
+
+  router.post('/public/shares/:slug/like', (c) => {
+    const slug = c.req.param('slug').trim().toLowerCase();
+    const db = getDb();
+    const result = togglePublicShareLike(db, {
+      slug,
+      actorKey: resolveLikeActorKey(c),
+      clientIp: getClientIp(c),
+    });
+    return c.json(result);
   });
 
   router.post('/public/shares/:slug/unlock', async (c) => {
