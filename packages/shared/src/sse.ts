@@ -1,6 +1,8 @@
 import type {
   AgentMode,
   AgentPlanSummary,
+  AgentRunCheckpointSummary,
+  AgentStopReason,
   AgentTaskItem,
   AgentToolSource,
   ApprovalDecision,
@@ -116,6 +118,21 @@ export type GenerateSSEEvent =
       };
     }
   | {
+      event: 'continuation_started';
+      data: {
+        runId: string;
+        continuationIndex: number;
+        maxContinuations: number;
+        nextStepIndex: number;
+        maxTotalSteps: number;
+        reason: 'unfinished_tasks' | 'verify_failed';
+        completedTaskCount: number;
+        totalTaskCount: number;
+        verifyErrorCount: number;
+        usedTokens: number;
+      };
+    }
+  | {
       event: 'done';
       data: {
         messageId: string;
@@ -124,6 +141,10 @@ export type GenerateSSEEvent =
         runId?: string;
         durationMs?: number;
         isByok?: boolean;
+        stopReason?: AgentStopReason;
+        continuationCount?: number;
+        canContinue?: boolean;
+        checkpointSummary?: AgentRunCheckpointSummary | null;
       };
     }
   | {

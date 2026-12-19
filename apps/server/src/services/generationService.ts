@@ -4,7 +4,12 @@ import {
   getDefaultEntryFile,
   type AgentMode,
   type AgentPlanSummary,
+  type AgentRunCheckpoint,
+  type AgentRunCheckpointSummary,
+  type AgentStopReason,
+  type AgentTaskItem,
   type BackendStack,
+  type ContinueRunRequest,
   type FrontendStack,
   type GenerateRequest,
   type GenerateSSEEvent,
@@ -35,14 +40,19 @@ import {
 } from '../agent/toolCallStreamTracker.js';
 import { VirtualWorkspace } from '../agent/virtualWorkspace.js';
 import {
+  MAX_CONTINUATION_DEPTH,
   createAiVersionAtomic,
   createGenerationMessagesAtomic,
   createGenerationStep,
+  getGenerationRun,
+  getGenerationRunCheckpoint,
   getSession,
   getSessionContextSummary,
   getVersion,
   getVersionFiles,
   listMessages,
+  serializeCheckpointBounded,
+  toCheckpointSummary,
   updateGenerationRun,
   updateMessageStatus,
   type UserRecord,
@@ -96,6 +106,7 @@ import {
 import { ProtocolStreamParser } from './protocolParser.js';
 import {
   assertAndReserveDailyQuota,
+  checkMidRunTokenBudget,
   recordRunTokenUsage,
   releaseReservedRunQuota,
 } from './quotaService.js';
@@ -105,9 +116,11 @@ import { verifyBuild } from './verifyBuild.js';
 
 const MAX_TOOL_CALLS_PER_STEP = 8;
 const CONTEXT_FOLD_TOKEN_THRESHOLD = 80_000;
+const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 65_000;
 const TOOL_OUTPUT_COMPRESS_THRESHOLD = 1200;
-const MAX_AGENT_TOTAL_DURATION_MS = 300_000;
 const AGENT_SOFT_TOKEN_BUDGET = 120_000;
+const STAGE_WRAPUP_REMAINING_SEC = 45;
+const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
 const MAX_EXTERNAL_AGENT_TOOLS = 40;
 
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
@@ -214,6 +227,11 @@ export interface PreparedGenerationContext {
   runId: string;
   session: Session;
   ownerId: string;
+  currentUser: UserRecord | null;
+  parentRunId: string | null;
+  initialContinuationDepth: number;
+  originalPromptForCheckpoint: string;
+  displayUserPrompt?: string;
   runtime: ResolvedProviderRuntime;
   providerId: string;
   model: string;
@@ -236,6 +254,229 @@ export interface PreparedGenerationContext {
   approvedPlanText?: string;
   abortController: AbortController;
   request: GenerateRequest;
+}
+
+function computeWorkspaceHash(fileMap: Map<string, string>): string {
+  const hash = crypto.createHash('sha256');
+  const sortedPaths = Array.from(fileMap.keys()).sort((a, b) => a.localeCompare(b));
+  for (const filePath of sortedPaths) {
+    hash.update(filePath);
+    hash.update('\0');
+    hash.update(fileMap.get(filePath) ?? '');
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function computeVerifyErrorHash(errors: string[]): string | null {
+  const normalized = errors
+    .slice(0, 8)
+    .map((e) => e.trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .sort()
+    .join('\n');
+  if (!normalized) {
+    return null;
+  }
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * 追踪 Agent 多步执行期间的任务清单、构建校验状态、工作区哈希变化与打转指纹，
+ * 驱动事中节奏纠偏、恶性打转熔断、同 Run 有界自动续跑与结构化断点保存。
+ */
+class ProgressTracker {
+  latestTasks: AgentTaskItem[] = [];
+  lastVerifyOk: boolean | null = null;
+  lastVerifyErrors: string[] = [];
+  lastWorkspaceHash: string;
+  noProgressSteps = 0;
+  lastVerifyErrorHash: string | null = null;
+  sameVerifyErrorStreak = 0;
+  stuckNudgeInjected = false;
+  stuckNudgeSource: 'verify' | 'no_progress' | null = null;
+
+  private lastCompletedTaskCount = 0;
+  private stageStartWorkspaceHash: string;
+  private stageStartCompletedTaskCount = 0;
+  private stageVerifyImproved = false;
+  private prevVerifyErrorCount: number | null = null;
+
+  constructor(initialFileMap: Map<string, string>) {
+    this.lastWorkspaceHash = computeWorkspaceHash(initialFileMap);
+    this.stageStartWorkspaceHash = this.lastWorkspaceHash;
+  }
+
+  updateTasks(tasks: AgentTaskItem[]): void {
+    this.latestTasks = tasks.map((t) => ({
+      id: String(t.id),
+      title: String(t.title),
+      status: t.status,
+    }));
+  }
+
+  recordVerifyResult(ok: boolean, errors: string[]): { hitSameErrorFingerprint: boolean } {
+    this.lastVerifyOk = ok;
+    this.lastVerifyErrors = errors
+      .map((e) => String(e).trim().slice(0, 300))
+      .filter(Boolean)
+      .slice(0, 8);
+
+    if (ok) {
+      if (this.prevVerifyErrorCount !== null && this.prevVerifyErrorCount > 0) {
+        this.stageVerifyImproved = true;
+      }
+      this.prevVerifyErrorCount = 0;
+      this.lastVerifyErrorHash = null;
+      this.sameVerifyErrorStreak = 0;
+      return { hitSameErrorFingerprint: false };
+    }
+
+    const errHash = computeVerifyErrorHash(
+      this.lastVerifyErrors.length > 0 ? this.lastVerifyErrors : ['verify_failed_empty'],
+    );
+    let hitSameErrorFingerprint = false;
+    if (errHash && errHash === this.lastVerifyErrorHash) {
+      this.sameVerifyErrorStreak += 1;
+      hitSameErrorFingerprint = this.sameVerifyErrorStreak >= 2;
+    } else {
+      this.lastVerifyErrorHash = errHash;
+      this.sameVerifyErrorStreak = errHash ? 1 : 0;
+    }
+
+    if (
+      this.prevVerifyErrorCount !== null &&
+      this.lastVerifyErrors.length < this.prevVerifyErrorCount
+    ) {
+      this.stageVerifyImproved = true;
+    }
+    this.prevVerifyErrorCount = this.lastVerifyErrors.length;
+    return { hitSameErrorFingerprint };
+  }
+
+  getCompletedTasks(): AgentTaskItem[] {
+    return this.latestTasks.filter((t) => t.status === 'completed');
+  }
+
+  getRemainingTasks(): AgentTaskItem[] {
+    return this.latestTasks.filter((t) => t.status !== 'completed');
+  }
+
+  hasUnfinishedTasks(): boolean {
+    return this.latestTasks.some((t) => t.status === 'pending' || t.status === 'in_progress');
+  }
+
+  recordStepEnd(currentFileMap: Map<string, string>): {
+    madeProgress: boolean;
+    workspaceChanged: boolean;
+    completedTaskCount: number;
+  } {
+    const nextHash = computeWorkspaceHash(currentFileMap);
+    const workspaceChanged = nextHash !== this.lastWorkspaceHash;
+    const completedTaskCount = this.getCompletedTasks().length;
+    const taskProgressed = completedTaskCount > this.lastCompletedTaskCount;
+
+    this.lastWorkspaceHash = nextHash;
+    this.lastCompletedTaskCount = completedTaskCount;
+
+    const madeProgress = workspaceChanged || taskProgressed;
+    if (madeProgress) {
+      this.noProgressSteps = 0;
+    } else {
+      this.noProgressSteps += 1;
+    }
+
+    return { madeProgress, workspaceChanged, completedTaskCount };
+  }
+
+  hasPositiveProgressInStage(currentFileMap: Map<string, string>): boolean {
+    const currentHash = computeWorkspaceHash(currentFileMap);
+    return (
+      currentHash !== this.stageStartWorkspaceHash ||
+      this.getCompletedTasks().length > this.stageStartCompletedTaskCount ||
+      this.stageVerifyImproved
+    );
+  }
+
+  markNewStage(currentFileMap: Map<string, string>): void {
+    this.stageStartWorkspaceHash = computeWorkspaceHash(currentFileMap);
+    this.stageStartCompletedTaskCount = this.getCompletedTasks().length;
+    this.stageVerifyImproved = false;
+  }
+}
+
+function buildContinuePromptFromCheckpoint(
+  checkpoint: AgentRunCheckpoint,
+  userHint: string,
+): string {
+  const nextDepth = checkpoint.continuationDepth + 1;
+  const sections: string[] = [
+    `【断点续做任务（第 ${nextDepth}/${MAX_CONTINUATION_DEPTH} 次续做）】`,
+    '请基于当前工作区已有代码继续完成未收尾部分，不要重写已经完成且正常工作的模块。',
+  ];
+
+  const promptSummary = checkpoint.originalPrompt.trim().slice(0, 800);
+  if (promptSummary) {
+    sections.push('', `【原始核心需求摘要】\n${promptSummary}`);
+  }
+
+  if (checkpoint.changedFiles.length > 0) {
+    sections.push(
+      '',
+      `【当前工作区已变更文件（共 ${checkpoint.changedFiles.length} 个）】\n${checkpoint.changedFiles
+        .slice(0, 20)
+        .map((p) => `- ${p}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.completedTasks.length > 0) {
+    sections.push(
+      '',
+      `【已完成任务（请勿重复实现）】\n${checkpoint.completedTasks
+        .slice(0, 12)
+        .map((t) => `- [x] ${t.title}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.remainingTasks.length > 0) {
+    sections.push(
+      '',
+      `【剩余未完成任务（请优先逐项完成）】\n${checkpoint.remainingTasks
+        .slice(0, 12)
+        .map((t) => `- [${t.status}] ${t.title}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.lastVerifyOk === false && checkpoint.lastVerifyErrors.length > 0) {
+    sections.push(
+      '',
+      `【末次 verify_build 编译报错清单（请优先修复）】\n${checkpoint.lastVerifyErrors
+        .slice(0, 8)
+        .map((err, idx) => `${idx + 1}. ${err}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.stuckHint) {
+    sections.push(
+      '',
+      `【上次运行止损诊断（请更换策略规避）】\n${checkpoint.stuckHint}`,
+    );
+  }
+
+  if (userHint) {
+    sections.push('', `【用户补充指示】\n${userHint}`);
+  }
+
+  sections.push(
+    '',
+    '请先按需核对当前工作区关键文件，然后直接续写剩余功能与修复报错，调用 update_task_list 同步最新任务进度，并在完成后运行 verify_build 确认编译无错。',
+  );
+
+  return sections.join('\n');
 }
 
 function sanitizeSourceLoc(raw: string | null | undefined): string | null {
@@ -627,6 +868,10 @@ export function prepareGeneration(
     runId: crypto.randomUUID(),
     session,
     ownerId: effectiveOwnerId,
+    currentUser: currentUser ?? null,
+    parentRunId: null,
+    initialContinuationDepth: 0,
+    originalPromptForCheckpoint: request.prompt,
     runtime,
     providerId,
     model,
@@ -653,6 +898,76 @@ export function prepareGeneration(
 }
 
 /**
+ * 校验并准备一次基于服务端持久化 checkpoint_json 的手动断点续做任务：
+ * 严禁信任客户端传入的断点状态，强制从 SQLite 读取 prevRun 断点并锁定基准版本，
+ * 复用 prepareGeneration 的 BYOK 解析、并发锁与日配额预扣流程。
+ */
+export function prepareContinueGeneration(
+  db: DatabaseSync,
+  sessionId: string,
+  prevRunId: string,
+  req: ContinueRunRequest = {},
+  ownerId?: string,
+  currentUser?: UserRecord | null,
+  clientIpHash?: string,
+): PreparedGenerationContext {
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  const session = getSession(db, sessionId, ownerId, strictOwner);
+  if (!session) {
+    throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+  }
+
+  const prevRun = getGenerationRun(db, prevRunId);
+  if (!prevRun || prevRun.sessionId !== sessionId) {
+    throw new AppError(404, 'RUN_NOT_FOUND', '指定的运行记录不存在或不属于当前会话');
+  }
+  if (prevRun.status === 'running') {
+    throw new AppError(409, 'RUN_STILL_RUNNING', '该运行任务仍在执行中，请待结束后再续做');
+  }
+
+  const checkpoint = getGenerationRunCheckpoint(db, prevRunId);
+  if (!checkpoint || prevRun.stopReason === 'completed' || prevRun.mode === 'plan') {
+    throw new AppError(400, 'RUN_NOT_CONTINUABLE', '该运行记录不支持断点续做或已正常完成');
+  }
+  if (checkpoint.continuationDepth >= MAX_CONTINUATION_DEPTH) {
+    throw new AppError(
+      400,
+      'MAX_CONTINUATION_DEPTH_EXCEEDED',
+      `已达到断点续做最大深度上限（${MAX_CONTINUATION_DEPTH} 次），建议拆分为新的具体需求继续迭代`,
+    );
+  }
+
+  const lockedBaseVersionId = prevRun.resultVersionId ?? prevRun.baseVersionId ?? null;
+  const userHint = typeof req.userHint === 'string' ? req.userHint.trim().slice(0, 2000) : '';
+  const continuePrompt = buildContinuePromptFromCheckpoint(checkpoint, userHint);
+  const displayUserPrompt = userHint
+    ? `继续完成剩余任务（补充：${userHint}）`
+    : '继续完成剩余任务';
+
+  const prepared = prepareGeneration(
+    db,
+    sessionId,
+    {
+      prompt: continuePrompt,
+      baseVersionId: lockedBaseVersionId,
+      mode: 'agent',
+      skillSlugs: prevRun.activeSkills.slice(0, MAX_EXPLICIT_SKILLS),
+    },
+    ownerId,
+    currentUser,
+    clientIpHash,
+  );
+
+  return {
+    ...prepared,
+    parentRunId: prevRunId,
+    initialContinuationDepth: checkpoint.continuationDepth + 1,
+    originalPromptForCheckpoint: checkpoint.originalPrompt || continuePrompt,
+    displayUserPrompt,
+  };
+}
+
+/**
  * 执行完整流式生成主链路（Agent Harness 1.0 多步工具链 + M1 快速流式模式 + 四层降级兜底），
  * 无论成功、失败或客户端断连中止，均确保更新 generation_runs、释放会话互斥锁且不落盘脏版本。
  */
@@ -665,6 +980,11 @@ export async function executeGenerationStream(
     runId,
     session,
     ownerId,
+    currentUser,
+    parentRunId,
+    initialContinuationDepth,
+    originalPromptForCheckpoint,
+    displayUserPrompt,
     runtime,
     providerId,
     model,
@@ -689,7 +1009,15 @@ export async function executeGenerationStream(
     request,
   } = prepared;
 
-  const maxAgentSteps = siteConfigService.getConfig(db).maxAgentSteps;
+  const siteConfig = siteConfigService.getConfig(db);
+  const maxAgentSteps = siteConfig.maxAgentSteps;
+  const maxTotalAgentSteps = Math.max(maxAgentSteps, siteConfig.maxTotalAgentSteps);
+  const maxAgentDurationSec = siteConfig.maxAgentDurationSec;
+  const maxAgentDurationMs = maxAgentDurationSec * 1000;
+  // 游客试跑强制禁止同 Run 自动续跑，防止匿名配额被长任务放大
+  const effectiveMaxAutoContinuations =
+    !currentUser && siteConfig.requireLogin ? 0 : siteConfig.maxAutoContinuations;
+
   const attachmentsPayload =
     attachmentImages.length > 0 || sessionImageAssets.length > 0 || attachmentTextFiles.length > 0
       ? {
@@ -703,11 +1031,13 @@ export async function executeGenerationStream(
   let runCreated = false;
   let assistantMessageId = '';
   let finalStatus: Exclude<GenerationRunStatus, 'running'> = 'error';
+  let finalizeAbortedContinuationHook: (() => Promise<boolean>) | null = null;
 
   const mergedUsage: TokenUsage = {};
   let hasUsage = false;
   let totalSteps = 0;
   let totalToolCalls = 0;
+  let continuationCount = 0;
   let activeMode: AgentMode = requestedMode;
   const usedSkills = new Set<string>();
   const activeState: {
@@ -740,6 +1070,9 @@ export async function executeGenerationStream(
     status: Exclude<GenerationRunStatus, 'running'>,
     extra: {
       resultVersionId?: string | null;
+      stopReason?: AgentStopReason;
+      continuationCount?: number;
+      checkpointJson?: string | null;
       errorCode?: string | null;
       errorMessage?: string | null;
     } = {},
@@ -759,6 +1092,9 @@ export async function executeGenerationStream(
         cachedInputTokens: mergedUsage.cachedInputTokens ?? 0,
         isByok,
         durationMs,
+        ...(extra.stopReason !== undefined ? { stopReason: extra.stopReason } : {}),
+        continuationCount: extra.continuationCount ?? continuationCount,
+        ...(extra.checkpointJson !== undefined ? { checkpointJson: extra.checkpointJson } : {}),
         ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
         ...(extra.errorMessage !== undefined ? { errorMessage: extra.errorMessage } : {}),
         finishedAt: Date.now(),
@@ -861,7 +1197,7 @@ export async function executeGenerationStream(
 
     const { assistantMessage } = createGenerationMessagesAtomic(db, {
       sessionId: session.id,
-      userPrompt: request.prompt,
+      userPrompt: displayUserPrompt ?? request.prompt,
       baseVersionId: baseVersion?.id ?? null,
       frontendStack,
       backendStack,
@@ -873,8 +1209,9 @@ export async function executeGenerationStream(
       activeSkills: Array.from(usedSkills),
       attachmentIds,
       ownerId,
-      strictOwnerMatch: siteConfigService.getConfig(db).requireLogin,
+      strictOwnerMatch: siteConfig.requireLogin,
       isByok,
+      parentRunId,
     });
     assistantMessageId = assistantMessage.id;
     runCreated = true;
@@ -1028,6 +1365,7 @@ export async function executeGenerationStream(
           tokenUsage,
         });
         finalizeRunRecord('aborted', {
+          stopReason: 'aborted',
           errorCode: 'ABORTED',
           errorMessage: '用户中止了本次生成',
         });
@@ -1091,7 +1429,11 @@ export async function executeGenerationStream(
           status: 'completed',
           tokenUsage,
         });
-        const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+        const durationMs = finalizeRunRecord('completed', {
+          resultVersionId: null,
+          stopReason: 'completed',
+          continuationCount: 0,
+        });
         await emit({
           event: 'done',
           data: {
@@ -1101,6 +1443,10 @@ export async function executeGenerationStream(
             runId,
             durationMs,
             isByok,
+            stopReason: 'completed',
+            continuationCount: 0,
+            canContinue: false,
+            checkpointSummary: null,
           },
         });
         return;
@@ -1171,6 +1517,8 @@ export async function executeGenerationStream(
 
       const durationMs = finalizeRunRecord('completed', {
         resultVersionId: created.version.id,
+        stopReason: 'completed',
+        continuationCount: 0,
       });
 
       await emit({
@@ -1190,6 +1538,10 @@ export async function executeGenerationStream(
           runId,
           durationMs,
           isByok,
+          stopReason: 'completed',
+          continuationCount: 0,
+          canContinue: false,
+          checkpointSummary: null,
         },
       });
     };
@@ -1218,7 +1570,11 @@ export async function executeGenerationStream(
         status: 'completed',
         tokenUsage: null,
       });
-      const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+      const durationMs = finalizeRunRecord('completed', {
+        resultVersionId: null,
+        stopReason: 'completed',
+        continuationCount: 0,
+      });
       await emit({
         event: 'done',
         data: {
@@ -1228,6 +1584,10 @@ export async function executeGenerationStream(
           runId,
           durationMs,
           isByok,
+          stopReason: 'completed',
+          continuationCount: 0,
+          canContinue: false,
+          checkpointSummary: null,
         },
       });
       return;
@@ -1300,35 +1660,357 @@ export async function executeGenerationStream(
     let artifactSummaryHint: string | null = null;
     let hasEmittedAnyProse = false;
     let budgetReminderInjected = false;
+    let earlyExploreNudgeInjected = false;
+    let stageWrapUpNudgeInjected = false;
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
-    const effectiveMaxSteps = isPlanMode ? Math.min(maxAgentSteps, 6) : maxAgentSteps;
+    let isStuck = false;
+    let forcedStopReason: AgentStopReason | null = null;
+    let stuckHint: string | undefined;
+    let lastStepStillWorking = false;
 
-    for (let stepIndex = 1; stepIndex <= effectiveMaxSteps; stepIndex++) {
+    const progress = new ProgressTracker(workspace.getFileMap());
+    let stageEndStep = isPlanMode
+      ? Math.min(maxAgentSteps, 6)
+      : Math.min(maxAgentSteps, maxTotalAgentSteps);
+
+    const buildRunCheckpointPayload = (
+      stopReason: AgentStopReason,
+      checkpointBaseVersionId: string | null,
+    ): {
+      checkpointJson: string | null;
+      checkpointSummary: AgentRunCheckpointSummary | null;
+      canContinue: boolean;
+    } => {
+      if (isPlanMode || stopReason === 'completed') {
+        return {
+          checkpointJson: null,
+          checkpointSummary: null,
+          canContinue: false,
+        };
+      }
+      const changed = workspace.getChangedSummary();
+      const changedFiles = Array.from(
+        new Set([...changed.created, ...changed.modified, ...changed.deleted]),
+      ).slice(0, 40);
+      const rawCheckpoint: AgentRunCheckpoint = {
+        version: 1,
+        originalPrompt: (originalPromptForCheckpoint || request.prompt).trim().slice(0, 1500),
+        baseVersionId: checkpointBaseVersionId,
+        completedTasks: progress.getCompletedTasks(),
+        remainingTasks: progress.getRemainingTasks(),
+        lastVerifyOk: progress.lastVerifyOk,
+        lastVerifyErrors: [...progress.lastVerifyErrors],
+        changedFiles,
+        continuationDepth: initialContinuationDepth,
+        ...(stuckHint ? { stuckHint: stuckHint.slice(0, 300) } : {}),
+      };
+      const checkpointJson = serializeCheckpointBounded(rawCheckpoint);
+      const bounded = JSON.parse(checkpointJson) as AgentRunCheckpoint;
+      const checkpointSummary = toCheckpointSummary(bounded);
+      const canContinue = bounded.continuationDepth < MAX_CONTINUATION_DEPTH;
+      return {
+        checkpointJson,
+        checkpointSummary,
+        canContinue,
+      };
+    };
+
+    // 自动续跑阶段被用户点击「暂停并保存」时，将已完成工具调用落盘为可续做阶段快照，避免阶段成果丢失
+    finalizeAbortedContinuationHook = async (): Promise<boolean> => {
+      if (isPlanMode || continuationCount <= 0 || !workspace.hasChanges() || !assistantMessageId) {
+        return false;
+      }
+      const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
+      if (!hasRunVerifySinceLastEdit) {
+        try {
+          const verifyRes = await verifyBuild({
+            files: workspace.getFileMap(),
+            frontendStack,
+            backendStack,
+            entryFile: lastVerifyEntryFile,
+          });
+          hasRunVerifySinceLastEdit = true;
+          progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
+          if (verifyRes.entryFile) {
+            lastVerifyEntryFile = verifyRes.entryFile;
+          }
+        } catch {
+          // 忽略暂停收尾时的编译校验异常，优先保全阶段代码
+        }
+      }
+
+      const mergedFiles = workspace.getAllFiles();
+      if (mergedFiles.length === 0) {
+        return false;
+      }
+      const entryFile = resolveEntryFile(
+        lastVerifyEntryFile,
+        frontendStack,
+        backendStack,
+        baseVersion,
+        mergedFiles,
+      );
+      const changeSummary = workspace.getChangedSummary();
+      const accumulatedExplanation = getAccumulatedExplanation();
+      const versionTitle =
+        artifactTitleHint ||
+        (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
+      const versionSummary = `已暂停并保存阶段进度（共变更 ${changeSummary.totalChanged} 个文件）`;
+      const assistantContent =
+        accumulatedExplanation ||
+        `已按你的要求暂停自动续跑并保存当前阶段进度，共变更 ${changeSummary.totalChanged} 个文件，可随时点击下方按钮继续完成剩余任务。`;
+
+      const created = createAiVersionAtomic(db, {
+        sessionId: session.id,
+        parentVersionId: baseVersion?.id ?? null,
+        triggerMessageId: assistantMessageId,
+        assistantContent,
+        tokenUsage,
+        frontendStack,
+        backendStack,
+        entryFile,
+        title: versionTitle,
+        summary: versionSummary,
+        files: mergedFiles,
+        providerId,
+        modelName: model,
+      });
+
+      const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
+        'aborted',
+        created.version.id,
+      );
+      const durationMs = finalizeRunRecord('aborted', {
+        resultVersionId: created.version.id,
+        stopReason: 'aborted',
+        continuationCount,
+        checkpointJson,
+        errorCode: 'ABORTED',
+        errorMessage: '用户暂停自动续跑并保存阶段进度',
+      });
+
+      try {
+        await emit({
+          event: 'version_created',
+          data: {
+            version: created.version,
+            files: created.files,
+          },
+        });
+        await emit({
+          event: 'done',
+          data: {
+            messageId: assistantMessageId,
+            versionId: created.version.id,
+            usage: tokenUsage,
+            runId,
+            durationMs,
+            isByok,
+            stopReason: 'aborted',
+            continuationCount,
+            canContinue,
+            checkpointSummary,
+          },
+        });
+      } catch {
+        // 客户端已断开时忽略写流异常，数据库快照与断点已安全落盘
+      }
+      return true;
+    };
+
+    let pushedGuidanceInCurrentStep = false;
+    const pushAgentGuidance = (content: string) => {
+      // 同一轮次内合并多条提醒避免连续 user 消息，跨轮只追加绝不改写历史前缀，保全 Prompt Cache
+      if (pushedGuidanceInCurrentStep) {
+        const last = agentMessages[agentMessages.length - 1];
+        if (last && last.role === 'user' && (!last.images || last.images.length === 0)) {
+          last.content = `${last.content}\n\n${content}`;
+          return;
+        }
+      }
+      agentMessages.push({ role: 'user', content });
+      pushedGuidanceInCurrentStep = true;
+    };
+
+    const buildStageHandoffMessage = (
+      nextContinuationIndex: number,
+      nextStageEndStep: number,
+      reason: 'unfinished_tasks' | 'verify_failed',
+    ): string => {
+      const completed = progress.getCompletedTasks();
+      const remaining = progress.getRemainingTasks();
+      const changed = workspace.getChangedSummary();
+      const changedPaths = [...changed.created, ...changed.modified].slice(0, 15);
+      const lines: string[] = [
+        `【同任务自动续跑交接（第 ${nextContinuationIndex}/${effectiveMaxAutoContinuations} 次自动续跑，本阶段步数上限扩至第 ${nextStageEndStep} 步）】`,
+        reason === 'verify_failed'
+          ? '当前编译预检（verify_build）仍有报错，请直接定位并修复报错，不要重写已完成且正常工作的部分。'
+          : '当前仍有未完成任务或未收尾代码，请基于工作区现有文件直接续写剩余部分，不要重复重写已完成的部分。',
+      ];
+      if (changedPaths.length > 0) {
+        lines.push(`已变更文件（${changed.totalChanged} 个）：${changedPaths.join(', ')}`);
+      }
+      if (completed.length > 0) {
+        lines.push(
+          '已完成任务（请勿重写）：',
+          ...completed.slice(0, 10).map((t) => `- [x] ${t.title}`),
+        );
+      }
+      if (remaining.length > 0) {
+        lines.push(
+          '剩余未完成任务（请优先继续完成）：',
+          ...remaining.slice(0, 10).map((t) => `- [${t.status}] ${t.title}`),
+        );
+      }
+      if (progress.lastVerifyOk === false && progress.lastVerifyErrors.length > 0) {
+        lines.push(
+          '待修编译报错：',
+          ...progress.lastVerifyErrors.slice(0, 6).map((err, idx) => `${idx + 1}. ${err}`),
+        );
+      }
+      lines.push(
+        '请直接继续推进剩余工作、调用 update_task_list 更新状态，并在收尾前运行 verify_build 确认编译通过。',
+      );
+      return lines.join('\n');
+    };
+
+    const tryAutoContinue = async (
+      currentStepIndex: number,
+    ): Promise<'continued' | 'quota_exhausted' | 'denied'> => {
+      if (isPlanMode || abortController.signal.aborted || isStuck) {
+        return 'denied';
+      }
+      const currentFileMap = workspace.getFileMap();
+      if (!progress.hasPositiveProgressInStage(currentFileMap)) {
+        return 'denied';
+      }
+      if (continuationCount >= effectiveMaxAutoContinuations) {
+        return 'denied';
+      }
+      if (currentStepIndex >= maxTotalAgentSteps) {
+        return 'denied';
+      }
+      const elapsedSec = (Date.now() - runStartTime) / 1000;
+      if (elapsedSec >= maxAgentDurationSec - AUTO_CONTINUE_MIN_REMAINING_SEC) {
+        forcedStopReason = 'max_duration';
+        return 'denied';
+      }
+
+      const inRunTokens = (mergedUsage.inputTokens ?? 0) + (mergedUsage.outputTokens ?? 0);
+      const midBudget = checkMidRunTokenBudget(db, ownerId, {
+        isByok,
+        user: currentUser,
+        quotaYmd,
+        inRunTokens,
+      });
+      if (!midBudget.ok) {
+        forcedStopReason = 'quota_exhausted';
+        return 'quota_exhausted';
+      }
+
+      continuationCount += 1;
+      stageEndStep = Math.min(maxTotalAgentSteps, currentStepIndex + maxAgentSteps);
+      stageWrapUpNudgeInjected = false;
+
+      // 续跑前若上下文估算超 65k Token，先执行一次中间轮次工具输出安全折叠以保留前缀缓存
+      const estimatedCtx = estimateAgentContextTokens(
+        agentSystemPrompt,
+        agentMessages,
+        activeTurnTools.length,
+      );
+      if (Math.max(estimatedCtx, lastStepInputTokens) > CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD) {
+        if (foldMiddleToolOutputsInPlace(agentMessages)) {
+          lastStepInputTokens = 0;
+        }
+      }
+
+      const reason: 'unfinished_tasks' | 'verify_failed' =
+        progress.lastVerifyOk === false ? 'verify_failed' : 'unfinished_tasks';
+      const handoffMessage = buildStageHandoffMessage(continuationCount, stageEndStep, reason);
+      pushAgentGuidance(handoffMessage);
+      progress.markNewStage(currentFileMap);
+
+      await emit({
+        event: 'continuation_started',
+        data: {
+          runId,
+          continuationIndex: continuationCount,
+          maxContinuations: effectiveMaxAutoContinuations,
+          nextStepIndex: currentStepIndex + 1,
+          maxTotalSteps: maxTotalAgentSteps,
+          reason,
+          completedTaskCount: progress.getCompletedTasks().length,
+          totalTaskCount: progress.latestTasks.length,
+          verifyErrorCount:
+            progress.lastVerifyOk === false ? progress.lastVerifyErrors.length : 0,
+          usedTokens: inRunTokens,
+        },
+      });
+
+      return 'continued';
+    };
+
+    for (let stepIndex = 1; stepIndex <= stageEndStep; stepIndex++) {
       if (abortController.signal.aborted) {
         break;
       }
 
-      // 全局跨步总耗时硬上限（300 秒）：超时立即跳出循环，交由收尾预检与落库流程保底不丢代码
-      if (Date.now() - runStartTime >= MAX_AGENT_TOTAL_DURATION_MS) {
+      // 全局跨步总耗时硬上限（可由 /admin 热配置）：超时立即跳出循环，交由收尾预检与落库流程保底不丢代码
+      if (Date.now() - runStartTime >= maxAgentDurationMs) {
+        forcedStopReason = 'max_duration';
         break;
       }
 
       totalSteps = stepIndex;
+      pushedGuidanceInCurrentStep = false;
       await emit({
         event: 'step_start',
-        data: { runId, stepIndex, maxSteps: effectiveMaxSteps },
+        data: { runId, stepIndex, maxSteps: stageEndStep },
       });
 
       const cumulativeTokens = (mergedUsage.inputTokens ?? 0) + (mergedUsage.outputTokens ?? 0);
       const overSoftBudget = cumulativeTokens >= AGENT_SOFT_TOKEN_BUDGET;
       if (overSoftBudget && !budgetReminderInjected && stepIndex > 1) {
         budgetReminderInjected = true;
-        agentMessages.push({
-          role: 'user',
-          content:
-            '【预算收敛提醒】当前累计 Token 已触及 120k 软上限，请停止进一步探索，立刻完成必要代码修改、执行 verify_build 预检并直接输出简明总结结束。',
-        });
+        pushAgentGuidance(
+          '【预算收敛提醒】当前累计 Token 已触及 120k 软上限，请停止进一步探索，立刻完成必要代码修改、执行 verify_build 预检并直接输出简明总结结束。',
+        );
+      }
+
+      // 事中节奏纠偏（仅非 Plan 模式）
+      if (!isPlanMode) {
+        // 1. 防前期过度探索：第 4 步仍未写入任何代码时强纠偏
+        if (stepIndex === 4 && !workspace.hasChanges() && !earlyExploreNudgeInjected) {
+          earlyExploreNudgeInjected = true;
+          pushAgentGuidance(
+            '【节奏纠偏提醒】前 4 轮尚未写入任何代码，请停止继续探索，立刻开始编写核心页面与组件代码。',
+          );
+        }
+
+        // 2. 阶段收尾预警：距当前阶段步数上限剩 2 步或距总耗时硬帽剩 45 秒时触发一次收敛提醒
+        const elapsedMs = Date.now() - runStartTime;
+        const remainingDurationMs = maxAgentDurationMs - elapsedMs;
+        const remainingStepsAfterCurrent = stageEndStep - stepIndex;
+        const nearStageStepLimit =
+          stepIndex > 1 &&
+          (stageEndStep <= 4 ? remainingStepsAfterCurrent <= 1 : remainingStepsAfterCurrent <= 2);
+        const nearDurationCap =
+          stepIndex > 1 && remainingDurationMs <= STAGE_WRAPUP_REMAINING_SEC * 1000;
+        if ((nearStageStepLimit || nearDurationCap) && !stageWrapUpNudgeInjected) {
+          stageWrapUpNudgeInjected = true;
+          const remainingTasks = progress.getRemainingTasks();
+          const taskBlock =
+            remainingTasks.length > 0
+              ? `\n当前剩余未完成任务：\n${remainingTasks
+                  .slice(0, 8)
+                  .map((t) => `- [${t.status}] ${t.title}`)
+                  .join('\n')}`
+              : '';
+          pushAgentGuidance(
+            `【阶段收尾预警】距当前阶段步数上限仅剩 ${Math.max(1, remainingStepsAfterCurrent + 1)} 轮（已耗时 ${Math.round(elapsedMs / 1000)}s / 上限 ${maxAgentDurationSec}s）。请立刻补齐当前文件、执行 verify_build 编译预检并调用 update_task_list 更新最新任务进度。${taskBlock}`,
+          );
+        }
       }
 
       // 保全 Prompt Cache：常规步骤严禁原地改写早期消息；仅在上下文超过 80k Token 阈值时安全折叠中间旧工具输出一次
@@ -1421,7 +2103,7 @@ export async function executeGenerationStream(
           secrets: runtime.secrets,
           signal: abortController.signal,
           stepIndex,
-          maxSteps: maxAgentSteps,
+          maxSteps: stageEndStep,
           context: {
             sessionId: session.id,
             userPrompt: request.prompt,
@@ -1634,6 +2316,7 @@ export async function executeGenerationStream(
               entryFile: lastVerifyEntryFile,
             });
             hasRunVerifySinceLastEdit = true;
+            progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
             if (verifyRes.entryFile) {
               lastVerifyEntryFile = verifyRes.entryFile;
             }
@@ -1669,20 +2352,97 @@ export async function executeGenerationStream(
               event: 'step_end',
               data: { runId, stepIndex, usage: stepUsage },
             });
+            lastStepStillWorking = false;
             break;
           }
 
+          const step1ProseText = parsedStep1.explanationText;
           activeState.currentStepProse = '';
-          appendExplanationSegment(parsedStep1.explanationText);
-        } else {
-          appendExplanationSegment(activeState.currentStepProse);
-          activeState.currentStepProse = '';
+          appendExplanationSegment(step1ProseText);
+          await emit({
+            event: 'step_end',
+            data: { runId, stepIndex, usage: stepUsage },
+          });
+          lastStepStillWorking = false;
+          break;
+        }
+
+        const stepProseText = activeState.currentStepProse;
+        appendExplanationSegment(stepProseText);
+        activeState.currentStepProse = '';
+
+        // 若模型提前停止调用工具且已有未验证的代码变更，先自动预检一次：通过且无剩余任务则直接完成，失败则带报错尝试续跑
+        if (!isPlanMode && workspace.hasChanges() && !hasRunVerifySinceLastEdit) {
+          const verifyRes = await verifyBuild({
+            files: workspace.getFileMap(),
+            frontendStack,
+            backendStack,
+            entryFile: lastVerifyEntryFile,
+          });
+          hasRunVerifySinceLastEdit = true;
+          progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
+          if (verifyRes.entryFile) {
+            lastVerifyEntryFile = verifyRes.entryFile;
+          }
+
+          createGenerationStep(db, {
+            runId,
+            stepIndex,
+            callId: null,
+            kind: 'verify',
+            toolName: 'verify_build',
+            toolSource: 'builtin',
+            argsPreview: { entry_file: verifyRes.entryFile, autoCheckOnStop: true },
+            resultSummary: verifyRes.ok
+              ? `编译预检通过（入口：${verifyRes.entryFile}，${verifyRes.durationMs}ms）`
+              : `编译预检发现 ${verifyRes.errors.length} 处错误（${verifyRes.durationMs}ms）`,
+            isError: !verifyRes.ok,
+            durationMs: verifyRes.durationMs,
+          });
+
+          await emit({
+            event: 'verify_result',
+            data: {
+              runId,
+              stepIndex,
+              ok: verifyRes.ok,
+              errorCount: verifyRes.errors.length,
+              errors: verifyRes.errors,
+              warnings: verifyRes.warnings,
+            },
+          });
         }
 
         await emit({
           event: 'step_end',
           data: { runId, stepIndex, usage: stepUsage },
         });
+
+        if (!isPlanMode) {
+          const normallyCompleted =
+            (!workspace.hasChanges() &&
+              !progress.hasUnfinishedTasks() &&
+              progress.lastVerifyOk !== false) ||
+            (workspace.hasChanges() &&
+              hasRunVerifySinceLastEdit &&
+              progress.lastVerifyOk === true &&
+              !progress.hasUnfinishedTasks());
+
+          if (!normallyCompleted) {
+            agentMessages.push({
+              role: 'assistant',
+              content: stepProseText.trim() || '（本步未调用工具）',
+            });
+            pushedGuidanceInCurrentStep = false;
+            const continueOutcome = await tryAutoContinue(stepIndex);
+            if (continueOutcome === 'continued') {
+              lastStepStillWorking = true;
+              continue;
+            }
+          }
+        }
+
+        lastStepStillWorking = false;
         break;
       }
 
@@ -1690,6 +2450,8 @@ export async function executeGenerationStream(
       // 相邻无副作用只读内置工具合并为批次经 Promise.all 并行执行，严格按原序落库并回填 agentMessages；
       // 写文件、删除、校验、import_attachment、脚本审批及外部 MCP/Plugin 工具严格按原序串行执行。
       const executedCalls = stepToolCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
+      let stepVerifyHitSameError = false;
+      let stepRanVerifyOk = false;
       const stepProse = (
         step1Parser ? step1Parser.getExplanationText() : activeState.currentStepProse
       ).trim();
@@ -2065,6 +2827,7 @@ export async function executeGenerationStream(
           }
 
           if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
+            progress.updateTasks(toolRes.tasksUpdate);
             await emit({
               event: 'task_list_update',
               data: {
@@ -2087,6 +2850,7 @@ export async function executeGenerationStream(
 
           if (toolRes.fileEvent) {
             hasRunVerifySinceLastEdit = false;
+            stepRanVerifyOk = false;
             const streamed = stepStreamedFiles.get(call.id);
             const alreadyStreamedExact =
               toolRes.fileEvent.action === 'upsert' &&
@@ -2121,6 +2885,14 @@ export async function executeGenerationStream(
 
           if (toolRes.verifyResult) {
             hasRunVerifySinceLastEdit = true;
+            stepRanVerifyOk = toolRes.verifyResult.ok;
+            const verifyTrack = progress.recordVerifyResult(
+              toolRes.verifyResult.ok,
+              toolRes.verifyResult.errors,
+            );
+            if (verifyTrack.hitSameErrorFingerprint) {
+              stepVerifyHitSameError = true;
+            }
             if (toolRes.verifyResult.entryFile) {
               lastVerifyEntryFile = toolRes.verifyResult.entryFile;
             }
@@ -2177,9 +2949,91 @@ export async function executeGenerationStream(
         event: 'step_end',
         data: { runId, stepIndex, usage: stepUsage },
       });
+
+      if (abortController.signal.aborted) {
+        break;
+      }
+
+      if (!isPlanMode) {
+        pushedGuidanceInCurrentStep = false;
+        const stepProgress = progress.recordStepEnd(workspace.getFileMap());
+
+        // 3. 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 3 步工作区与任务均零进展
+        if (progress.stuckNudgeInjected) {
+          if (stepVerifyHitSameError) {
+            isStuck = true;
+            forcedStopReason = 'stuck_loop';
+            stuckHint = progress.lastVerifyErrors[0]
+              ? `连续多次修复仍触发相同编译报错：${progress.lastVerifyErrors[0].slice(0, 180)}`
+              : '连续多次编译预检触发相同错误，已自动止损';
+            break;
+          }
+          if (
+            !stepProgress.madeProgress &&
+            (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)
+          ) {
+            isStuck = true;
+            forcedStopReason = 'stuck_loop';
+            stuckHint = '换策略提醒后仍无代码变更或任务推进，已自动止损';
+            break;
+          }
+          if (progress.lastVerifyOk === true && stepProgress.madeProgress) {
+            progress.stuckNudgeSource = null;
+          }
+        } else if (stepVerifyHitSameError || progress.noProgressSteps >= 3) {
+          progress.stuckNudgeInjected = true;
+          progress.stuckNudgeSource = stepVerifyHitSameError ? 'verify' : 'no_progress';
+          const stuckNudgeMsg = stepVerifyHitSameError
+            ? `【换策略排查提醒】verify_build 已连续 ${progress.sameVerifyErrorStreak} 次命中相同报错（${progress.lastVerifyErrors.slice(0, 3).join('；')}）。请停止相似微调，立刻通过 read_file 核对报错文件上下文并更换修复策略（如检查导入路径、类型或白名单依赖）；若再次触发同一报错将自动止损。`
+            : `【换策略排查提醒】已连续 ${progress.noProgressSteps} 步未产生代码变更或任务推进。请停止重复读取探索，立刻直接编写或修补核心文件并推进 update_task_list；若下一步仍无进展将自动止损。`;
+          pushAgentGuidance(stuckNudgeMsg);
+        }
+
+        const stepHadNonFinalTools = executedCalls.some(
+          (call) => call.name !== 'verify_build' && call.name !== 'update_task_list',
+        );
+        const stepConvergedCleanly =
+          stepRanVerifyOk &&
+          hasRunVerifySinceLastEdit &&
+          progress.lastVerifyOk === true &&
+          !progress.hasUnfinishedTasks();
+        lastStepStillWorking =
+          !stepConvergedCleanly &&
+          (stepHadNonFinalTools ||
+            progress.hasUnfinishedTasks() ||
+            progress.lastVerifyOk === false ||
+            (workspace.hasChanges() && !hasRunVerifySinceLastEdit));
+
+        if (Date.now() - runStartTime >= maxAgentDurationMs) {
+          forcedStopReason = 'max_duration';
+          break;
+        }
+
+        // 到达当前阶段末且仍有未完成任务 / verify_build 未通过 / 仍在写码时，按准入条件尝试同 Run 自动续跑
+        if (stepIndex === stageEndStep) {
+          const needsMoreWork =
+            progress.hasUnfinishedTasks() ||
+            progress.lastVerifyOk === false ||
+            (workspace.hasChanges() && !hasRunVerifySinceLastEdit) ||
+            lastStepStillWorking;
+
+          if (needsMoreWork) {
+            const continueOutcome = await tryAutoContinue(stepIndex);
+            if (continueOutcome === 'continued') {
+              continue;
+            }
+            if (continueOutcome === 'quota_exhausted') {
+              break;
+            }
+          }
+        }
+      }
     }
 
     if (abortController.signal.aborted) {
+      if (finalizeAbortedContinuationHook && (await finalizeAbortedContinuationHook())) {
+        return;
+      }
       const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
       updateMessageStatus(db, assistantMessage.id, {
         content: getAccumulatedExplanation() || '生成已中止',
@@ -2188,6 +3042,7 @@ export async function executeGenerationStream(
         tokenUsage,
       });
       finalizeRunRecord('aborted', {
+        stopReason: 'aborted',
         errorCode: 'ABORTED',
         errorMessage: '用户中止了本次生成',
       });
@@ -2222,7 +3077,11 @@ export async function executeGenerationStream(
         status: 'completed',
         tokenUsage,
       });
-      const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+      const durationMs = finalizeRunRecord('completed', {
+        resultVersionId: null,
+        stopReason: 'completed',
+        continuationCount: 0,
+      });
       await emit({
         event: 'done',
         data: {
@@ -2232,18 +3091,55 @@ export async function executeGenerationStream(
           runId,
           durationMs,
           isByok,
+          stopReason: 'completed',
+          continuationCount: 0,
+          canContinue: false,
+          checkpointSummary: null,
         },
       });
       return;
     }
 
+    const determineStopReason = (): AgentStopReason => {
+      if (forcedStopReason === 'stuck_loop') {
+        return 'stuck_loop';
+      }
+      if (forcedStopReason === 'quota_exhausted') {
+        return 'quota_exhausted';
+      }
+      if (forcedStopReason === 'max_duration') {
+        return 'max_duration';
+      }
+      if (progress.lastVerifyOk === false) {
+        return 'verify_failed';
+      }
+      if (progress.hasUnfinishedTasks()) {
+        return 'max_steps';
+      }
+      const hitStepCap = totalSteps >= stageEndStep;
+      if (hitStepCap && lastStepStillWorking) {
+        return 'max_steps';
+      }
+      return 'completed';
+    };
+
     if (!workspace.hasChanges()) {
+      const stopReason = determineStopReason();
+      const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
+        stopReason,
+        baseVersion?.id ?? null,
+      );
       updateMessageStatus(db, assistantMessage.id, {
         content: getAccumulatedExplanation() || '模型已完成回复（本次未包含代码文件变更）。',
         status: 'completed',
         tokenUsage,
       });
-      const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+      const durationMs = finalizeRunRecord('completed', {
+        resultVersionId: null,
+        stopReason,
+        continuationCount,
+        checkpointJson,
+      });
       await emit({
         event: 'done',
         data: {
@@ -2253,6 +3149,10 @@ export async function executeGenerationStream(
           runId,
           durationMs,
           isByok,
+          stopReason,
+          continuationCount,
+          canContinue,
+          checkpointSummary,
         },
       });
       return;
@@ -2266,6 +3166,8 @@ export async function executeGenerationStream(
         backendStack,
         entryFile: lastVerifyEntryFile,
       });
+      hasRunVerifySinceLastEdit = true;
+      progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
       if (verifyRes.entryFile) {
         lastVerifyEntryFile = verifyRes.entryFile;
       }
@@ -2342,8 +3244,17 @@ export async function executeGenerationStream(
       modelName: model,
     });
 
+    const stopReason = determineStopReason();
+    const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
+      stopReason,
+      created.version.id,
+    );
+
     const durationMs = finalizeRunRecord('completed', {
       resultVersionId: created.version.id,
+      stopReason,
+      continuationCount,
+      checkpointJson,
     });
 
     await emit({
@@ -2363,6 +3274,10 @@ export async function executeGenerationStream(
         runId,
         durationMs,
         isByok,
+        stopReason,
+        continuationCount,
+        canContinue,
+        checkpointSummary,
       },
     });
   } catch (err) {
@@ -2372,6 +3287,9 @@ export async function executeGenerationStream(
       activeState.parser?.getExplanationText() || getAccumulatedExplanation() || '';
 
     if (isAbort) {
+      if (finalizeAbortedContinuationHook && (await finalizeAbortedContinuationHook())) {
+        return;
+      }
       if (assistantMessageId) {
         updateMessageStatus(db, assistantMessageId, {
           content: partialText || '生成已中止',
@@ -2381,6 +3299,7 @@ export async function executeGenerationStream(
         });
       }
       finalizeRunRecord('aborted', {
+        stopReason: 'aborted',
         errorCode: 'ABORTED',
         errorMessage: '用户中止了本次生成',
       });
@@ -2410,6 +3329,7 @@ export async function executeGenerationStream(
     }
 
     finalizeRunRecord('error', {
+      stopReason: 'error',
       errorCode: code,
       errorMessage: message,
     });

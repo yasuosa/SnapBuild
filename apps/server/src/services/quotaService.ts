@@ -198,6 +198,49 @@ export function assertAndReserveDailyQuota(
   return { quotaYmd: ymd };
 }
 
+/**
+ * 同 Run 自动续跑前复检当日剩余 Token 额度，防止单次长任务穿透每日平台配额上限。
+ */
+export function checkMidRunTokenBudget(
+  db: DatabaseSync,
+  ownerId: string,
+  opts: {
+    isByok: boolean;
+    user?: UserRecord | null;
+    quotaYmd: string;
+    inRunTokens: number;
+  },
+): { ok: boolean; remainingTokens: number | null } {
+  if (opts.isByok) {
+    return { ok: true, remainingTokens: null };
+  }
+
+  const resolvedUser = resolveUserForOwner(db, ownerId, opts.user);
+  if (resolvedUser?.role === 'admin') {
+    return { ok: true, remainingTokens: null };
+  }
+
+  const siteConfig = siteConfigService.getConfig(db);
+  const override = resolvedUser ? getUserQuotaOverride(db, resolvedUser.id) : null;
+  const dailyTokenLimit = override?.dailyTokenLimit ?? siteConfig.defaultDailyTokenLimit;
+  if (dailyTokenLimit <= 0) {
+    return { ok: true, remainingTokens: null };
+  }
+
+  const usage = getDailyUsage(db, ownerId, opts.quotaYmd || getTodayYmd());
+  const settledTokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
+  const inRunTokens = Math.max(0, Math.round(Number(opts.inRunTokens) || 0));
+  const projectedTotal = settledTokens + inRunTokens;
+  if (projectedTotal >= dailyTokenLimit) {
+    return { ok: false, remainingTokens: 0 };
+  }
+
+  return {
+    ok: true,
+    remainingTokens: dailyTokenLimit - projectedTotal,
+  };
+}
+
 export function recordRunTokenUsage(
   db: DatabaseSync,
   ownerId: string,

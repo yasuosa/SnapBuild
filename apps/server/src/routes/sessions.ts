@@ -5,6 +5,7 @@ import type {
   ActiveRunStatusResponse,
   CancelRunResponse,
   CompactSessionResponse,
+  ContinueRunRequest,
   CreateSessionResponse,
   RestoreVersionResponse,
   RunStepsResponse,
@@ -49,7 +50,9 @@ import {
 } from '../services/attachmentService.js';
 import {
   executeGenerationStream,
+  prepareContinueGeneration,
   prepareGeneration,
+  type PreparedGenerationContext,
 } from '../services/generationService.js';
 import {
   compactSessionContext,
@@ -147,6 +150,10 @@ const generateRequestSchema = z
 const submitApprovalSchema = z.object({
   decision: z.enum(['approve_once', 'approve_session', 'reject']),
   reason: z.string().trim().max(500).optional(),
+});
+
+const continueRunSchema = z.object({
+  userHint: z.string().trim().max(2000, '补充指示不能超过 2000 字符').optional(),
 });
 
 const saveManualVersionSchema = z.object({
@@ -541,35 +548,16 @@ export function createSessionRoutes(): Hono {
     return c.json(body);
   });
 
-  router.post('/sessions/:id/generate', async (c) => {
-    const sessionId = c.req.param('id');
-    const rawInput = await parseBody(c, generateRequestSchema);
-    const db = getDb();
-    const ownerId = getEffectiveOwnerId(c);
-
-    // 限流、BYOK 解析、配额预扣与加锁必须在开启 SSE 响应前完成，确保 400/403/404/409/429 返回标准 JSON 错误
-    const clientIp = getClientIp(c);
-    const clientIpHash = hashIp(clientIp);
-    siteConfigService.checkGenerateRateLimit(clientIp, db, ownerId);
-
-    const normalizedInput = {
-      ...rawInput,
-      prompt: rawInput.prompt || DEFAULT_ATTACHMENT_ONLY_PROMPT,
-    };
-
-    const prepared = prepareGeneration(
-      db,
-      sessionId,
-      normalizedInput,
-      ownerId,
-      getCurrentUser(c),
-      clientIpHash,
-    );
-
+  const launchPreparedRunOverSSE = (
+    c: Context,
+    db: ReturnType<typeof getDb>,
+    prepared: PreparedGenerationContext,
+  ) => {
+    const sessionId = prepared.session.id;
     try {
       activeRunRegistry.registerRun({
         runId: prepared.runId,
-        sessionId: prepared.session.id,
+        sessionId,
         ownerId: prepared.ownerId,
         messageId: '',
         mode: prepared.mode,
@@ -609,6 +597,69 @@ export function createSessionRoutes(): Hono {
     });
 
     return streamRunEventsOverSSE(c, prepared.runId, prepared.ownerId, 0);
+  };
+
+  router.post('/sessions/:id/generate', async (c) => {
+    const sessionId = c.req.param('id');
+    const rawInput = await parseBody(c, generateRequestSchema);
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+
+    // 限流、BYOK 解析、配额预扣与加锁必须在开启 SSE 响应前完成，确保 400/403/404/409/429 返回标准 JSON 错误
+    const clientIp = getClientIp(c);
+    const clientIpHash = hashIp(clientIp);
+    siteConfigService.checkGenerateRateLimit(clientIp, db, ownerId);
+
+    const normalizedInput = {
+      ...rawInput,
+      prompt: rawInput.prompt || DEFAULT_ATTACHMENT_ONLY_PROMPT,
+    };
+
+    const prepared = prepareGeneration(
+      db,
+      sessionId,
+      normalizedInput,
+      ownerId,
+      getCurrentUser(c),
+      clientIpHash,
+    );
+
+    return launchPreparedRunOverSSE(c, db, prepared);
+  });
+
+  router.post('/sessions/:id/runs/:runId/continue', async (c) => {
+    const sessionId = c.req.param('id');
+    const prevRunId = c.req.param('runId');
+    let rawInput: ContinueRunRequest = {};
+    const rawBodyText = await c.req.text();
+    if (rawBodyText.trim().length > 0) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawBodyText);
+      } catch {
+        throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+      }
+      rawInput = continueRunSchema.parse(parsedJson);
+    }
+
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+
+    const clientIp = getClientIp(c);
+    const clientIpHash = hashIp(clientIp);
+    siteConfigService.checkGenerateRateLimit(clientIp, db, ownerId);
+
+    const prepared = prepareContinueGeneration(
+      db,
+      sessionId,
+      prevRunId,
+      rawInput,
+      ownerId,
+      getCurrentUser(c),
+      clientIpHash,
+    );
+
+    return launchPreparedRunOverSSE(c, db, prepared);
   });
 
   router.get('/sessions/:id/versions/:versionId', (c) => {
