@@ -42,6 +42,8 @@ import {
   type PluginSourceType,
   type PublicShareFile,
   type PublicShareMeta,
+  type PublicShowcaseItem,
+  type PublicShowcaseResponse,
   type Session,
   type SessionSummary,
   type SharedArtifact,
@@ -173,6 +175,42 @@ export interface EmailVerificationCodeRecord {
   createdAt: number;
 }
 
+export interface UserQuotaRecord {
+  userId: string;
+  dailyRunLimit: number | null;
+  dailyTokenLimit: number | null;
+  note: string;
+  updatedAt: number;
+}
+
+export interface UserDailyUsageRecord {
+  ownerId: string;
+  ymd: string;
+  runCount: number;
+  byokRunCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  updatedAt: number;
+}
+
+export interface UserByokPrefRow {
+  ownerId: string;
+  usePersonalKey: boolean;
+  activeProviderId: string | null;
+  updatedAt: number;
+}
+
+export interface UserProviderConfigRow {
+  ownerId: string;
+  providerId: string;
+  enabled: boolean;
+  isActive: boolean;
+  configJson: string;
+  encryptedSecrets: string;
+  updatedAt: number;
+}
+
 /**
  * 判别已登录注册用户资产归属标识（usr_<userId>）：
  * 该类归属必须严格匹配 owner_id = ?，绝不放行 owner_id IS NULL，保障多用户隔离。
@@ -183,6 +221,27 @@ export function isUserOwnerId(ownerId?: string | null): boolean {
 
 export function buildUserOwnerId(userId: string): string {
   return `usr_${userId}`;
+}
+
+/**
+ * 判别当前查询是否必须严格精确匹配 owner_id = ?（绝不放行历史遗留 owner_id IS NULL）：
+ * - 已登录用户（usr_*）始终严格匹配；
+ * - 显式传入 strictOwnerMatch 时按调用方判定；
+ * - 未显式传入时自动按站点 site_ops_config.requireLogin（默认 true）兜底，防止游客越权触碰遗留数据。
+ */
+function shouldUseStrictOwnerMatch(
+  db: DatabaseSync,
+  ownerId: string,
+  strictOwnerMatch?: boolean,
+): boolean {
+  if (strictOwnerMatch === true || isUserOwnerId(ownerId)) {
+    return true;
+  }
+  if (strictOwnerMatch === false) {
+    return false;
+  }
+  const cfg = getAppSetting<{ requireLogin?: unknown } | null>(db, 'site_ops_config', null);
+  return typeof cfg?.requireLogin === 'boolean' ? cfg.requireLogin : true;
 }
 
 function sha256(content: string): string {
@@ -305,6 +364,8 @@ function mapGenerationRunRow(row: Row): GenerationRun {
     toolCallCount: Number(row.tool_call_count),
     inputTokens: Number(row.input_tokens),
     outputTokens: Number(row.output_tokens),
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+    isByok: Number(row.is_byok ?? 0) === 1,
     durationMs: Number(row.duration_ms),
     errorCode: row.error_code == null ? null : String(row.error_code),
     errorMessage: row.error_message == null ? null : String(row.error_message),
@@ -668,9 +729,13 @@ export function toPublicShareMeta(record: ShareRecord): PublicShareMeta {
 
 // ========================= Sessions & Versions =========================
 
-export function listSessions(db: DatabaseSync, ownerId?: string): SessionSummary[] {
+export function listSessions(
+  db: DatabaseSync,
+  ownerId?: string,
+  strictOwnerMatch?: boolean,
+): SessionSummary[] {
   const rows = ownerId
-    ? isUserOwnerId(ownerId)
+    ? shouldUseStrictOwnerMatch(db, ownerId, strictOwnerMatch)
       ? (db
           .prepare(
             `SELECT s.*, v.version_number AS active_version_number
@@ -704,9 +769,10 @@ export function getSession(
   db: DatabaseSync,
   sessionId: string,
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): Session | null {
   const row = ownerId
-    ? isUserOwnerId(ownerId)
+    ? shouldUseStrictOwnerMatch(db, ownerId, strictOwnerMatch)
       ? (db
           .prepare('SELECT * FROM sessions WHERE id = ? AND owner_id = ?')
           .get(sessionId, ownerId) as Row | undefined)
@@ -769,8 +835,9 @@ export function updateSession(
     modelName?: string | null;
   },
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): Session | null {
-  const existing = getSession(db, sessionId, ownerId);
+  const existing = getSession(db, sessionId, ownerId, strictOwnerMatch);
   if (!existing) {
     return null;
   }
@@ -796,9 +863,10 @@ export function deleteSession(
   db: DatabaseSync,
   sessionId: string,
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): boolean {
   const res = ownerId
-    ? isUserOwnerId(ownerId)
+    ? shouldUseStrictOwnerMatch(db, ownerId, strictOwnerMatch)
       ? db.prepare('DELETE FROM sessions WHERE id = ? AND owner_id = ?').run(sessionId, ownerId)
       : db
           .prepare('DELETE FROM sessions WHERE id = ? AND (owner_id IS NULL OR owner_id = ?)')
@@ -870,6 +938,8 @@ export function createGenerationMessagesAtomic(
     activeSkills?: string[];
     attachmentIds?: string[];
     ownerId?: string;
+    strictOwnerMatch?: boolean;
+    isByok?: boolean;
   },
 ): { userMessage: Message; assistantMessage: Message; run: GenerationRun | null } {
   return withTransaction(db, () => {
@@ -887,7 +957,7 @@ export function createGenerationMessagesAtomic(
 
     if (input.attachmentIds && input.attachmentIds.length > 0) {
       const bindStmt = input.ownerId
-        ? isUserOwnerId(input.ownerId)
+        ? shouldUseStrictOwnerMatch(db, input.ownerId, input.strictOwnerMatch)
           ? db.prepare(
               `UPDATE message_attachments
                SET session_id = ?, message_id = ?
@@ -940,8 +1010,9 @@ export function createGenerationMessagesAtomic(
           id, session_id, message_id, base_version_id, result_version_id,
           mode, provider_id, model_name, active_skills_json,
           status, step_count, tool_call_count, input_tokens, output_tokens,
+          cached_input_tokens, is_byok,
           duration_ms, error_code, error_message, created_at, finished_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'running', 0, 0, 0, 0, 0, NULL, NULL, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'running', 0, 0, 0, 0, 0, ?, 0, NULL, NULL, ?, NULL)`,
       ).run(
         runId,
         input.sessionId,
@@ -951,6 +1022,7 @@ export function createGenerationMessagesAtomic(
         input.providerId,
         input.modelName,
         JSON.stringify(input.activeSkills ?? []),
+        input.isByok ? 1 : 0,
         now,
       );
       const runRow = db.prepare('SELECT * FROM generation_runs WHERE id = ?').get(runId) as Row;
@@ -1135,9 +1207,10 @@ export function restoreVersionAtomic(
   sessionId: string,
   targetVersionId: string,
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): { session: Session; version: Version; files: VersionFile[]; systemMessage: Message } {
   return withTransaction(db, () => {
-    const session = getSession(db, sessionId, ownerId);
+    const session = getSession(db, sessionId, ownerId, strictOwnerMatch);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -1228,11 +1301,12 @@ export function saveManualVersionAtomic(
     summary?: string;
   },
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): { session: Session; version: Version; files: VersionFile[] } {
   const validatedFiles = validateVersionFiles(input.files);
 
   return withTransaction(db, () => {
-    const session = getSession(db, sessionId, ownerId);
+    const session = getSession(db, sessionId, ownerId, strictOwnerMatch);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -1316,6 +1390,8 @@ export function updateGenerationRun(
     toolCallCount?: number;
     inputTokens?: number;
     outputTokens?: number;
+    cachedInputTokens?: number;
+    isByok?: boolean;
     durationMs?: number;
     errorCode?: string | null;
     errorMessage?: string | null;
@@ -1337,6 +1413,8 @@ export function updateGenerationRun(
          tool_call_count = ?,
          input_tokens = ?,
          output_tokens = ?,
+         cached_input_tokens = ?,
+         is_byok = ?,
          duration_ms = ?,
          error_code = ?,
          error_message = ?,
@@ -1351,6 +1429,8 @@ export function updateGenerationRun(
     patch.toolCallCount ?? existing.toolCallCount,
     patch.inputTokens ?? existing.inputTokens,
     patch.outputTokens ?? existing.outputTokens,
+    patch.cachedInputTokens ?? existing.cachedInputTokens ?? 0,
+    (patch.isByok ?? existing.isByok ?? false) ? 1 : 0,
     patch.durationMs ?? existing.durationMs,
     patch.errorCode !== undefined ? patch.errorCode : existing.errorCode,
     patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage,
@@ -1794,9 +1874,10 @@ export function listSharesBySession(
   db: DatabaseSync,
   sessionId: string,
   ownerId?: string,
+  strictOwnerMatch?: boolean,
 ): SharedArtifact[] {
-  const rows =
-    ownerId && isUserOwnerId(ownerId)
+  const rows = ownerId
+    ? shouldUseStrictOwnerMatch(db, ownerId, strictOwnerMatch)
       ? (db
           .prepare(
             `SELECT * FROM shared_artifacts
@@ -1807,10 +1888,17 @@ export function listSharesBySession(
       : (db
           .prepare(
             `SELECT * FROM shared_artifacts
-             WHERE source_session_id = ? AND status != 'deleted'
+             WHERE source_session_id = ? AND status != 'deleted' AND (owner_id IS NULL OR owner_id = ?)
              ORDER BY updated_at DESC`,
           )
-          .all(sessionId) as Row[]);
+          .all(sessionId, ownerId) as Row[])
+    : (db
+        .prepare(
+          `SELECT * FROM shared_artifacts
+           WHERE source_session_id = ? AND status != 'deleted'
+           ORDER BY updated_at DESC`,
+        )
+        .all(sessionId) as Row[]);
   return rows.map((row) => toSharedArtifact(mapShareRow(row)));
 }
 
@@ -3054,6 +3142,8 @@ export function listAdminRunsPaginated(
     toolCallCount: Number(row.tool_call_count),
     inputTokens: Number(row.input_tokens),
     outputTokens: Number(row.output_tokens),
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+    isByok: Number(row.is_byok ?? 0) === 1,
     durationMs: Number(row.duration_ms),
     errorCode: row.error_code == null ? null : String(row.error_code),
     errorMessage: row.error_message == null ? null : String(row.error_message),
@@ -3143,6 +3233,7 @@ export function getAdminOverviewDbStats(
   const totalUsers = countSingle('SELECT COUNT(*) AS c FROM users');
   const activeUsers = countSingle("SELECT COUNT(*) AS c FROM users WHERE status = 'active'");
   const bannedUsers = countSingle("SELECT COUNT(*) AS c FROM users WHERE status = 'banned'");
+  const todayTokenStats = getTodayTotalTokenStats(db, formatUtcYmd(now));
 
   const trendMap = new Map<string, AdminDailyTrendPoint>();
   const trend7d: AdminDailyTrendPoint[] = [];
@@ -3213,6 +3304,8 @@ export function getAdminOverviewDbStats(
       totalUsers,
       activeUsers,
       bannedUsers,
+      tokensToday: todayTokenStats.totalTokens,
+      cachedTokensToday: todayTokenStats.cachedTokens,
     },
     trend7d,
   };
@@ -4175,8 +4268,48 @@ function hydrateAdminUserItems(
     activeDevicesMap.set(String(row.user_id), Number(row.c ?? 0));
   }
 
+  const quotaRows = db
+    .prepare(
+      `SELECT user_id, daily_run_limit, daily_token_limit FROM user_quotas
+       WHERE user_id IN (${userPlaceholders})`,
+    )
+    .all(...userIds) as Row[];
+  const quotaMap = new Map<
+    string,
+    { dailyRunLimit: number | null; dailyTokenLimit: number | null }
+  >();
+  for (const row of quotaRows) {
+    quotaMap.set(String(row.user_id), {
+      dailyRunLimit: row.daily_run_limit == null ? null : Number(row.daily_run_limit),
+      dailyTokenLimit: row.daily_token_limit == null ? null : Number(row.daily_token_limit),
+    });
+  }
+
+  const todayYmd = formatUtcYmd(now);
+  const usageRows = db
+    .prepare(
+      `SELECT owner_id, run_count, byok_run_count, input_tokens, output_tokens, cached_tokens
+       FROM user_daily_usage
+       WHERE ymd = ? AND owner_id IN (${ownerPlaceholders})`,
+    )
+    .all(todayYmd, ...ownerIds) as Row[];
+  const usageMap = new Map<
+    string,
+    { runs: number; byokRuns: number; tokens: number; cachedTokens: number }
+  >();
+  for (const row of usageRows) {
+    usageMap.set(String(row.owner_id), {
+      runs: Number(row.run_count ?? 0),
+      byokRuns: Number(row.byok_run_count ?? 0),
+      tokens: Number(row.input_tokens ?? 0) + Number(row.output_tokens ?? 0),
+      cachedTokens: Number(row.cached_tokens ?? 0),
+    });
+  }
+
   return users.map((u) => {
     const ownerId = buildUserOwnerId(u.id);
+    const quota = quotaMap.get(u.id);
+    const usage = usageMap.get(ownerId);
     return {
       id: u.id,
       email: u.email,
@@ -4194,6 +4327,12 @@ function hydrateAdminUserItems(
       sharesCount: sharesCountMap.get(ownerId) ?? 0,
       activeDevicesCount: activeDevicesMap.get(u.id) ?? 0,
       lastLoginAt: u.lastLoginAt,
+      dailyRunLimitOverride: quota?.dailyRunLimit ?? null,
+      dailyTokenLimitOverride: quota?.dailyTokenLimit ?? null,
+      todayRuns: usage?.runs ?? 0,
+      todayByokRuns: usage?.byokRuns ?? 0,
+      todayTokens: usage?.tokens ?? 0,
+      todayCachedTokens: usage?.cachedTokens ?? 0,
       createdAt: u.createdAt,
       updatedAt: u.updatedAt,
     };
@@ -4325,4 +4464,403 @@ export function adminUpdateUserAtomic(
       revokedTokenHashes,
     };
   });
+}
+
+// ========================= Quotas, Daily Usage, BYOK & Public Showcase =========================
+
+export function formatUtcYmd(timestampMs = Date.now()): string {
+  return new Date(timestampMs).toISOString().slice(0, 10);
+}
+
+function mapUserQuotaRow(row: Row): UserQuotaRecord {
+  return {
+    userId: String(row.user_id),
+    dailyRunLimit: row.daily_run_limit == null ? null : Number(row.daily_run_limit),
+    dailyTokenLimit: row.daily_token_limit == null ? null : Number(row.daily_token_limit),
+    note: String(row.note ?? ''),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapUserDailyUsageRow(row: Row): UserDailyUsageRecord {
+  return {
+    ownerId: String(row.owner_id),
+    ymd: String(row.ymd),
+    runCount: Number(row.run_count ?? 0),
+    byokRunCount: Number(row.byok_run_count ?? 0),
+    inputTokens: Number(row.input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+    cachedTokens: Number(row.cached_tokens ?? 0),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapUserByokPrefRow(row: Row): UserByokPrefRow {
+  return {
+    ownerId: String(row.owner_id),
+    usePersonalKey: Number(row.use_personal_key ?? 0) === 1,
+    activeProviderId: row.active_provider_id == null ? null : String(row.active_provider_id),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapUserProviderConfigRow(row: Row): UserProviderConfigRow {
+  return {
+    ownerId: String(row.owner_id),
+    providerId: String(row.provider_id),
+    enabled: Number(row.enabled ?? 0) === 1,
+    isActive: Number(row.is_active ?? 0) === 1,
+    configJson: String(row.config_json ?? '{}'),
+    encryptedSecrets: String(row.encrypted_secrets ?? ''),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function getUserQuotaOverride(
+  db: DatabaseSync,
+  userId: string,
+): UserQuotaRecord | null {
+  const row = db.prepare('SELECT * FROM user_quotas WHERE user_id = ?').get(userId) as
+    | Row
+    | undefined;
+  return row ? mapUserQuotaRow(row) : null;
+}
+
+export function upsertUserQuotaOverride(
+  db: DatabaseSync,
+  input: {
+    userId: string;
+    dailyRunLimit?: number | null;
+    dailyTokenLimit?: number | null;
+    note?: string;
+  },
+): UserQuotaRecord {
+  const existing = getUserQuotaOverride(db, input.userId);
+  const nextDailyRunLimit =
+    input.dailyRunLimit !== undefined ? input.dailyRunLimit : (existing?.dailyRunLimit ?? null);
+  const nextDailyTokenLimit =
+    input.dailyTokenLimit !== undefined
+      ? input.dailyTokenLimit
+      : (existing?.dailyTokenLimit ?? null);
+  const nextNote = input.note !== undefined ? input.note.trim() : (existing?.note ?? '');
+  const now = Date.now();
+
+  db.prepare(
+    `INSERT INTO user_quotas (user_id, daily_run_limit, daily_token_limit, note, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       daily_run_limit = excluded.daily_run_limit,
+       daily_token_limit = excluded.daily_token_limit,
+       note = excluded.note,
+       updated_at = excluded.updated_at`,
+  ).run(input.userId, nextDailyRunLimit, nextDailyTokenLimit, nextNote, now);
+
+  return getUserQuotaOverride(db, input.userId)!;
+}
+
+export function getDailyUsage(
+  db: DatabaseSync,
+  ownerId: string,
+  ymd: string,
+): UserDailyUsageRecord | null {
+  const row = db
+    .prepare('SELECT * FROM user_daily_usage WHERE owner_id = ? AND ymd = ?')
+    .get(ownerId, ymd) as Row | undefined;
+  return row ? mapUserDailyUsageRow(row) : null;
+}
+
+/**
+ * 单条 SQLite UPSERT 原子递增当日运行计数，兼容外部 BEGIN IMMEDIATE 事务（不嵌套事务）。
+ */
+export function incrementDailyRunAtomic(
+  db: DatabaseSync,
+  ownerId: string,
+  ymd: string,
+  isByok = false,
+): UserDailyUsageRecord {
+  const now = Date.now();
+  const runDelta = isByok ? 0 : 1;
+  const byokDelta = isByok ? 1 : 0;
+
+  db.prepare(
+    `INSERT INTO user_daily_usage (
+      owner_id, ymd, run_count, byok_run_count, input_tokens, output_tokens, cached_tokens, updated_at
+    ) VALUES (?, ?, ?, ?, 0, 0, 0, ?)
+    ON CONFLICT(owner_id, ymd) DO UPDATE SET
+      run_count = run_count + excluded.run_count,
+      byok_run_count = byok_run_count + excluded.byok_run_count,
+      updated_at = excluded.updated_at`,
+  ).run(ownerId, ymd, runDelta, byokDelta, now);
+
+  return getDailyUsage(db, ownerId, ymd)!;
+}
+
+export function decrementDailyRunAtomic(
+  db: DatabaseSync,
+  ownerId: string,
+  ymd: string,
+  isByok = false,
+): UserDailyUsageRecord | null {
+  const now = Date.now();
+  const runDelta = isByok ? 0 : 1;
+  const byokDelta = isByok ? 1 : 0;
+
+  db.prepare(
+    `UPDATE user_daily_usage
+     SET run_count = MAX(0, run_count - ?),
+         byok_run_count = MAX(0, byok_run_count - ?),
+         updated_at = ?
+     WHERE owner_id = ? AND ymd = ?`,
+  ).run(runDelta, byokDelta, now, ownerId, ymd);
+
+  return getDailyUsage(db, ownerId, ymd);
+}
+
+export function addDailyTokenUsage(
+  db: DatabaseSync,
+  ownerId: string,
+  ymd: string,
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+  },
+): UserDailyUsageRecord {
+  const now = Date.now();
+  const inputTokens = Math.max(0, Math.round(Number(usage.inputTokens) || 0));
+  const outputTokens = Math.max(0, Math.round(Number(usage.outputTokens) || 0));
+  const cachedTokens = Math.max(0, Math.round(Number(usage.cachedTokens) || 0));
+
+  db.prepare(
+    `INSERT INTO user_daily_usage (
+      owner_id, ymd, run_count, byok_run_count, input_tokens, output_tokens, cached_tokens, updated_at
+    ) VALUES (?, ?, 0, 0, ?, ?, ?, ?)
+    ON CONFLICT(owner_id, ymd) DO UPDATE SET
+      input_tokens = input_tokens + excluded.input_tokens,
+      output_tokens = output_tokens + excluded.output_tokens,
+      cached_tokens = cached_tokens + excluded.cached_tokens,
+      updated_at = excluded.updated_at`,
+  ).run(ownerId, ymd, inputTokens, outputTokens, cachedTokens, now);
+
+  return getDailyUsage(db, ownerId, ymd)!;
+}
+
+export function getTodayTotalTokenStats(
+  db: DatabaseSync,
+  ymd = formatUtcYmd(),
+): {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  runs: number;
+  byokRuns: number;
+} {
+  const row = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(input_tokens), 0) AS input_tokens,
+         COALESCE(SUM(output_tokens), 0) AS output_tokens,
+         COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+         COALESCE(SUM(run_count), 0) AS run_count,
+         COALESCE(SUM(byok_run_count), 0) AS byok_run_count
+       FROM user_daily_usage
+       WHERE ymd = ? AND owner_id NOT LIKE 'guest_ip:%'`,
+    )
+    .get(ymd) as Row | undefined;
+
+  const inputTokens = Number(row?.input_tokens ?? 0);
+  const outputTokens = Number(row?.output_tokens ?? 0);
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    cachedTokens: Number(row?.cached_tokens ?? 0),
+    runs: Number(row?.run_count ?? 0),
+    byokRuns: Number(row?.byok_run_count ?? 0),
+  };
+}
+
+export function getUserByokPref(db: DatabaseSync, ownerId: string): UserByokPrefRow | null {
+  const row = db
+    .prepare('SELECT * FROM user_byok_prefs WHERE owner_id = ?')
+    .get(ownerId) as Row | undefined;
+  return row ? mapUserByokPrefRow(row) : null;
+}
+
+export function upsertUserByokPref(
+  db: DatabaseSync,
+  input: {
+    ownerId: string;
+    usePersonalKey?: boolean;
+    activeProviderId?: string | null;
+  },
+): UserByokPrefRow {
+  const existing = getUserByokPref(db, input.ownerId);
+  const nextUsePersonalKey =
+    input.usePersonalKey !== undefined
+      ? input.usePersonalKey
+      : (existing?.usePersonalKey ?? false);
+  const nextActiveProviderId =
+    input.activeProviderId !== undefined
+      ? input.activeProviderId
+      : (existing?.activeProviderId ?? null);
+  const now = Date.now();
+
+  db.prepare(
+    `INSERT INTO user_byok_prefs (owner_id, use_personal_key, active_provider_id, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(owner_id) DO UPDATE SET
+       use_personal_key = excluded.use_personal_key,
+       active_provider_id = excluded.active_provider_id,
+       updated_at = excluded.updated_at`,
+  ).run(input.ownerId, nextUsePersonalKey ? 1 : 0, nextActiveProviderId, now);
+
+  return getUserByokPref(db, input.ownerId)!;
+}
+
+export function listUserProviderConfigRows(
+  db: DatabaseSync,
+  ownerId: string,
+): UserProviderConfigRow[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM user_provider_configs
+       WHERE owner_id = ?
+       ORDER BY is_active DESC, updated_at DESC, provider_id ASC`,
+    )
+    .all(ownerId) as Row[];
+  return rows.map(mapUserProviderConfigRow);
+}
+
+export function getUserProviderConfigRow(
+  db: DatabaseSync,
+  ownerId: string,
+  providerId: string,
+): UserProviderConfigRow | null {
+  const row = db
+    .prepare('SELECT * FROM user_provider_configs WHERE owner_id = ? AND provider_id = ?')
+    .get(ownerId, providerId) as Row | undefined;
+  return row ? mapUserProviderConfigRow(row) : null;
+}
+
+export function upsertUserProviderConfigAtomic(
+  db: DatabaseSync,
+  input: {
+    ownerId: string;
+    providerId: string;
+    enabled?: boolean;
+    configJson: string;
+    encryptedSecrets: string;
+    setActive?: boolean;
+  },
+): UserProviderConfigRow {
+  return withTransaction(db, () => {
+    const now = Date.now();
+    const existing = getUserProviderConfigRow(db, input.ownerId, input.providerId);
+    const shouldBeEnabled =
+      input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing?.enabled ? 1 : 1;
+    const shouldBeActive = input.setActive ? 1 : existing?.isActive ? 1 : 0;
+
+    if (input.setActive) {
+      db.prepare('UPDATE user_provider_configs SET is_active = 0 WHERE owner_id = ?').run(
+        input.ownerId,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO user_provider_configs (
+        owner_id, provider_id, enabled, is_active, config_json, encrypted_secrets, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner_id, provider_id) DO UPDATE SET
+        enabled = excluded.enabled,
+        is_active = excluded.is_active,
+        config_json = excluded.config_json,
+        encrypted_secrets = excluded.encrypted_secrets,
+        updated_at = excluded.updated_at`,
+    ).run(
+      input.ownerId,
+      input.providerId,
+      shouldBeEnabled,
+      shouldBeActive,
+      input.configJson,
+      input.encryptedSecrets,
+      now,
+    );
+
+    return getUserProviderConfigRow(db, input.ownerId, input.providerId)!;
+  });
+}
+
+export function deleteUserProviderConfigRow(
+  db: DatabaseSync,
+  ownerId: string,
+  providerId: string,
+): boolean {
+  const res = db
+    .prepare('DELETE FROM user_provider_configs WHERE owner_id = ? AND provider_id = ?')
+    .run(ownerId, providerId);
+  return Number(res.changes) > 0;
+}
+
+export function listPublicShowcaseShares(
+  db: DatabaseSync,
+  limit = 6,
+  now = Date.now(),
+): PublicShowcaseResponse {
+  const safeLimit = Math.max(1, Math.min(24, Math.floor(Number(limit) || 6)));
+  const totalRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total
+       FROM shared_artifacts
+       WHERE status = 'active'
+         AND password_hash IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)`,
+    )
+    .get(now) as Row | undefined;
+  const total = Number(totalRow?.total ?? 0);
+
+  const rows = db
+    .prepare(
+      `SELECT
+         sa.slug,
+         sa.title,
+         sa.description,
+         sa.frontend_stack,
+         sa.backend_stack,
+         sa.featured,
+         sa.view_count,
+         sa.fork_count,
+         sa.allow_fork,
+         sa.allow_code_view,
+         sa.created_at,
+         sa.updated_at,
+         u.display_name AS author_name
+       FROM shared_artifacts sa
+       LEFT JOIN users u ON sa.owner_id = ('usr_' || u.id)
+       WHERE sa.status = 'active'
+         AND sa.password_hash IS NULL
+         AND (sa.expires_at IS NULL OR sa.expires_at > ?)
+       ORDER BY sa.featured DESC, sa.fork_count DESC, sa.view_count DESC, sa.updated_at DESC
+       LIMIT ?`,
+    )
+    .all(now, safeLimit) as Row[];
+
+  const items: PublicShowcaseItem[] = rows.map((row) => ({
+    slug: String(row.slug),
+    title: String(row.title),
+    description: String(row.description ?? ''),
+    frontendStack: String(row.frontend_stack) as FrontendStack,
+    backendStack: String(row.backend_stack) as BackendStack,
+    featured: Number(row.featured ?? 0) === 1,
+    viewCount: Number(row.view_count ?? 0),
+    forkCount: Number(row.fork_count ?? 0),
+    allowFork: Number(row.allow_fork ?? 0) === 1,
+    allowCodeView: Number(row.allow_code_view ?? 0) === 1,
+    authorName: row.author_name == null ? null : String(row.author_name),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  }));
+
+  return { items, total };
 }

@@ -14,6 +14,13 @@ export const MIN_AGENT_STEPS = 4;
 export const MAX_AGENT_STEPS_LIMIT = 20;
 export const MAX_GENERATE_RATE_LIMIT_PER_MIN = 120;
 export const MAX_ANNOUNCEMENT_TEXT_LEN = 300;
+export const MAX_DAILY_RUN_LIMIT = 10_000;
+export const MAX_DAILY_TOKEN_LIMIT = 100_000_000;
+export const MAX_GUEST_TRIAL_RUNS = 5;
+export const MIN_AUTO_BACKUP_INTERVAL_HOURS = 1;
+export const MAX_AUTO_BACKUP_INTERVAL_HOURS = 168;
+export const MIN_AUTO_BACKUP_RETENTION_COUNT = 1;
+export const MAX_AUTO_BACKUP_RETENTION_COUNT = 30;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 
 export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
@@ -29,6 +36,13 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   requireLogin: true,
   allowUserRegistration: true,
   requireEmailVerification: true,
+  defaultDailyRunLimit: 30,
+  defaultDailyTokenLimit: 500_000,
+  allowUserByok: true,
+  allowGuestTrialRuns: 0,
+  autoBackupEnabled: true,
+  autoBackupIntervalHours: 24,
+  autoBackupRetentionCount: 7,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -45,6 +59,13 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     requireLogin: cfg.requireLogin,
     allowUserRegistration: cfg.allowUserRegistration,
     requireEmailVerification: cfg.requireEmailVerification,
+    defaultDailyRunLimit: cfg.defaultDailyRunLimit,
+    defaultDailyTokenLimit: cfg.defaultDailyTokenLimit,
+    allowUserByok: cfg.allowUserByok,
+    allowGuestTrialRuns: cfg.allowGuestTrialRuns,
+    autoBackupEnabled: cfg.autoBackupEnabled,
+    autoBackupIntervalHours: cfg.autoBackupIntervalHours,
+    autoBackupRetentionCount: cfg.autoBackupRetentionCount,
   };
 }
 
@@ -99,6 +120,52 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   if (typeof obj.requireEmailVerification === 'boolean') {
     base.requireEmailVerification = obj.requireEmailVerification;
   }
+  if (
+    typeof obj.defaultDailyRunLimit === 'number' &&
+    Number.isInteger(obj.defaultDailyRunLimit) &&
+    obj.defaultDailyRunLimit >= 0 &&
+    obj.defaultDailyRunLimit <= MAX_DAILY_RUN_LIMIT
+  ) {
+    base.defaultDailyRunLimit = obj.defaultDailyRunLimit;
+  }
+  if (
+    typeof obj.defaultDailyTokenLimit === 'number' &&
+    Number.isInteger(obj.defaultDailyTokenLimit) &&
+    obj.defaultDailyTokenLimit >= 0 &&
+    obj.defaultDailyTokenLimit <= MAX_DAILY_TOKEN_LIMIT
+  ) {
+    base.defaultDailyTokenLimit = obj.defaultDailyTokenLimit;
+  }
+  if (typeof obj.allowUserByok === 'boolean') {
+    base.allowUserByok = obj.allowUserByok;
+  }
+  if (
+    typeof obj.allowGuestTrialRuns === 'number' &&
+    Number.isInteger(obj.allowGuestTrialRuns) &&
+    obj.allowGuestTrialRuns >= 0 &&
+    obj.allowGuestTrialRuns <= MAX_GUEST_TRIAL_RUNS
+  ) {
+    base.allowGuestTrialRuns = obj.allowGuestTrialRuns;
+  }
+  if (typeof obj.autoBackupEnabled === 'boolean') {
+    base.autoBackupEnabled = obj.autoBackupEnabled;
+  }
+  if (
+    typeof obj.autoBackupIntervalHours === 'number' &&
+    Number.isInteger(obj.autoBackupIntervalHours) &&
+    obj.autoBackupIntervalHours >= MIN_AUTO_BACKUP_INTERVAL_HOURS &&
+    obj.autoBackupIntervalHours <= MAX_AUTO_BACKUP_INTERVAL_HOURS
+  ) {
+    base.autoBackupIntervalHours = obj.autoBackupIntervalHours;
+  }
+  if (
+    typeof obj.autoBackupRetentionCount === 'number' &&
+    Number.isInteger(obj.autoBackupRetentionCount) &&
+    obj.autoBackupRetentionCount >= MIN_AUTO_BACKUP_RETENTION_COUNT &&
+    obj.autoBackupRetentionCount <= MAX_AUTO_BACKUP_RETENTION_COUNT
+  ) {
+    base.autoBackupRetentionCount = obj.autoBackupRetentionCount;
+  }
 
   return base;
 }
@@ -116,6 +183,13 @@ export interface SiteOpsConfigPatch {
   requireLogin?: boolean;
   allowUserRegistration?: boolean;
   requireEmailVerification?: boolean;
+  defaultDailyRunLimit?: number;
+  defaultDailyTokenLimit?: number;
+  allowUserByok?: boolean;
+  allowGuestTrialRuns?: number;
+  autoBackupEnabled?: boolean;
+  autoBackupIntervalHours?: number;
+  autoBackupRetentionCount?: number;
 }
 
 class SiteConfigService {
@@ -142,6 +216,8 @@ class SiteConfigService {
       requireLogin: cfg.requireLogin,
       allowUserRegistration: cfg.allowUserRegistration,
       requireEmailVerification: cfg.requireEmailVerification,
+      allowUserByok: cfg.allowUserByok,
+      allowGuestTrialRuns: cfg.allowGuestTrialRuns,
     };
   }
 
@@ -217,6 +293,87 @@ class SiteConfigService {
     if (patch.requireEmailVerification !== undefined) {
       next.requireEmailVerification = Boolean(patch.requireEmailVerification);
     }
+    if (patch.defaultDailyRunLimit !== undefined) {
+      if (
+        typeof patch.defaultDailyRunLimit !== 'number' ||
+        !Number.isInteger(patch.defaultDailyRunLimit) ||
+        patch.defaultDailyRunLimit < 0 ||
+        patch.defaultDailyRunLimit > MAX_DAILY_RUN_LIMIT
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `defaultDailyRunLimit 必须为 0~${MAX_DAILY_RUN_LIMIT} 之间的整数`,
+        );
+      }
+      next.defaultDailyRunLimit = patch.defaultDailyRunLimit;
+    }
+    if (patch.defaultDailyTokenLimit !== undefined) {
+      if (
+        typeof patch.defaultDailyTokenLimit !== 'number' ||
+        !Number.isInteger(patch.defaultDailyTokenLimit) ||
+        patch.defaultDailyTokenLimit < 0 ||
+        patch.defaultDailyTokenLimit > MAX_DAILY_TOKEN_LIMIT
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `defaultDailyTokenLimit 必须为 0~${MAX_DAILY_TOKEN_LIMIT} 之间的整数`,
+        );
+      }
+      next.defaultDailyTokenLimit = patch.defaultDailyTokenLimit;
+    }
+    if (patch.allowUserByok !== undefined) {
+      next.allowUserByok = Boolean(patch.allowUserByok);
+    }
+    if (patch.allowGuestTrialRuns !== undefined) {
+      if (
+        typeof patch.allowGuestTrialRuns !== 'number' ||
+        !Number.isInteger(patch.allowGuestTrialRuns) ||
+        patch.allowGuestTrialRuns < 0 ||
+        patch.allowGuestTrialRuns > MAX_GUEST_TRIAL_RUNS
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `allowGuestTrialRuns 必须为 0~${MAX_GUEST_TRIAL_RUNS} 之间的整数`,
+        );
+      }
+      next.allowGuestTrialRuns = patch.allowGuestTrialRuns;
+    }
+    if (patch.autoBackupEnabled !== undefined) {
+      next.autoBackupEnabled = Boolean(patch.autoBackupEnabled);
+    }
+    if (patch.autoBackupIntervalHours !== undefined) {
+      if (
+        typeof patch.autoBackupIntervalHours !== 'number' ||
+        !Number.isInteger(patch.autoBackupIntervalHours) ||
+        patch.autoBackupIntervalHours < MIN_AUTO_BACKUP_INTERVAL_HOURS ||
+        patch.autoBackupIntervalHours > MAX_AUTO_BACKUP_INTERVAL_HOURS
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `autoBackupIntervalHours 必须为 ${MIN_AUTO_BACKUP_INTERVAL_HOURS}~${MAX_AUTO_BACKUP_INTERVAL_HOURS} 之间的整数`,
+        );
+      }
+      next.autoBackupIntervalHours = patch.autoBackupIntervalHours;
+    }
+    if (patch.autoBackupRetentionCount !== undefined) {
+      if (
+        typeof patch.autoBackupRetentionCount !== 'number' ||
+        !Number.isInteger(patch.autoBackupRetentionCount) ||
+        patch.autoBackupRetentionCount < MIN_AUTO_BACKUP_RETENTION_COUNT ||
+        patch.autoBackupRetentionCount > MAX_AUTO_BACKUP_RETENTION_COUNT
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `autoBackupRetentionCount 必须为 ${MIN_AUTO_BACKUP_RETENTION_COUNT}~${MAX_AUTO_BACKUP_RETENTION_COUNT} 之间的整数`,
+        );
+      }
+      next.autoBackupRetentionCount = patch.autoBackupRetentionCount;
+    }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);
     this.cacheByDb.set(db, cloneConfig(next));
@@ -243,9 +400,13 @@ class SiteConfigService {
   }
 
   /**
-   * 60 秒滑动窗口 IP 生成限流（0 表示不限流）。
+   * 60 秒滑动窗口 IP + 账号（ownerId）双维生成限流（0 表示不限流）。
    */
-  checkGenerateRateLimit(clientIp: string, db: DatabaseSync = getDb()): void {
+  checkGenerateRateLimit(
+    clientIp: string,
+    db: DatabaseSync = getDb(),
+    ownerId?: string,
+  ): void {
     const limit = this.getConfig(db).generateRateLimitPerMin;
     if (limit <= 0) {
       return;
@@ -254,22 +415,34 @@ class SiteConfigService {
     const now = Date.now();
     this.pruneRateBuckets(now);
 
-    const key = clientIp.trim() || '127.0.0.1';
-    const existing = (this.generateRateBuckets.get(key) ?? []).filter(
-      (ts) => now - ts < RATE_LIMIT_WINDOW_MS,
-    );
-
-    if (existing.length >= limit) {
-      this.generateRateBuckets.set(key, existing);
-      throw new AppError(
-        429,
-        'GENERATE_RATE_LIMITED',
-        `请求过于频繁：当前站点限制每分钟最多发起 ${limit} 次代码生成，请稍后再试`,
-      );
+    const ipKey = `ip:${clientIp.trim() || '127.0.0.1'}`;
+    const keys = [ipKey];
+    const trimmedOwner = ownerId?.trim();
+    if (trimmedOwner) {
+      keys.push(`owner:${trimmedOwner}`);
     }
 
-    existing.push(now);
-    this.generateRateBuckets.set(key, existing);
+    // 先校验全部维度，任一维度超限则直接拒绝且不污染另一维度的计数桶
+    const buckets: Array<{ key: string; list: number[] }> = [];
+    for (const key of keys) {
+      const existing = (this.generateRateBuckets.get(key) ?? []).filter(
+        (ts) => now - ts < RATE_LIMIT_WINDOW_MS,
+      );
+      if (existing.length >= limit) {
+        this.generateRateBuckets.set(key, existing);
+        throw new AppError(
+          429,
+          'GENERATE_RATE_LIMITED',
+          `请求过于频繁：当前站点限制每分钟最多发起 ${limit} 次代码生成，请稍后再试`,
+        );
+      }
+      buckets.push({ key, list: existing });
+    }
+
+    for (const bucket of buckets) {
+      bucket.list.push(now);
+      this.generateRateBuckets.set(bucket.key, bucket.list);
+    }
   }
 }
 

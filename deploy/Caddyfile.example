@@ -1,0 +1,38 @@
+# SnapBuild Caddy 2 生产反向代理配置示例
+# 使用方法：
+# 1. 复制本文件为 deploy/Caddyfile，并将 example.com 替换为你的真实域名
+# 2. 在 .env 或 docker-compose.yml 中开启 SNAPBUILD_TRUST_PROXY=true 与 APP_PUBLIC_URL=https://example.com
+# 3. 执行 docker compose --profile caddy up -d
+
+example.com {
+    # 限制单次请求体最大 35MB（覆盖 32MB 多模态附件上传上限）
+    request_body {
+        max_size 35MB
+    }
+
+    # 基础安全响应头
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        -Server
+    }
+
+    # Docker Compose 网络使用 snapbuild:3001；宿主机直跑请改为 127.0.0.1:3001
+    reverse_proxy snapbuild:3001 {
+        # 显式关闭响应缓冲，确保 AI 生成 SSE 流逐帧实时推送至浏览器
+        flush_interval -1
+
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+
+        transport http {
+            # 长会话多步 Agent SSE 断线重连与长耗时流式响应超时放宽至 600 秒
+            read_timeout 600s
+            write_timeout 600s
+            response_header_timeout 120s
+        }
+    }
+}

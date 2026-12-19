@@ -39,3 +39,28 @@ export interface ProviderSettingsItem {
   maskedSecrets: Record<string, string>;
   updatedAt: number | null;
 }
+
+export interface UserByokProviderItem {
+  providerId: string;
+  name: string;
+  isConfigured: boolean;
+  isActive: boolean;
+  config: Record<string, string | number | boolean>;
+  maskedSecrets: Record<string, string>;
+  updatedAt: number | null;
+}
+
+export interface UserByokSettingsResponse {
+  allowUserByok: boolean;
+  usePersonalKey: boolean;
+  activeProviderId: string | null;
+  providers: UserByokProviderItem[];
+}
+
+export interface UpdateUserByokRequest {
+  config?: Record<string, string | number | boolean>;
+  secrets?: Record<string, string>;
+  clearSecrets?: string[];
+  setActive?: boolean;
+  usePersonalKey?: boolean;
+}

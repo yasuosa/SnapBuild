@@ -34,6 +34,13 @@ import { StackBadge } from '../common/StackBadge';
 import { SharePopover } from '../share/SharePopover';
 import { VersionDropdown } from '../version/VersionDropdown';
 
+function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
 export function TopHeader() {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const versions = useWorkspaceStore((s) => s.versions);
@@ -48,6 +55,8 @@ export function TopHeader() {
   const renameSession = useWorkspaceStore((s) => s.renameSession);
   const updateCurrentSessionStack = useWorkspaceStore((s) => s.updateCurrentSessionStack);
   const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
+  const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
+  const allowUserByok = useWorkspaceStore((s) => s.allowUserByok);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
 
   const theme = useThemeStore((s) => s.theme);
@@ -55,9 +64,17 @@ export function TopHeader() {
 
   const authenticated = useAuthStore((s) => s.authenticated);
   const user = useAuthStore((s) => s.user);
+  const isAdminSession = useAuthStore((s) => s.isAdminSession);
+  const quota = useAuthStore((s) => s.quota);
+  const refreshQuota = useAuthStore((s) => s.refreshQuota);
   const openAuthModal = useAuthStore((s) => s.openAuthModal);
   const openProfile = useAuthStore((s) => s.openProfile);
   const logout = useAuthStore((s) => s.logout);
+
+  const showAdminEntry = user?.role === 'admin' || isAdminSession;
+  const isByokActive = Boolean(authenticated && quota?.isByokActive);
+  const canConfigureByok =
+    authenticated && allowUserByok !== false && quota?.allowUserByok !== false;
 
   // 就地重命名状态
   const [editingTitle, setEditingTitle] = useState(false);
@@ -129,6 +146,9 @@ export function TopHeader() {
 
   useEffect(() => {
     if (!accountMenuOpen) return;
+    if (authenticated) {
+      void refreshQuota();
+    }
     const onOutside = (e: MouseEvent) => {
       if (accountRef.current && !accountRef.current.contains(e.target as Node)) {
         setAccountMenuOpen(false);
@@ -143,7 +163,7 @@ export function TopHeader() {
       document.removeEventListener('mousedown', onOutside);
       document.removeEventListener('keydown', onEsc);
     };
-  }, [accountMenuOpen]);
+  }, [accountMenuOpen, authenticated, refreshQuota]);
 
   const activeProvider =
     providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
@@ -409,34 +429,51 @@ export function TopHeader() {
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          className="flex h-7 max-w-[230px] items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-          title="配置或切换 AI 模型插件"
+          className="flex h-7 max-w-[240px] items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          title={isByokActive ? '当前使用个人自带 Key 模式（不扣站点额度）' : '配置或切换 AI 模型插件'}
         >
           <span
             className={cn(
               'h-1.5 w-1.5 shrink-0 rounded-full',
-              providerReady ? 'bg-[var(--status-success)]' : 'bg-[var(--status-warning)]',
+              isByokActive || providerReady
+                ? 'bg-[var(--status-success)]'
+                : 'bg-[var(--status-warning)]',
             )}
           />
-          <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          {isByokActive ? (
+            <KeyRound className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+          ) : (
+            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          )}
           <span className="truncate font-medium">
-            {activeProvider ? activeProvider.meta.name : '内置演示'}
+            {isByokActive
+              ? '个人 Key'
+              : activeProvider
+                ? activeProvider.meta.name
+                : '内置演示'}
           </span>
-          {activeModelName && (
+          {!isByokActive && activeModelName && (
             <span className="hidden xl:inline truncate font-mono text-[11px] text-[var(--text-muted)]">
               · {activeModelName}
             </span>
           )}
+          {isByokActive && (
+            <span className="hidden sm:inline rounded bg-[var(--status-success-soft)] px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none text-[var(--status-success)]">
+              BYOK
+            </span>
+          )}
         </button>
 
-        <a
-          href="/admin"
-          title="管理后台"
-          aria-label="管理后台"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
-        >
-          <Shield className="h-3.5 w-3.5" />
-        </a>
+        {showAdminEntry && (
+          <a
+            href="/admin"
+            title="管理后台"
+            aria-label="管理后台"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <Shield className="h-3.5 w-3.5" />
+          </a>
+        )}
 
         <button
           type="button"
@@ -479,9 +516,9 @@ export function TopHeader() {
             {accountMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+                className="absolute right-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
               >
-                <div className="rounded-lg bg-[var(--bg-canvas)]/75 px-2.5 py-2 mb-1">
+                <div className="rounded-lg bg-[var(--bg-canvas)]/75 px-2.5 py-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
                     <UserAvatar
                       avatarUrl={user.avatarUrl}
@@ -523,6 +560,131 @@ export function TopHeader() {
                     </div>
                   )}
                 </div>
+
+                {/* 今日配额 / BYOK 状态块 */}
+                {quota && (
+                  <div className="mb-1.5">
+                    {quota.isByokActive ? (
+                      <div className="rounded-lg border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2.5 py-2 space-y-1.5">
+                        <div className="flex items-start gap-1.5 text-[11.5px] font-medium text-[var(--status-success)] leading-snug">
+                          <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>个人自带 Key 模式（不扣站点额度）</span>
+                        </div>
+                        {canConfigureByok && (
+                          <div className="flex items-center justify-between text-[10.5px] text-[var(--text-secondary)]">
+                            <span className="font-mono tabular-nums">
+                              今日个人调用 {quota.byokRuns} 次
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAccountMenuOpen(false);
+                                openByokSettings();
+                              }}
+                              className="font-medium text-[var(--status-success)] hover:underline cursor-pointer"
+                            >
+                              管理个人 Key
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      (() => {
+                        const isUnlimitedRuns = quota.unlimited || quota.dailyRunLimit <= 0;
+                        const remainingRuns = isUnlimitedRuns
+                          ? null
+                          : (quota.remainingRuns ??
+                            Math.max(0, quota.dailyRunLimit - quota.usedRuns));
+                        const runExhausted = remainingRuns !== null && remainingRuns <= 0;
+                        const runLow =
+                          !runExhausted &&
+                          remainingRuns !== null &&
+                          quota.dailyRunLimit > 0 &&
+                          remainingRuns / quota.dailyRunLimit < 0.15;
+
+                        const hasTokenLimit = !quota.unlimited && quota.dailyTokenLimit > 0;
+                        const tokenRatio = hasTokenLimit
+                          ? Math.min(100, Math.round((quota.usedTokens / quota.dailyTokenLimit) * 100))
+                          : 0;
+                        const tokenBarClass =
+                          tokenRatio >= 95
+                            ? 'bg-[var(--status-danger)]'
+                            : tokenRatio >= 85
+                              ? 'bg-[var(--status-warning)]'
+                              : 'bg-[var(--accent-focus)]';
+
+                        return (
+                          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-2.5 py-2 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="font-medium text-[var(--text-secondary)]">
+                                今日配额
+                              </span>
+                              {canConfigureByok && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAccountMenuOpen(false);
+                                    openByokSettings();
+                                  }}
+                                  className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                                >
+                                  配置个人 Key
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-[var(--text-muted)]">生成次数</span>
+                              <span
+                                className={cn(
+                                  'font-mono tabular-nums font-medium',
+                                  runExhausted
+                                    ? 'text-[var(--status-danger)]'
+                                    : runLow
+                                      ? 'text-[var(--status-warning)]'
+                                      : 'text-[var(--text-primary)]',
+                                )}
+                              >
+                                {isUnlimitedRuns
+                                  ? `无限（已用 ${quota.usedRuns} 次）`
+                                  : `已用 ${quota.usedRuns} / ${quota.dailyRunLimit} 次`}
+                              </span>
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                                <span className="text-[var(--text-muted)]">今日 Token</span>
+                                <span
+                                  title={
+                                    quota.cachedTokens > 0
+                                      ? `含缓存命中 ${quota.cachedTokens.toLocaleString()} tok`
+                                      : undefined
+                                  }
+                                  className="font-mono tabular-nums text-[var(--text-secondary)]"
+                                >
+                                  {hasTokenLimit
+                                    ? `${formatCompactTokens(quota.usedTokens)} / ${formatCompactTokens(quota.dailyTokenLimit)}`
+                                    : `${formatCompactTokens(quota.usedTokens)} · 无上限`}
+                                </span>
+                              </div>
+                              {hasTokenLimit && (
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                                  <div
+                                    style={{ width: `${tokenRatio}%` }}
+                                    className={cn(
+                                      'h-full rounded-full transition-all duration-300',
+                                      tokenBarClass,
+                                    )}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()
+                    )}
+                  </div>
+                )}
 
                 <a
                   href="/profile"

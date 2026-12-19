@@ -451,6 +451,52 @@ CREATE INDEX IF NOT EXISTS idx_attachments_owner_created
   ON message_attachments(owner_id, created_at DESC);
 `;
 
+const MIGRATION_6_NEW_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS user_quotas (
+  user_id TEXT PRIMARY KEY,
+  daily_run_limit INTEGER NULL,
+  daily_token_limit INTEGER NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_daily_usage (
+  owner_id TEXT NOT NULL,
+  ymd TEXT NOT NULL,
+  run_count INTEGER NOT NULL DEFAULT 0,
+  byok_run_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (owner_id, ymd)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_daily_usage_ymd
+  ON user_daily_usage(ymd);
+
+CREATE TABLE IF NOT EXISTS user_provider_configs (
+  owner_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 0,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  encrypted_secrets TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (owner_id, provider_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_provider_configs_owner
+  ON user_provider_configs(owner_id, is_active DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_byok_prefs (
+  owner_id TEXT PRIMARY KEY,
+  use_personal_key INTEGER NOT NULL DEFAULT 0,
+  active_provider_id TEXT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
 function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
   const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: unknown }>;
   const cols = new Set<string>();
@@ -552,6 +598,24 @@ function runMigrations(db: DatabaseSync): void {
 
       db.prepare(
         `INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, '005_m3_user_auth_and_oauth', ?)`,
+      ).run(Date.now());
+    });
+  }
+
+  if (!applied.has(6)) {
+    withTransaction(db, () => {
+      db.exec(MIGRATION_6_NEW_TABLES_SQL);
+
+      const runCols = getTableColumns(db, 'generation_runs');
+      if (!runCols.has('cached_input_tokens')) {
+        db.exec('ALTER TABLE generation_runs ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!runCols.has('is_byok')) {
+        db.exec('ALTER TABLE generation_runs ADD COLUMN is_byok INTEGER NOT NULL DEFAULT 0;');
+      }
+
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (6, '006_m41_quotas_byok_and_ops', ?)`,
       ).run(Date.now());
     });
   }

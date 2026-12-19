@@ -2,8 +2,12 @@
 
 SnapBuild 是对标 v0.dev 并融合 Claude Code / Codex Agent Harness 交互范式的对话式代码生成与在线实时预览工作台，支持多目标语言栈生成、离线隔离沙箱实时渲染、多步工具调用与编译自愈、Skill 脚本包上传与审批执行、MCP 工具连接、插件化功能市场以及公开链接分享复刻。
 
-## 核心能力（M1 + M2.1 + M2.2 + M2.3 + M3）
+## 核心能力（M1 + M2 + M3 + M4.1）
 
+- **多租户权限收口、用户额度账本与个人加密 BYOK（M4.1）**：全站托管模型、全局 MCP/Skill 与第三方代码插件写操作严格收归管理员；普通用户按站内默认日次数/日 Token 额度运行，同时支持配置个人加密自带 Key（BYOK，含自定义地址 SSRF 拦截）免扣站点额度；后台支持单用户额度覆盖与按用户 + IP 双维滑窗限流。
+- **开放门户与延迟登录转化（M4.1）**：开启强制登录时，未登录访客仍可无门槛浏览工作台首屏、选栈试用模板与预览精选公开作品；点击「开始生成」或「一键复刻」时暂存草稿至 `sessionStorage` 弹出登录窗，登录后自动续跑，并支持后台按需放开受控游客试跑次数。
+- **Prompt Caching 降本提速、只读工具并发与 SSE 断线续传（M4.1）**：确定性静态系统提示词前缀 + 三厂商（Claude `cache_control`、OpenAI 兼容 `cached_tokens`、Gemini `cachedContentTokenCount`）缓存命中统计 + `read_file` 24KB 限幅 + 只读工具 `Promise.all` 并行执行；引入后台 `ActiveRunRegistry` 环形事件缓冲，网络波动或页面刷新自动按 `afterSeq` 断点续流不丢进度，并提供显式取消与单轮耗时/缓存命中徽标。
+- **自动化运维与一键生产部署套件（M4.1）**：内置定时 SQLite `VACUUM INTO` 自动热备份（与手动备份隔离裁剪）及过期会话/孤儿附件定时清理，静态资源改为异步流式输出配 `ETag`/304；仓库自带多阶段 `Dockerfile`、`docker-compose.yml` 与关闭 SSE 缓冲的 `deploy/Caddyfile.example`、`deploy/nginx.conf.example`。
 - **C 端用户账号体系、邮箱验证、找回密码与 OAuth 2.0**：默认开启工作台强制登录（`/s/:slug` 公开分享阅览与 `/admin` 管理后台独立免登录），支持邮箱/用户名 + `scrypt` 密码登录、6 位域分离邮箱验证码注册与找回密码（重置密码全量吊销旧设备会话）、以及标准 GitHub / Google OAuth 2.0（含 Google PKCE `S256`、`sb_oauth_state` 防重放与安全同邮箱关联）；内置 `nodemailer` 真实 SMTP 与本机直连 `local_preview` 安全降级模式。
 - **个人中心资料页（`/profile`）与无损资产认领**：支持上传位图头像（魔数校验严禁 SVG，受控读取附 `nosniff` 与 `sandbox` CSP）、昵称/用户名/简介编辑、未验邮箱补发验证、修改或首设本地密码、多端活跃设备查看与踢出、GitHub/Google 绑定与末路防锁死解绑，以及自动迁移当前浏览器匿名会话/分享/附件与受控认领 M1 遗留未归属作品。
 - **实时流式工具调用与逐文件代码直播**：Agent 并行调用 `write_file`、`patch_file`、`load_skill` 等工具时实时增量解析并推送路径、行数进度与逐行源码直播，彻底消除多文件生成轮次的静默等待盲区。
@@ -30,6 +34,12 @@ npm run dev
 # 3. 生产单进程构建与启动（访问 http://127.0.0.1:3001）
 npm run build
 npm run start
+
+# 4. Docker 一键生产部署（持久化 ./data，可选 --profile proxy 启动 Caddy 自动 HTTPS）
+docker compose up -d --build
+# docker compose --profile proxy up -d --build
 ```
+
+反向代理参考配置见 [deploy/Caddyfile.example](./deploy/Caddyfile.example) 与 [deploy/nginx.conf.example](./deploy/nginx.conf.example)（已关闭 SSE 缓冲以保证实时流式传输）。
 
 可选环境变量见 [.env.example](./.env.example)，本地配置请写入 `.env.local`（已被 `.gitignore` 排除，切勿提交真实 API Key）。

@@ -82,3 +82,24 @@ export interface ForkShareResponse {
   session: Session;
   version: Version;
 }
+
+export interface PublicShowcaseItem {
+  slug: string;
+  title: string;
+  description: string;
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  featured: boolean;
+  viewCount: number;
+  forkCount: number;
+  allowFork: boolean;
+  allowCodeView: boolean;
+  authorName: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PublicShowcaseResponse {
+  items: PublicShowcaseItem[];
+  total: number;
+}

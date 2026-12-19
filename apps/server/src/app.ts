@@ -77,7 +77,33 @@ function injectShareOgMeta(
   return nextHtml;
 }
 
-function resolveSafeStaticFile(distDir: string, reqPathname: string): string | null {
+function computeWeakEtag(stat: fs.Stats): string {
+  return `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+}
+
+function normalizeEtagValue(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
+}
+
+function matchesIfNoneMatch(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) {
+    return false;
+  }
+  const trimmed = ifNoneMatch.trim();
+  if (trimmed === '*') {
+    return true;
+  }
+  const target = normalizeEtagValue(etag);
+  return trimmed
+    .split(',')
+    .some((candidate) => normalizeEtagValue(candidate) === target);
+}
+
+async function resolveSafeStaticFile(
+  distDir: string,
+  reqPathname: string,
+): Promise<{ filePath: string; stat: fs.Stats; isIndexHtml: boolean } | null> {
   let decodedPath: string;
   try {
     decodedPath = decodeURIComponent(reqPathname);
@@ -93,10 +119,104 @@ function resolveSafeStaticFile(distDir: string, reqPathname: string): string | n
     return null;
   }
 
-  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-    return candidate;
+  try {
+    const stat = await fs.promises.stat(candidate);
+    if (!stat.isFile()) {
+      return null;
+    }
+    // 校验符号链接解析后的真实路径，杜绝借助软链接越界读取静态根目录以外的文件
+    const realRoot = fs.realpathSync(resolvedRoot);
+    const realFile = fs.realpathSync(candidate);
+    if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    const isIndexHtml = realFile === path.join(realRoot, 'index.html');
+    return { filePath: realFile, stat, isIndexHtml };
+  } catch {
+    return null;
   }
-  return null;
+}
+
+/**
+ * 封装带背压与句柄清理的静态文件 Web ReadableStream：
+ * 在响应取消、读流报错或客户端中止连接时主动 destroy 底层文件流，避免文件描述符滞留。
+ */
+function createSafeFileWebStream(
+  filePath: string,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const nodeStream = fs.createReadStream(filePath);
+  const destroyStream = () => {
+    if (!nodeStream.destroyed) {
+      nodeStream.destroy();
+    }
+  };
+  const onAbort = () => destroyStream();
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (signal?.aborted) {
+        destroyStream();
+        try {
+          controller.close();
+        } catch {
+          // 忽略已关闭流
+        }
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      nodeStream.on('data', (chunk: string | Buffer) => {
+        try {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            nodeStream.pause();
+          }
+        } catch {
+          signal?.removeEventListener('abort', onAbort);
+          destroyStream();
+        }
+      });
+      nodeStream.on('end', () => {
+        signal?.removeEventListener('abort', onAbort);
+        try {
+          controller.close();
+        } catch {
+          // 忽略已关闭流
+        }
+      });
+      nodeStream.on('error', (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        destroyStream();
+        try {
+          controller.error(err);
+        } catch {
+          // 忽略已关闭流
+        }
+      });
+      nodeStream.on('close', () => {
+        signal?.removeEventListener('abort', onAbort);
+      });
+    },
+    pull() {
+      if (!nodeStream.destroyed && nodeStream.isPaused()) {
+        nodeStream.resume();
+      }
+    },
+    cancel() {
+      signal?.removeEventListener('abort', onAbort);
+      destroyStream();
+    },
+  });
+}
+
+async function readSpaIndexHtml(indexPath: string): Promise<string | null> {
+  try {
+    return await fs.promises.readFile(indexPath, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 export function createApp(): Hono {
@@ -139,10 +259,11 @@ export function createApp(): Hono {
   });
 
   // 生产态分享页 /s/:slug 与 /s/:slug/ 动态注入安全转义后的 title 与 OpenGraph 元信息
-  const handleShareOgPage = (c: Context) => {
+  const handleShareOgPage = async (c: Context) => {
     const webDistDir = getWebDistDir();
     const indexPath = path.join(webDistDir, 'index.html');
-    if (!fs.existsSync(indexPath)) {
+    const rawHtml = await readSpaIndexHtml(indexPath);
+    if (rawHtml === null) {
       return c.json(
         formatErrorResponse(
           'WEB_DIST_NOT_FOUND',
@@ -152,7 +273,6 @@ export function createApp(): Hono {
       );
     }
 
-    const rawHtml = fs.readFileSync(indexPath, 'utf8');
     const slug = (c.req.param('slug') ?? '').trim().toLowerCase();
     let finalHtml = rawHtml;
     try {
@@ -176,11 +296,50 @@ export function createApp(): Hono {
   app.get('/s/:slug', handleShareOgPage);
   app.get('/s/:slug/', handleShareOgPage);
 
-  // 生产态托管 apps/web/dist 静态资源与 SPA 回退
-  app.get('*', (c) => {
+  // 生产态异步流式托管 apps/web/dist 静态资源与 SPA 回退（支持 ETag / 304）
+  app.get('*', async (c) => {
     const webDistDir = getWebDistDir();
     const indexPath = path.join(webDistDir, 'index.html');
-    if (!fs.existsSync(indexPath)) {
+    const reqPath = c.req.path;
+    const isSandboxAsset = reqPath.startsWith('/sandbox/');
+
+    const matched = await resolveSafeStaticFile(webDistDir, reqPath);
+    if (matched) {
+      const etag = computeWeakEtag(matched.stat);
+      const baseHeaders: Record<string, string> = {
+        'Content-Type': getMimeType(matched.filePath),
+        ETag: etag,
+      };
+      if (isSandboxAsset) {
+        // 离线沙箱 iframe 禁用 allow-same-origin，需允许 null 源跨域加载 wasm 与运行时脚本
+        baseHeaders['Access-Control-Allow-Origin'] = '*';
+        baseHeaders['Cross-Origin-Resource-Policy'] = 'cross-origin';
+        baseHeaders['Cache-Control'] = 'public, max-age=3600';
+      } else if (reqPath.startsWith('/assets/')) {
+        baseHeaders['Cache-Control'] = 'public, max-age=31536000, immutable';
+      } else if (matched.isIndexHtml) {
+        baseHeaders['Cache-Control'] = 'no-cache';
+      }
+
+      if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
+        return new Response(null, { status: 304, headers: baseHeaders });
+      }
+
+      baseHeaders['Content-Length'] = String(matched.stat.size);
+      if (c.req.method.toUpperCase() === 'HEAD') {
+        return new Response(null, { status: 200, headers: baseHeaders });
+      }
+
+      const webStream = createSafeFileWebStream(matched.filePath, c.req.raw.signal);
+      return new Response(webStream, { status: 200, headers: baseHeaders });
+    }
+
+    if (isSandboxAsset || reqPath.startsWith('/assets/')) {
+      return c.json(formatErrorResponse('ASSET_NOT_FOUND', `静态资源不存在：${reqPath}`), 404);
+    }
+
+    const html = await readSpaIndexHtml(indexPath);
+    if (html === null) {
       return c.json(
         formatErrorResponse(
           'WEB_DIST_NOT_FOUND',
@@ -190,31 +349,6 @@ export function createApp(): Hono {
       );
     }
 
-    const reqPath = c.req.path;
-    const matchedFile = resolveSafeStaticFile(webDistDir, reqPath);
-    const isSandboxAsset = reqPath.startsWith('/sandbox/');
-
-    if (matchedFile) {
-      const content = fs.readFileSync(matchedFile);
-      const headers: Record<string, string> = {
-        'Content-Type': getMimeType(matchedFile),
-      };
-      if (isSandboxAsset) {
-        // 离线沙箱 iframe 禁用 allow-same-origin，需允许 null 源跨域加载 wasm 与运行时脚本
-        headers['Access-Control-Allow-Origin'] = '*';
-        headers['Cross-Origin-Resource-Policy'] = 'cross-origin';
-        headers['Cache-Control'] = 'public, max-age=3600';
-      } else if (reqPath.startsWith('/assets/')) {
-        headers['Cache-Control'] = 'public, max-age=31536000, immutable';
-      }
-      return new Response(content, { status: 200, headers });
-    }
-
-    if (isSandboxAsset || reqPath.startsWith('/assets/')) {
-      return c.json(formatErrorResponse('ASSET_NOT_FOUND', `静态资源不存在：${reqPath}`), 404);
-    }
-
-    const html = fs.readFileSync(indexPath);
     return new Response(html, {
       status: 200,
       headers: {

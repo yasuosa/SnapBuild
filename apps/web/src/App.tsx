@@ -16,7 +16,8 @@ import { ProfileView } from './components/profile/ProfileView';
 import { ModelSettingsModal } from './components/settings/ModelSettingsModal';
 import { SkillManagerModal } from './components/skills/SkillManagerModal';
 import { RestoreConfirmModal } from './components/version/RestoreConfirmModal';
-import { useAuthStore } from './stores/useAuthStore';
+import { api } from './lib/api';
+import { consumePendingAction, useAuthStore } from './stores/useAuthStore';
 import { useThemeStore } from './stores/useThemeStore';
 import { toast } from './stores/useToastStore';
 import { useWorkspaceStore } from './stores/useWorkspaceStore';
@@ -155,9 +156,13 @@ function WorkspaceApp() {
   const authenticated = useAuthStore((s) => s.authenticated);
   const user = useAuthStore((s) => s.user);
   const authConfig = useAuthStore((s) => s.authConfig);
+  const isAdminSession = useAuthStore((s) => s.isAdminSession);
+  const guestTrialRemaining = useAuthStore((s) => s.guestTrialRemaining);
   const fetchMe = useAuthStore((s) => s.fetchMe);
   const authModalOpen = useAuthStore((s) => s.authModalOpen);
   const authModalTab = useAuthStore((s) => s.authModalTab);
+  const authModalHint = useAuthStore((s) => s.authModalHint);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
   const closeAuthModal = useAuthStore((s) => s.closeAuthModal);
   const profileOpen = useAuthStore((s) => s.profileOpen);
   const profileSection = useAuthStore((s) => s.profileSection);
@@ -166,35 +171,122 @@ function WorkspaceApp() {
   const bootstrap = useWorkspaceStore((s) => s.bootstrap);
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const setResizingPane = useWorkspaceStore((s) => s.setResizingPane);
+  const setDraftFrontendStack = useWorkspaceStore((s) => s.setDraftFrontendStack);
+  const setDraftBackendStack = useWorkspaceStore((s) => s.setDraftBackendStack);
+  const setAgentMode = useWorkspaceStore((s) => s.setAgentMode);
+  const setSelectedSkillSlugs = useWorkspaceStore((s) => s.setSelectedSkillSlugs);
+  const createSessionAndGenerate = useWorkspaceStore((s) => s.createSessionAndGenerate);
+  const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
+  const refreshSessions = useWorkspaceStore((s) => s.refreshSessions);
+  const selectSession = useWorkspaceStore((s) => s.selectSession);
 
   const [chatWidth, setChatWidth] = useState<number>(() => computeDefaultChatWidth());
   const lastBootstrappedIdentityRef = useRef<string | null>(null);
+  const consumingPendingRef = useRef(false);
 
   useEffect(() => {
     initTheme();
     void fetchMe();
   }, [initTheme, fetchMe]);
 
-  // 游客模式（requireLogin=false）下未挂载全屏 AuthGatePage 时，消费 OAuth 回调 ?auth_error= 避免报错被静默吞掉
+  // 开放门户下不再全屏挂载 AuthGatePage，统一在此消费 OAuth 回调 ?auth_error= 与 ?auth=login 引导参数
   useEffect(() => {
-    if (!initialized || authenticated || authConfig.requireLogin || typeof window === 'undefined') {
+    if (!initialized || authenticated || typeof window === 'undefined') {
       return;
     }
     const url = new URL(window.location.href);
+    let mutated = false;
+
     const authErr = url.searchParams.get('auth_error');
-    if (!authErr) return;
-    const friendly = mapAuthErrorMessage(authErr) ?? '登录授权未完成，请重试';
-    toast.error('第三方登录失败', friendly);
-    url.searchParams.delete('auth_error');
-    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
-  }, [initialized, authenticated, authConfig.requireLogin]);
+    if (authErr) {
+      const friendly = mapAuthErrorMessage(authErr) ?? '登录授权未完成，请重试';
+      toast.error('第三方登录失败', friendly);
+      url.searchParams.delete('auth_error');
+      mutated = true;
+    }
 
-  const canEnterWorkspace = initialized && (authenticated || !authConfig.requireLogin);
-  const identityKey = authenticated ? `user:${user?.id ?? 'authed'}` : 'guest';
+    const authIntent = url.searchParams.get('auth');
+    if (authIntent === 'login' || authIntent === 'register') {
+      openAuthModal(authIntent);
+      url.searchParams.delete('auth');
+      mutated = true;
+    }
 
-  // 严格仅在完成鉴权检查且允许进入工作台时拉取业务数据，登录或切换账号后自动重新 bootstrap
+    if (mutated) {
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, [initialized, authenticated, openAuthModal]);
+
+  const identityKey = authenticated
+    ? `user:${user?.id ?? 'authed'}`
+    : `guest:${authConfig.requireLogin ? 'gated' : 'open'}:${(guestTrialRemaining ?? 0) > 0 ? 'trial' : 'none'}:${isAdminSession ? 'admin' : 'anon'}`;
+
+  // 登录成功（弹窗账密、注册验码或 OAuth 回调回到 `/`）后自动消费 sessionStorage 中的待执行动作
+  const runPendingActionAfterAuth = useCallback(async () => {
+    if (consumingPendingRef.current) return;
+    const pending = consumePendingAction();
+    if (!pending) return;
+
+    consumingPendingRef.current = true;
+    try {
+      if (pending.type === 'generate') {
+        setDraftFrontendStack(pending.frontendStack);
+        setDraftBackendStack(pending.backendStack);
+        if (pending.mode) {
+          setAgentMode(pending.mode);
+        }
+        if (pending.skillSlugs && pending.skillSlugs.length > 0) {
+          setSelectedSkillSlugs(pending.skillSlugs);
+        }
+        toast.info('已登录，正在自动为你开始生成…');
+        const canContinueInSession =
+          Boolean(pending.sessionId) &&
+          useWorkspaceStore.getState().sessions.some((s) => s.id === pending.sessionId);
+        if (canContinueInSession && pending.sessionId) {
+          if (useWorkspaceStore.getState().currentSession?.id !== pending.sessionId) {
+            await selectSession(pending.sessionId);
+          }
+          await sendPrompt(pending.prompt, {
+            ...(pending.baseVersionId !== undefined
+              ? { baseVersionId: pending.baseVersionId }
+              : {}),
+          });
+        } else {
+          await createSessionAndGenerate({
+            prompt: pending.prompt,
+            frontendStack: pending.frontendStack,
+            backendStack: pending.backendStack,
+            ...(pending.title ? { title: pending.title } : {}),
+            ...(pending.sessionId ? { ignoreDraftAttachments: true } : {}),
+          });
+        }
+      } else if (pending.type === 'fork') {
+        toast.info('已登录，正在为你复刻作品…');
+        const res = await api.forkPublicShare(pending.slug);
+        await refreshSessions();
+        await selectSession(res.session.id);
+        toast.success('复刻成功，已进入你的工作台');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '自动执行操作失败';
+      toast.error(pending.type === 'fork' ? '复刻作品失败' : '启动生成失败', msg);
+    } finally {
+      consumingPendingRef.current = false;
+    }
+  }, [
+    createSessionAndGenerate,
+    refreshSessions,
+    selectSession,
+    sendPrompt,
+    setAgentMode,
+    setDraftBackendStack,
+    setDraftFrontendStack,
+    setSelectedSkillSlugs,
+  ]);
+
+  // 完成鉴权初始化后拉取工作台数据，登录成功后顺势自动消费延迟动作
   useEffect(() => {
-    if (!canEnterWorkspace) {
+    if (!initialized) {
       lastBootstrappedIdentityRef.current = null;
       return;
     }
@@ -202,22 +294,17 @@ function WorkspaceApp() {
       return;
     }
     lastBootstrappedIdentityRef.current = identityKey;
-    void bootstrap();
-  }, [canEnterWorkspace, identityKey, bootstrap]);
+    void bootstrap().then(() => {
+      if (useAuthStore.getState().authenticated) {
+        void runPendingActionAfterAuth();
+      }
+    });
+  }, [initialized, identityKey, bootstrap, runPendingActionAfterAuth]);
 
   if (!initialized) {
     return (
       <>
         <BrandBootSkeleton />
-        <ToastContainer />
-      </>
-    );
-  }
-
-  if (authConfig.requireLogin && !authenticated) {
-    return (
-      <>
-        <AuthGatePage mode="fullscreen" />
         <ToastContainer />
       </>
     );
@@ -276,9 +363,14 @@ function WorkspaceApp() {
         <ProfileView mode="overlay" initialSection={profileSection} onBack={closeProfile} />
       )}
 
-      {/* 游客模式下主动点击「登录 / 注册」弹出的认证弹窗 */}
-      {!authConfig.requireLogin && !authenticated && authModalOpen && (
-        <AuthGatePage mode="modal" initialTab={authModalTab} onClose={closeAuthModal} />
+      {/* 延迟登录 / 主动点击「登录 / 注册」弹出的认证弹窗（支持关闭返回开放门户首页） */}
+      {!authenticated && authModalOpen && (
+        <AuthGatePage
+          mode="modal"
+          initialTab={authModalTab}
+          hint={authModalHint}
+          onClose={closeAuthModal}
+        />
       )}
 
       {/* 全局弹窗与轻提示 */}

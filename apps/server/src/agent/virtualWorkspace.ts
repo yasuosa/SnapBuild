@@ -4,6 +4,8 @@ import {
   sanitizeFilePath,
 } from '../security/pathSanitizer.js';
 
+export const MAX_READ_FILE_BYTES = 24 * 1024;
+
 export interface WorkspaceFileSummary {
   path: string;
   sizeBytes: number;
@@ -16,6 +18,8 @@ export interface WorkspaceReadResult {
   startLine: number;
   endLine: number;
   totalLines: number;
+  truncated: boolean;
+  requestedEndLine: number;
 }
 
 export interface WorkspaceSearchMatch {
@@ -45,6 +49,35 @@ function formatLinesWithContext(lines: string[], targetLineZeroIdx: number, radi
     out.push(`${marker} ${i + 1} | ${lines[i]}`);
   }
   return out.join('\n');
+}
+
+function sliceUtf8ByBytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) {
+    return text;
+  }
+  let end = Math.max(0, maxBytes);
+  // 切点落在 UTF-8 续字节上时回退至字符起点，避免尾部产生乱码
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0) {
+    let leadIdx = end - 1;
+    while (leadIdx >= 0 && (buf[leadIdx] & 0xc0) === 0x80) {
+      leadIdx -= 1;
+    }
+    if (leadIdx >= 0) {
+      const lead = buf[leadIdx];
+      let expectedLen = 1;
+      if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+      else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+      else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+      if (leadIdx + expectedLen > end) {
+        end = leadIdx;
+      }
+    }
+  }
+  return buf.subarray(0, end).toString('utf8');
 }
 
 function findLineNumberAtOffset(content: string, offset: number): number {
@@ -104,7 +137,12 @@ export class VirtualWorkspace {
     return result.sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  readFile(rawPath: string, startLine?: number, endLine?: number): WorkspaceReadResult {
+  readFile(
+    rawPath: string,
+    startLine?: number,
+    endLine?: number,
+    maxBytes = MAX_READ_FILE_BYTES,
+  ): WorkspaceReadResult {
     const cleanPath = sanitizeFilePath(rawPath);
     const content = this.files.get(cleanPath);
     if (content === undefined) {
@@ -117,15 +155,42 @@ export class VirtualWorkspace {
     const lines = content.split(/\r?\n/);
     const totalLines = lines.length;
     const start = Math.max(1, Math.min(totalLines || 1, Math.floor(startLine ?? 1)));
-    const end = Math.max(start, Math.min(totalLines || 1, Math.floor(endLine ?? totalLines)));
-    const slice = lines.slice(start - 1, end).join('\n');
+    const requestedEnd = Math.max(start, Math.min(totalLines || 1, Math.floor(endLine ?? totalLines)));
+    const byteCap = Math.max(1024, Math.floor(maxBytes));
+
+    const selectedLines: string[] = [];
+    let usedBytes = 0;
+    let truncated = false;
+
+    for (let i = start - 1; i < requestedEnd; i++) {
+      const line = lines[i] ?? '';
+      const sepBytes = selectedLines.length > 0 ? 1 : 0;
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+
+      if (usedBytes + sepBytes + lineBytes > byteCap) {
+        truncated = true;
+        if (selectedLines.length === 0) {
+          // 极端情况：首行本身（如压缩后的单行文件）就超过 24KB，在安全 UTF-8 字符边界截断
+          selectedLines.push(sliceUtf8ByBytes(line, byteCap));
+        }
+        break;
+      }
+
+      selectedLines.push(line);
+      usedBytes += sepBytes + lineBytes;
+    }
+
+    const actualEnd =
+      selectedLines.length > 0 ? start + selectedLines.length - 1 : start;
 
     return {
       path: cleanPath,
-      content: slice,
+      content: selectedLines.join('\n'),
       startLine: start,
-      endLine: end,
+      endLine: actualEnd,
       totalLines,
+      truncated,
+      requestedEndLine: requestedEnd,
     };
   }
 

@@ -6,6 +6,7 @@ import {
   Check,
   FolderUp,
   GitBranch,
+  KeyRound,
   Paperclip,
   Pin,
   Plug,
@@ -26,6 +27,7 @@ import {
   prepareFileListForUpload,
 } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
+import { useAuthStore } from '../../stores/useAuthStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from './AttachmentTray';
 
@@ -92,6 +94,35 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const removeDraftAttachment = useWorkspaceStore((s) => s.removeDraftAttachment);
   const removeDraftFolder = useWorkspaceStore((s) => s.removeDraftFolder);
   const clearDraftNotice = useWorkspaceStore((s) => s.clearDraftNotice);
+  const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
+  const allowUserByok = useWorkspaceStore((s) => s.allowUserByok);
+
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const quota = useAuthStore((s) => s.quota);
+
+  const lowQuotaNotice = useMemo(() => {
+    if (
+      !authenticated ||
+      !quota ||
+      quota.isByokActive ||
+      quota.unlimited ||
+      quota.dailyRunLimit <= 0
+    ) {
+      return null;
+    }
+    const remaining =
+      quota.remainingRuns ?? Math.max(0, quota.dailyRunLimit - quota.usedRuns);
+    const ratio = remaining / quota.dailyRunLimit;
+    if (remaining > 0 && ratio >= 0.15) {
+      return null;
+    }
+    return {
+      remaining,
+      limit: quota.dailyRunLimit,
+      exhausted: remaining <= 0,
+      canSwitchByok: allowUserByok !== false && quota.allowUserByok !== false,
+    };
+  }, [authenticated, quota, allowUserByok]);
 
   const [input, setInput] = useState('');
   const [slashMatch, setSlashMatch] = useState<SlashMatch | null>(null);
@@ -356,6 +387,34 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
           <span className="truncate font-medium">
             请先处理上方工具/脚本执行确认（或点击停止生成）
           </span>
+        </div>
+      )}
+
+      {/* 仅在已登录、非 BYOK、非无限额度且剩余次数低于 15%（或为 0）时克制提示余量 */}
+      {lowQuotaNotice && (
+        <div
+          className={cn(
+            'mb-2 flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-[11.5px]',
+            lowQuotaNotice.exhausted
+              ? 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+              : 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+          )}
+        >
+          <span className="truncate font-medium tabular-nums">
+            {lowQuotaNotice.exhausted
+              ? `今日免费生成次数已用尽（0 / ${lowQuotaNotice.limit}）`
+              : `今日免费额度余量不足（剩余 ${lowQuotaNotice.remaining} / ${lowQuotaNotice.limit} 次）`}
+          </span>
+          {lowQuotaNotice.canSwitchByok && (
+            <button
+              type="button"
+              onClick={() => openByokSettings()}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-current/30 bg-[var(--bg-surface)] px-2 text-[11px] font-medium hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              <KeyRound className="h-3 w-3" />
+              <span>切个人 Key</span>
+            </button>
+          )}
         </div>
       )}
 

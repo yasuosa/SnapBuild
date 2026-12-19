@@ -1,0 +1,73 @@
+# SnapBuild Nginx 生产反向代理配置示例
+# 使用方法：
+# 1. 复制至 /etc/nginx/conf.d/snapbuild.conf，替换 example.com 与 TLS 证书路径
+# 2. 确保后端配置 SNAPBUILD_TRUST_PROXY=true 与 APP_PUBLIC_URL=https://example.com
+# 3. nginx -t && systemctl reload nginx
+
+upstream snapbuild_backend {
+    server 127.0.0.1:3001;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    # 覆盖 32MB 附件上传上限
+    client_max_body_size 35m;
+
+    # AI 生成与断线续流 SSE 专用配置：显式关闭缓冲并拉长读超时至 600s
+    location ~ ^/api/(sessions/[^/]+/generate|runs/[^/]+/stream)$ {
+        proxy_pass http://snapbuild_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        chunked_transfer_encoding on;
+        gzip off;
+
+        add_header X-Accel-Buffering no always;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    # 常规 API 与静态资源（含 /assets/ 与 /sandbox/ 离线沙箱运行时）
+    location / {
+        proxy_pass http://snapbuild_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+
+        proxy_buffering off;
+        add_header X-Accel-Buffering no always;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}

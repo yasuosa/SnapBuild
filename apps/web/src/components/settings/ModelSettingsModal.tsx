@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Blocks,
@@ -6,22 +6,29 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
+  Lock,
   Plug,
   Puzzle,
   RefreshCw,
+  Server,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   ProviderConfigField,
-  ProviderSettingsItem,
   TestProviderResponse,
+  UserByokProviderItem,
+  UserByokSettingsResponse,
 } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
+import { useAuthStore } from '../../stores/useAuthStore';
 import { toast } from '../../stores/useToastStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+
+type SettingsTab = 'byok' | 'global';
 
 interface FormDraft {
   config: Record<string, string | number | boolean>;
@@ -29,18 +36,209 @@ interface FormDraft {
   clearSecrets: string[];
 }
 
-function buildInitialDraft(provider: ProviderSettingsItem): FormDraft {
+interface ByokProviderMetaFallback {
+  id: string;
+  name: string;
+  description: string;
+  defaultModels: Array<{ id: string; label: string }>;
+  configSchema: ProviderConfigField[];
+}
+
+const BYOK_PROVIDER_IDS = ['openai-compatible', 'claude', 'gemini'] as const;
+const BYOK_SSRF_HINT = '个人自带 Key 仅支持公网 HTTPS/HTTP 模型接口，已禁止本机回环与内网地址';
+
+const BYOK_FALLBACK_META: Record<string, ByokProviderMetaFallback> = {
+  'openai-compatible': {
+    id: 'openai-compatible',
+    name: 'OpenAI 兼容接口',
+    description: '支持 DeepSeek、OpenAI、OpenRouter 及任意公网 OpenAI 协议兼容服务',
+    defaultModels: [
+      { id: 'deepseek-chat', label: 'DeepSeek Chat (V3)' },
+      { id: 'gpt-4o', label: 'GPT-4o' },
+      { id: 'gpt-4.1', label: 'GPT-4.1' },
+    ],
+    configSchema: [
+      {
+        key: 'preset',
+        label: '服务商预设',
+        type: 'select',
+        defaultValue: 'deepseek',
+        description: '选择预设将自动填充接口地址与推荐模型',
+        options: [
+          {
+            label: 'DeepSeek',
+            value: 'deepseek',
+            presets: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+          },
+          {
+            label: 'OpenAI',
+            value: 'openai',
+            presets: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o' },
+          },
+          {
+            label: 'OpenRouter',
+            value: 'openrouter',
+            presets: {
+              baseUrl: 'https://openrouter.ai/api/v1',
+              model: 'anthropic/claude-3.7-sonnet',
+            },
+          },
+          { label: '自定义', value: 'custom' },
+        ],
+      },
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://api.deepseek.com/v1',
+        placeholder: 'https://api.deepseek.com/v1',
+      },
+      {
+        key: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'sk-...',
+      },
+      {
+        key: 'model',
+        label: '模型名称',
+        type: 'text',
+        required: true,
+        defaultValue: 'deepseek-chat',
+        placeholder: 'deepseek-chat / gpt-4o',
+      },
+    ],
+  },
+  claude: {
+    id: 'claude',
+    name: 'Anthropic Claude',
+    description: '直连 Anthropic Messages API，支持 Claude 系列原生流式与工具调用',
+    defaultModels: [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
+      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
+      { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
+    ],
+    configSchema: [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://api.anthropic.com',
+        placeholder: 'https://api.anthropic.com',
+      },
+      {
+        key: 'apiKey',
+        label: 'Anthropic API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'sk-ant-...',
+      },
+      {
+        key: 'model',
+        label: '默认模型',
+        type: 'text',
+        required: true,
+        defaultValue: 'claude-sonnet-4-20250514',
+        placeholder: 'claude-sonnet-4-20250514',
+      },
+    ],
+  },
+  gemini: {
+    id: 'gemini',
+    name: 'Google Gemini',
+    description: '直连 Google Gemini 原生流式 API，长上下文与响应速度兼备',
+    defaultModels: [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+    ],
+    configSchema: [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://generativelanguage.googleapis.com',
+        placeholder: 'https://generativelanguage.googleapis.com',
+      },
+      {
+        key: 'apiKey',
+        label: 'Gemini API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'AIza...',
+      },
+      {
+        key: 'model',
+        label: '默认模型',
+        type: 'text',
+        required: true,
+        defaultValue: 'gemini-2.5-flash',
+        placeholder: 'gemini-2.5-flash',
+      },
+    ],
+  },
+};
+
+/**
+ * 个人 BYOK 受后端 SSRF 防护禁止本机回环与内网地址，前端隐藏会被拦截的 Ollama 本地预设。
+ */
+function sanitizeByokConfigSchema(schema: ProviderConfigField[]): ProviderConfigField[] {
+  return schema.map((field) => {
+    if (field.type === 'select' && field.options) {
+      const filteredOptions = field.options.filter((opt) => opt.value !== 'ollama');
+      const nextDefault =
+        field.defaultValue === 'ollama'
+          ? (filteredOptions[0]?.value ?? 'custom')
+          : field.defaultValue;
+      return {
+        ...field,
+        ...(nextDefault !== undefined ? { defaultValue: nextDefault } : {}),
+        options: filteredOptions,
+      };
+    }
+    if (field.key === 'apiKey' && field.description && /ollama/i.test(field.description)) {
+      return {
+        ...field,
+        required: true,
+        description: '请填写公网模型服务商提供的 API Key',
+      };
+    }
+    return field;
+  });
+}
+
+function buildDraftFromSchema(
+  schema: ProviderConfigField[],
+  existingConfig: Record<string, string | number | boolean>,
+): FormDraft {
   const config: Record<string, string | number | boolean> = {};
   const secrets: Record<string, string> = {};
 
-  for (const field of provider.meta.configSchema) {
+  for (const field of schema) {
     if (field.secret || field.type === 'password') {
       secrets[field.key] = '';
       continue;
     }
-    const existing = provider.config[field.key];
+    const existing = existingConfig[field.key];
     if (existing !== undefined) {
-      config[field.key] = existing;
+      if (
+        field.type === 'select' &&
+        field.options &&
+        field.options.length > 0 &&
+        !field.options.some((opt) => opt.value === String(existing))
+      ) {
+        const customOpt = field.options.find((opt) => opt.value === 'custom');
+        config[field.key] = customOpt?.value ?? field.defaultValue ?? field.options[0].value;
+      } else {
+        config[field.key] = existing;
+      }
     } else if (field.defaultValue !== undefined) {
       config[field.key] = field.defaultValue;
     } else if (field.type === 'boolean') {
@@ -55,210 +253,527 @@ function buildInitialDraft(provider: ProviderSettingsItem): FormDraft {
   return { config, secrets, clearSecrets: [] };
 }
 
+function cleanSecretsMap(secrets: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(secrets)) {
+    const trimmed = v.trim();
+    if (trimmed) out[k] = trimmed;
+  }
+  return out;
+}
+
+function validateDraftBySchema(
+  schema: ProviderConfigField[],
+  draft: FormDraft,
+  maskedSecrets: Record<string, string>,
+): string | null {
+  for (const field of schema) {
+    if (!field.required) continue;
+    if (field.secret || field.type === 'password') {
+      const entered = (draft.secrets[field.key] ?? '').trim();
+      const hasSaved = Boolean(maskedSecrets[field.key]);
+      const markedClear = draft.clearSecrets.includes(field.key);
+      if (!entered && (!hasSaved || markedClear)) {
+        return `请填写必填项「${field.label}」`;
+      }
+    } else {
+      const val = draft.config[field.key];
+      if (val === undefined || val === '' || val === null) {
+        return `请填写必填项「${field.label}」`;
+      }
+    }
+  }
+  return null;
+}
+
 export function ModelSettingsModal() {
   const settingsOpen = useWorkspaceStore((s) => s.settingsOpen);
   const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const settingsTargetProviderId = useWorkspaceStore((s) => s.settingsTargetProviderId);
+  const settingsInitialTab = useWorkspaceStore((s) => s.settingsInitialTab);
   const openMarketplace = useWorkspaceStore((s) => s.openMarketplace);
   const providers = useWorkspaceStore((s) => s.providers);
   const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
   const providersLoading = useWorkspaceStore((s) => s.providersLoading);
+  const canEditGlobal = useWorkspaceStore((s) => s.canEditGlobal);
+  const allowUserByokFromStore = useWorkspaceStore((s) => s.allowUserByok);
   const refreshProviders = useWorkspaceStore((s) => s.refreshProviders);
   const applyProviderUpdate = useWorkspaceStore((s) => s.applyProviderUpdate);
 
-  const [selectedId, setSelectedId] = useState<string>('');
-  const [draft, setDraft] = useState<FormDraft>({ config: {}, secrets: {}, clearSecrets: [] });
-  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
-  const [testing, setTesting] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [testResult, setTestResult] = useState<TestProviderResponse | null>(null);
-  const initializedProviderIdRef = useRef<string | null>(null);
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const authConfig = useAuthStore((s) => s.authConfig);
+  const quota = useAuthStore((s) => s.quota);
+  const refreshQuota = useAuthStore((s) => s.refreshQuota);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
 
-  // 打开弹窗时定位到指定或当前激活插件并拉取最新列表；关闭时重置初始化标记
+  // 个人 BYOK 状态
+  const [byokSettings, setByokSettings] = useState<UserByokSettingsResponse | null>(null);
+  const [byokLoading, setByokLoading] = useState(false);
+  const [byokToggling, setByokToggling] = useState(false);
+  const [byokSelectedId, setByokSelectedId] = useState<string>('openai-compatible');
+  const [byokDraft, setByokDraft] = useState<FormDraft>({
+    config: {},
+    secrets: {},
+    clearSecrets: [],
+  });
+  const [byokTesting, setByokTesting] = useState(false);
+  const [byokSaving, setByokSaving] = useState(false);
+  const [byokDeleting, setByokDeleting] = useState(false);
+  const [byokTestResult, setByokTestResult] = useState<TestProviderResponse | null>(null);
+  const [byokRevealedSecrets, setByokRevealedSecrets] = useState<Record<string, boolean>>({});
+  const initializedByokKeyRef = useRef<string | null>(null);
+
+  // 全站托管模型状态
+  const [selectedGlobalId, setSelectedGlobalId] = useState<string>('');
+  const [globalDraft, setGlobalDraft] = useState<FormDraft>({
+    config: {},
+    secrets: {},
+    clearSecrets: [],
+  });
+  const [globalRevealedSecrets, setGlobalRevealedSecrets] = useState<Record<string, boolean>>({});
+  const [globalTesting, setGlobalTesting] = useState(false);
+  const [globalSaving, setGlobalSaving] = useState(false);
+  const [globalTestResult, setGlobalTestResult] = useState<TestProviderResponse | null>(null);
+  const initializedGlobalIdRef = useRef<string | null>(null);
+
+  const effectiveAllowByok =
+    byokSettings?.allowUserByok ??
+    (allowUserByokFromStore !== false &&
+      authConfig.allowUserByok !== false &&
+      quota?.allowUserByok !== false);
+  const canShowByokTab = authenticated && effectiveAllowByok !== false;
+
+  const [activeTab, setActiveTab] = useState<SettingsTab>('global');
+
+  const isBusy =
+    globalSaving || byokSaving || byokDeleting || byokToggling;
+
+  const loadByokSettings = useCallback(async () => {
+    if (!authenticated) return;
+    setByokLoading(true);
+    try {
+      const res = await api.getMyByokSettings();
+      setByokSettings(res);
+      setByokSelectedId((prev) => {
+        if (prev && res.providers.some((p) => p.providerId === prev)) return prev;
+        return res.activeProviderId || res.providers[0]?.providerId || 'openai-compatible';
+      });
+    } catch {
+      // 若接口暂不可用，保留默认列表供展示
+    } finally {
+      setByokLoading(false);
+    }
+  }, [authenticated]);
+
+  // 弹窗打开瞬间初始化 Tab、目标插件并拉取最新数据
   useEffect(() => {
     if (!settingsOpen) {
-      initializedProviderIdRef.current = null;
+      initializedGlobalIdRef.current = null;
+      initializedByokKeyRef.current = null;
+      setByokTestResult(null);
+      setGlobalTestResult(null);
       return;
     }
-    setSelectedId(settingsTargetProviderId || activeProviderId || providers[0]?.meta.id || '');
+
+    const nextTab: SettingsTab = (() => {
+      if (settingsInitialTab === 'byok' && canShowByokTab) return 'byok';
+      if (settingsInitialTab === 'global') return 'global';
+      if (settingsTargetProviderId) return 'global';
+      // 普通登录用户默认首屏进入个人自带 Key (BYOK)，管理员默认按需查看全站或个人 Key
+      if (canShowByokTab && !canEditGlobal) return 'byok';
+      if (canShowByokTab && quota?.isByokActive) return 'byok';
+      return 'global';
+    })();
+
+    setActiveTab(nextTab);
+    setSelectedGlobalId(
+      settingsTargetProviderId || activeProviderId || providers[0]?.meta.id || '',
+    );
     void refreshProviders();
-    // 仅在弹窗开关瞬间触发，避免刷新列表后覆盖用户手动切换的选项卡
+    if (authenticated) {
+      void loadByokSettings();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsOpen, settingsTargetProviderId]);
+  }, [settingsOpen, settingsTargetProviderId, settingsInitialTab]);
+
+  // 如果站点动态关闭了 BYOK，回退到全站视图
+  useEffect(() => {
+    if (settingsOpen && activeTab === 'byok' && !canShowByokTab) {
+      setActiveTab('global');
+    }
+  }, [settingsOpen, activeTab, canShowByokTab]);
 
   useEffect(() => {
     if (!settingsOpen || providers.length === 0) return;
-    if (!selectedId || !providers.some((p) => p.meta.id === selectedId)) {
-      setSelectedId(activeProviderId || providers[0].meta.id);
+    if (!selectedGlobalId || !providers.some((p) => p.meta.id === selectedGlobalId)) {
+      setSelectedGlobalId(activeProviderId || providers[0].meta.id);
     }
-  }, [settingsOpen, providers, activeProviderId, selectedId]);
+  }, [settingsOpen, providers, activeProviderId, selectedGlobalId]);
 
-  const selectedProvider = useMemo(
-    () => providers.find((p) => p.meta.id === selectedId) ?? providers[0] ?? null,
-    [providers, selectedId],
+  const selectedGlobalProvider = useMemo(
+    () => providers.find((p) => p.meta.id === selectedGlobalId) ?? providers[0] ?? null,
+    [providers, selectedGlobalId],
   );
 
-  // 仅在弹窗首次加载该插件或用户切换插件时重置草稿，避免后台刷新清空正在编辑的表单
+  // 合并 BYOK provider 清单（保底提供 openai-compatible / claude / gemini 三项）
+  const byokProviderList = useMemo<UserByokProviderItem[]>(() => {
+    const map = new Map<string, UserByokProviderItem>();
+    for (const item of byokSettings?.providers ?? []) {
+      map.set(item.providerId, item);
+    }
+    for (const id of BYOK_PROVIDER_IDS) {
+      if (!map.has(id)) {
+        const globalMeta = providers.find((p) => p.meta.id === id)?.meta;
+        map.set(id, {
+          providerId: id,
+          name: globalMeta?.name ?? BYOK_FALLBACK_META[id]?.name ?? id,
+          isConfigured: false,
+          isActive: false,
+          config: {},
+          maskedSecrets: {},
+          updatedAt: null,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [byokSettings, providers]);
+
+  const selectedByokItem = useMemo(
+    () =>
+      byokProviderList.find((p) => p.providerId === byokSelectedId) ?? byokProviderList[0] ?? null,
+    [byokProviderList, byokSelectedId],
+  );
+
+  const selectedByokMeta = useMemo<ByokProviderMetaFallback | null>(() => {
+    if (!selectedByokItem) return null;
+    const fromGlobal = providers.find((p) => p.meta.id === selectedByokItem.providerId)?.meta;
+    if (fromGlobal && fromGlobal.configSchema.length > 0) {
+      const sanitizedDescription =
+        fromGlobal.id === 'openai-compatible' && /ollama/i.test(fromGlobal.description)
+          ? BYOK_FALLBACK_META['openai-compatible'].description
+          : fromGlobal.description;
+      return {
+        id: fromGlobal.id,
+        name: fromGlobal.name,
+        description: sanitizedDescription,
+        defaultModels: fromGlobal.defaultModels.filter((m) => !/ollama/i.test(m.label)),
+        configSchema: sanitizeByokConfigSchema(fromGlobal.configSchema),
+      };
+    }
+    const fallback = BYOK_FALLBACK_META[selectedByokItem.providerId];
+    if (fallback) {
+      return {
+        ...fallback,
+        configSchema: sanitizeByokConfigSchema(fallback.configSchema),
+      };
+    }
+    return {
+      id: selectedByokItem.providerId,
+      name: selectedByokItem.name,
+      description: '使用你自己的 API Key 直接请求模型服务，不计入站点每日配额。',
+      defaultModels: [],
+      configSchema: [
+        {
+          key: 'baseUrl',
+          label: '接口 Base URL',
+          type: 'url',
+          required: false,
+          placeholder: 'https://...',
+        },
+        {
+          key: 'apiKey',
+          label: 'API Key',
+          type: 'password',
+          secret: true,
+          required: true,
+          placeholder: '请输入 API Key…',
+        },
+        {
+          key: 'model',
+          label: '模型名称',
+          type: 'text',
+          required: true,
+          placeholder: '请输入模型名称…',
+        },
+      ],
+    };
+  }, [selectedByokItem, providers]);
+
+  // 仅在首次加载或切换全局插件时重置全局草稿
   useEffect(() => {
-    if (!settingsOpen || !selectedProvider) return;
-    if (initializedProviderIdRef.current === selectedProvider.meta.id) return;
-    initializedProviderIdRef.current = selectedProvider.meta.id;
-    setDraft(buildInitialDraft(selectedProvider));
-    setRevealedSecrets({});
-    setTestResult(null);
-  }, [settingsOpen, selectedProvider]);
+    if (!settingsOpen || !selectedGlobalProvider) return;
+    if (initializedGlobalIdRef.current === selectedGlobalProvider.meta.id) return;
+    initializedGlobalIdRef.current = selectedGlobalProvider.meta.id;
+    setGlobalDraft(
+      buildDraftFromSchema(
+        selectedGlobalProvider.meta.configSchema,
+        selectedGlobalProvider.config,
+      ),
+    );
+    setGlobalRevealedSecrets({});
+    setGlobalTestResult(null);
+  }, [settingsOpen, selectedGlobalProvider]);
+
+  // 仅在首次加载或切换个人 BYOK 插件（或服务端更新时间戳变更）时同步 BYOK 草稿
+  useEffect(() => {
+    if (!settingsOpen || !selectedByokItem || !selectedByokMeta) return;
+    const key = `${selectedByokItem.providerId}:${selectedByokItem.updatedAt ?? 'none'}`;
+    if (initializedByokKeyRef.current === key) return;
+    initializedByokKeyRef.current = key;
+    setByokDraft(buildDraftFromSchema(selectedByokMeta.configSchema, selectedByokItem.config));
+    setByokRevealedSecrets({});
+    setByokTestResult(null);
+  }, [settingsOpen, selectedByokItem, selectedByokMeta]);
 
   useEffect(() => {
     if (!settingsOpen) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) {
+      if (e.key === 'Escape' && !isBusy) {
         setSettingsOpen(false);
       }
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [settingsOpen, saving, setSettingsOpen]);
+  }, [settingsOpen, isBusy, setSettingsOpen]);
 
   if (!settingsOpen) return null;
 
-  const updateConfigField = (key: string, value: string | number | boolean) => {
-    setDraft((prev) => ({
-      ...prev,
-      config: { ...prev.config, [key]: value },
-    }));
-    setTestResult(null);
-  };
+  // ========== BYOK 表单与交互处理 ==========
 
-  const handleSelectChange = (field: ProviderConfigField, nextValue: string) => {
-    const matchedOption = field.options?.find((opt) => opt.value === nextValue);
-    setDraft((prev) => {
-      const nextConfig: Record<string, string | number | boolean> = {
-        ...prev.config,
-        [field.key]: nextValue,
-      };
-      if (matchedOption?.presets) {
-        for (const [presetKey, presetVal] of Object.entries(matchedOption.presets)) {
-          nextConfig[presetKey] = presetVal;
-        }
-      }
-      return { ...prev, config: nextConfig };
-    });
-    setTestResult(null);
-  };
-
-  const updateSecretField = (key: string, value: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      secrets: { ...prev.secrets, [key]: value },
-      // 用户输入新密钥时自动取消「待清除」标记
-      clearSecrets: value ? prev.clearSecrets.filter((k) => k !== key) : prev.clearSecrets,
-    }));
-    setTestResult(null);
-  };
-
-  const toggleClearSecret = (key: string) => {
-    setDraft((prev) => {
-      const exists = prev.clearSecrets.includes(key);
-      return {
-        ...prev,
-        secrets: exists ? prev.secrets : { ...prev.secrets, [key]: '' },
-        clearSecrets: exists
-          ? prev.clearSecrets.filter((k) => k !== key)
-          : [...prev.clearSecrets, key],
-      };
-    });
-    setTestResult(null);
-  };
-
-  const buildCleanedSecrets = (): Record<string, string> => {
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(draft.secrets)) {
-      const trimmed = v.trim();
-      if (trimmed) out[k] = trimmed;
+  const handleToggleUsePersonalKey = async () => {
+    if (byokToggling) return;
+    const nextVal = !(byokSettings?.usePersonalKey ?? false);
+    const hasAnyConfigured = byokProviderList.some((p) => p.isConfigured);
+    if (nextVal && !hasAnyConfigured) {
+      toast.info('请先在下方填写并保存至少一个模型密钥', '保存后将自动开启个人自带 Key 模式');
+      return;
     }
-    return out;
-  };
-
-  const validateRequiredFields = (): string | null => {
-    if (!selectedProvider) return '未选择模型插件';
-    for (const field of selectedProvider.meta.configSchema) {
-      if (!field.required) continue;
-      if (field.secret || field.type === 'password') {
-        const entered = (draft.secrets[field.key] ?? '').trim();
-        const hasSaved = Boolean(selectedProvider.maskedSecrets[field.key]);
-        const markedClear = draft.clearSecrets.includes(field.key);
-        if (!entered && (!hasSaved || markedClear)) {
-          return `请填写必填项「${field.label}」`;
-        }
-      } else {
-        const val = draft.config[field.key];
-        if (val === undefined || val === '' || val === null) {
-          return `请填写必填项「${field.label}」`;
-        }
-      }
-    }
-    return null;
-  };
-
-  const handleTestConnection = async () => {
-    if (!selectedProvider || testing) return;
-    setTesting(true);
-    setTestResult(null);
+    setByokToggling(true);
     try {
-      const secretsPayload = buildCleanedSecrets();
-      const res = await api.testProvider(selectedProvider.meta.id, {
-        config: draft.config,
+      const updated = await api.toggleMyByok(nextVal);
+      setByokSettings(updated);
+      await refreshQuota();
+      toast.success(
+        updated.usePersonalKey
+          ? '已开启个人自带 Key 模式（不消耗站点每日额度）'
+          : '已切回站点托管模型额度',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '切换个人 Key 模式失败';
+      toast.error('切换失败', msg);
+    } finally {
+      setByokToggling(false);
+    }
+  };
+
+  const handleTestByok = async () => {
+    if (!selectedByokItem || byokTesting) return;
+    setByokTesting(true);
+    setByokTestResult(null);
+    try {
+      const secretsPayload = cleanSecretsMap(byokDraft.secrets);
+      const res = await api.testMyByokProvider(selectedByokItem.providerId, {
+        config: byokDraft.config,
         secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
-        clearSecrets: draft.clearSecrets.length > 0 ? draft.clearSecrets : undefined,
+        clearSecrets: byokDraft.clearSecrets.length > 0 ? byokDraft.clearSecrets : undefined,
       });
-      setTestResult(res);
+      setByokTestResult(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '连接测试失败';
+      setByokTestResult({ ok: false, message: msg, latencyMs: 0 });
+    } finally {
+      setByokTesting(false);
+    }
+  };
+
+  const handleSaveByok = async () => {
+    if (!selectedByokItem || !selectedByokMeta || byokSaving) return;
+    const validationErr = validateDraftBySchema(
+      selectedByokMeta.configSchema,
+      byokDraft,
+      selectedByokItem.maskedSecrets,
+    );
+    if (validationErr) {
+      toast.warning(validationErr);
+      return;
+    }
+    setByokSaving(true);
+    try {
+      const secretsPayload = cleanSecretsMap(byokDraft.secrets);
+      const updated = await api.updateMyByokProvider(selectedByokItem.providerId, {
+        config: byokDraft.config,
+        secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
+        clearSecrets: byokDraft.clearSecrets.length > 0 ? byokDraft.clearSecrets : undefined,
+        setActive: true,
+        usePersonalKey: true,
+      });
+      setByokSettings(updated);
+      initializedByokKeyRef.current = null;
+      await refreshQuota();
+      toast.success(`已保存并启用个人「${selectedByokMeta.name}」密钥`);
+      setSettingsOpen(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存个人密钥失败';
+      toast.error('保存失败', msg);
+    } finally {
+      setByokSaving(false);
+    }
+  };
+
+  const handleDeleteByok = async () => {
+    if (!selectedByokItem || byokDeleting) return;
+    setByokDeleting(true);
+    setByokTestResult(null);
+    try {
+      const updated = await api.deleteMyByokProvider(selectedByokItem.providerId);
+      setByokSettings(updated);
+      initializedByokKeyRef.current = null;
+      await refreshQuota();
+      toast.success(`已清除「${selectedByokItem.name}」的个人密钥`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '清除个人密钥失败';
+      toast.error('清除失败', msg);
+    } finally {
+      setByokDeleting(false);
+    }
+  };
+
+  // ========== 全站托管模型交互处理（仅 canEditGlobal 可写） ==========
+
+  const handleTestGlobal = async () => {
+    if (!canEditGlobal || !selectedGlobalProvider || globalTesting) return;
+    setGlobalTesting(true);
+    setGlobalTestResult(null);
+    try {
+      const secretsPayload = cleanSecretsMap(globalDraft.secrets);
+      const res = await api.testProvider(selectedGlobalProvider.meta.id, {
+        config: globalDraft.config,
+        secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
+        clearSecrets: globalDraft.clearSecrets.length > 0 ? globalDraft.clearSecrets : undefined,
+      });
+      setGlobalTestResult(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '连接测试请求失败';
-      setTestResult({ ok: false, message: msg, latencyMs: 0 });
+      setGlobalTestResult({ ok: false, message: msg, latencyMs: 0 });
     } finally {
-      setTesting(false);
+      setGlobalTesting(false);
     }
   };
 
-  const handleSaveAndActivate = async () => {
-    if (!selectedProvider || saving) return;
-    const validationErr = validateRequiredFields();
+  const handleSaveGlobal = async () => {
+    if (!canEditGlobal || !selectedGlobalProvider || globalSaving) return;
+    const validationErr = validateDraftBySchema(
+      selectedGlobalProvider.meta.configSchema,
+      globalDraft,
+      selectedGlobalProvider.maskedSecrets,
+    );
     if (validationErr) {
       toast.warning(validationErr);
       return;
     }
 
-    setSaving(true);
+    setGlobalSaving(true);
     try {
-      const secretsPayload = buildCleanedSecrets();
-      const res = await api.updateProviderConfig(selectedProvider.meta.id, {
-        config: draft.config,
+      const secretsPayload = cleanSecretsMap(globalDraft.secrets);
+      const res = await api.updateProviderConfig(selectedGlobalProvider.meta.id, {
+        config: globalDraft.config,
         secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
-        clearSecrets: draft.clearSecrets.length > 0 ? draft.clearSecrets : undefined,
+        clearSecrets: globalDraft.clearSecrets.length > 0 ? globalDraft.clearSecrets : undefined,
         setActive: true,
       });
       applyProviderUpdate(res.provider, res.activeProviderId);
-      toast.success(`已保存并启用「${res.provider.meta.name}」`);
+      toast.success(`已保存并启用全站模型「${res.provider.meta.name}」`);
       setSettingsOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存模型配置失败';
       toast.error('保存配置失败', msg);
     } finally {
-      setSaving(false);
+      setGlobalSaving(false);
     }
   };
 
-  const renderField = (field: ProviderConfigField) => {
+  // ========== 共享动态字段渲染器 ==========
+
+  const renderSchemaField = (params: {
+    prefix: string;
+    field: ProviderConfigField;
+    draft: FormDraft;
+    setDraft: React.Dispatch<React.SetStateAction<FormDraft>>;
+    maskedSecrets: Record<string, string>;
+    revealedSecrets: Record<string, boolean>;
+    setRevealedSecrets: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+    defaultModels: Array<{ id: string; label: string }>;
+    clearTestResult: () => void;
+    extraFieldHints?: Record<string, string>;
+  }) => {
+    const {
+      prefix,
+      field,
+      draft,
+      setDraft,
+      maskedSecrets,
+      revealedSecrets,
+      setRevealedSecrets,
+      defaultModels,
+      clearTestResult,
+      extraFieldHints,
+    } = params;
     const isSecret = Boolean(field.secret || field.type === 'password');
-    const savedMask = selectedProvider?.maskedSecrets[field.key];
+    const savedMask = maskedSecrets[field.key];
     const markedClear = draft.clearSecrets.includes(field.key);
     const revealed = Boolean(revealedSecrets[field.key]);
+    const inputId = `${prefix}-field-${field.key}`;
+
+    const updateConfigField = (key: string, value: string | number | boolean) => {
+      setDraft((prev) => ({ ...prev, config: { ...prev.config, [key]: value } }));
+      clearTestResult();
+    };
+
+    const handleSelectChange = (nextValue: string) => {
+      const matchedOption = field.options?.find((opt) => opt.value === nextValue);
+      setDraft((prev) => {
+        const nextConfig: Record<string, string | number | boolean> = {
+          ...prev.config,
+          [field.key]: nextValue,
+        };
+        if (matchedOption?.presets) {
+          for (const [presetKey, presetVal] of Object.entries(matchedOption.presets)) {
+            nextConfig[presetKey] = presetVal;
+          }
+        }
+        return { ...prev, config: nextConfig };
+      });
+      clearTestResult();
+    };
+
+    const updateSecretField = (value: string) => {
+      setDraft((prev) => ({
+        ...prev,
+        secrets: { ...prev.secrets, [field.key]: value },
+        clearSecrets: value ? prev.clearSecrets.filter((k) => k !== field.key) : prev.clearSecrets,
+      }));
+      clearTestResult();
+    };
+
+    const toggleClearSecret = () => {
+      setDraft((prev) => {
+        const exists = prev.clearSecrets.includes(field.key);
+        return {
+          ...prev,
+          secrets: exists ? prev.secrets : { ...prev.secrets, [field.key]: '' },
+          clearSecrets: exists
+            ? prev.clearSecrets.filter((k) => k !== field.key)
+            : [...prev.clearSecrets, field.key],
+        };
+      });
+      clearTestResult();
+    };
 
     return (
       <div key={field.key} className="space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <label
-            htmlFor={`provider-field-${field.key}`}
+            htmlFor={inputId}
             className="text-[12.5px] font-medium text-[var(--text-primary)]"
           >
             {field.label}
@@ -278,11 +793,11 @@ export function ModelSettingsModal() {
               )}
               <button
                 type="button"
-                onClick={() => toggleClearSecret(field.key)}
+                onClick={toggleClearSecret}
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
               >
                 <Trash2 className="h-3 w-3" />
-                <span>{markedClear ? '撤销清除' : '清除密钥'}</span>
+                <span>{markedClear ? '撤销清除' : '标记清除'}</span>
               </button>
             </div>
           )}
@@ -290,9 +805,9 @@ export function ModelSettingsModal() {
 
         {field.type === 'select' ? (
           <select
-            id={`provider-field-${field.key}`}
+            id={inputId}
             value={String(draft.config[field.key] ?? '')}
-            onChange={(e) => handleSelectChange(field, e.target.value)}
+            onChange={(e) => handleSelectChange(e.target.value)}
             className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
           >
             {(field.options ?? []).map((opt) => (
@@ -304,11 +819,11 @@ export function ModelSettingsModal() {
         ) : isSecret ? (
           <div className="relative flex items-center">
             <input
-              id={`provider-field-${field.key}`}
+              id={inputId}
               type={revealed ? 'text' : 'password'}
               autoComplete="off"
               value={draft.secrets[field.key] ?? ''}
-              onChange={(e) => updateSecretField(field.key, e.target.value)}
+              onChange={(e) => updateSecretField(e.target.value)}
               placeholder={
                 savedMask && !markedClear
                   ? '已保存密钥，留空保持不变或输入新密钥覆盖'
@@ -330,7 +845,7 @@ export function ModelSettingsModal() {
         ) : field.type === 'boolean' ? (
           <label className="inline-flex items-center gap-2.5 cursor-pointer">
             <button
-              id={`provider-field-${field.key}`}
+              id={inputId}
               type="button"
               role="switch"
               aria-checked={Boolean(draft.config[field.key])}
@@ -353,7 +868,7 @@ export function ModelSettingsModal() {
           </label>
         ) : field.type === 'number' ? (
           <input
-            id={`provider-field-${field.key}`}
+            id={inputId}
             type="number"
             value={String(draft.config[field.key] ?? '')}
             onChange={(e) => {
@@ -366,7 +881,7 @@ export function ModelSettingsModal() {
         ) : (
           <div className="space-y-1.5">
             <input
-              id={`provider-field-${field.key}`}
+              id={inputId}
               type={field.type === 'url' ? 'url' : 'text'}
               value={String(draft.config[field.key] ?? '')}
               onChange={(e) => updateConfigField(field.key, e.target.value)}
@@ -376,28 +891,26 @@ export function ModelSettingsModal() {
                 (field.type === 'url' || field.key === 'model') && 'font-mono text-[12.5px]',
               )}
             />
-            {field.key === 'model' &&
-              selectedProvider &&
-              selectedProvider.meta.defaultModels.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <span className="text-[11px] text-[var(--text-muted)]">推荐模型：</span>
-                  {selectedProvider.meta.defaultModels.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => updateConfigField(field.key, m.id)}
-                      className={cn(
-                        'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer',
-                        draft.config[field.key] === m.id
-                          ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
-                          : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
-                      )}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              )}
+            {field.key === 'model' && defaultModels.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] text-[var(--text-muted)]">推荐模型：</span>
+                {defaultModels.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => updateConfigField(field.key, m.id)}
+                    className={cn(
+                      'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer',
+                      draft.config[field.key] === m.id
+                        ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -406,19 +919,54 @@ export function ModelSettingsModal() {
             {field.description}
           </p>
         )}
+        {extraFieldHints?.[field.key] && (
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+            {extraFieldHints[field.key]}
+          </p>
+        )}
       </div>
     );
   };
+
+  const renderTestFeedback = (res: TestProviderResponse) => (
+    <div
+      className={cn(
+        'inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1 text-[12px]',
+        res.ok
+          ? 'border-[var(--status-success)]/35 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+          : 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+      )}
+    >
+      {res.ok ? (
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+      ) : (
+        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+      )}
+      <span className="truncate">{res.message}</span>
+      {res.ok && res.latencyMs > 0 && (
+        <span className="shrink-0 font-mono tabular-nums text-[11px] opacity-85">
+          · {res.latencyMs}ms
+        </span>
+      )}
+    </div>
+  );
+
+  const selectedGlobalModelName =
+    selectedGlobalProvider &&
+    typeof selectedGlobalProvider.config.model === 'string' &&
+    selectedGlobalProvider.config.model
+      ? selectedGlobalProvider.config.model
+      : null;
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
       onClick={() => {
-        if (!saving) setSettingsOpen(false);
+        if (!isBusy) setSettingsOpen(false);
       }}
     >
       <div
-        className="flex h-[580px] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-[610px] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -427,10 +975,12 @@ export function ModelSettingsModal() {
             <Cpu className="h-4 w-4 text-[var(--text-primary)]" />
             <div>
               <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                模型插件与运行模式配置
+                模型与密钥设置
               </h2>
               <p className="text-[11.5px] text-[var(--text-muted)]">
-                支持内置主流模型及 `plugins/providers/` 外部扩展插件，密钥仅保存在本地数据库
+                {canShowByokTab
+                  ? '支持配置个人自带 Key (BYOK) 无限生成，或查看站点托管模型状态'
+                  : '查看与管理站点模型插件及运行模式，密钥均加密保存在本地数据库'}
               </p>
             </div>
           </div>
@@ -438,17 +988,23 @@ export function ModelSettingsModal() {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={providersLoading}
-              onClick={() => void refreshProviders()}
-              title="重新读取插件列表"
+              disabled={providersLoading || byokLoading}
+              onClick={() => {
+                void refreshProviders();
+                if (authenticated) void loadByokSettings();
+              }}
+              title="刷新模型配置"
               className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', providersLoading && 'animate-spin')} />
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', (providersLoading || byokLoading) && 'animate-spin')}
+              />
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={isBusy}
               onClick={() => setSettingsOpen(false)}
+              aria-label="关闭模型设置"
               className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <X className="h-4 w-4" />
@@ -456,166 +1012,518 @@ export function ModelSettingsModal() {
           </div>
         </div>
 
-        {/* 主体：左侧插件列表 + 右侧动态 schema 表单 */}
-        <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
-          {/* 左侧插件清单 */}
-          <div className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
-            {providers.map((item) => {
-              const isSelected = selectedProvider?.meta.id === item.meta.id;
-              const isActive = item.meta.id === activeProviderId || item.isActive;
-              const configured = !item.meta.requiresApiKey || item.isConfigured;
-
-              return (
-                <button
-                  key={item.meta.id}
-                  type="button"
-                  onClick={() => setSelectedId(item.meta.id)}
-                  className={cn(
-                    'flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer',
-                    isSelected
-                      ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs'
-                      : 'border-transparent hover:bg-[var(--bg-hover)]',
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                      {item.meta.name}
-                    </span>
-                    {isActive && (
-                      <span
-                        title="当前已启用"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-success)]"
-                      />
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]',
-                        item.meta.isBuiltin
-                          ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
-                          : 'bg-[var(--accent-soft)] text-[var(--accent-focus)]',
-                      )}
-                    >
-                      {item.meta.isBuiltin ? (
-                        <Plug className="h-2.5 w-2.5" />
-                      ) : (
-                        <Puzzle className="h-2.5 w-2.5" />
-                      )}
-                      {item.meta.isBuiltin ? '内置' : '扩展插件'}
-                    </span>
-                    {!configured && (
-                      <span className="text-[10px] text-[var(--status-warning)]">未配置密钥</span>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* 右侧动态配置表单 */}
-          <div className="flex-1 overflow-y-auto p-5">
-            {selectedProvider ? (
-              <div className="space-y-5">
-                <div className="space-y-1.5 border-b border-[var(--border-subtle)] pb-4">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                      {selectedProvider.meta.name}
-                    </h3>
-                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {selectedProvider.meta.id}
-                    </span>
-                    {selectedProvider.meta.id === activeProviderId && (
-                      <span className="rounded bg-[var(--status-success)]/15 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
-                        当前激活
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                    {selectedProvider.meta.description}
-                  </p>
-                </div>
-
-                {selectedProvider.meta.configSchema.length === 0 ? (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                    该插件开箱即用，无需配置 API Key 或外部地址，点击下方「保存并启用」即可切换使用。
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {selectedProvider.meta.configSchema.map((field) => renderField(field))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
-                {providersLoading ? '正在加载插件清单…' : '暂无可用模型插件'}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* 底部操作栏：快捷跳转插件市场 + 内联测试反馈 + 测试连接 + 保存并启用 */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {testResult ? (
-              <div
+        {/* 极简双 Tab 切换条（个人 BYOK + 全站托管模型） */}
+        {canShowByokTab && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-5 py-2">
+            <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('byok')}
                 className={cn(
-                  'inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1 text-[12px]',
-                  testResult.ok
-                    ? 'border-[var(--status-success)]/35 bg-[var(--status-success)]/10 text-[var(--status-success)]'
-                    : 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+                  'inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[12px] font-medium transition-colors cursor-pointer',
+                  activeTab === 'byok'
+                    ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                 )}
               >
-                {testResult.ok ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>个人自带 Key (BYOK)</span>
+                {byokSettings?.usePersonalKey && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-success)]" />
                 )}
-                <span className="truncate">{testResult.message}</span>
-                {testResult.ok && testResult.latencyMs > 0 && (
-                  <span className="shrink-0 font-mono tabular-nums text-[11px] opacity-85">
-                    · {testResult.latencyMs}ms
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('global')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[12px] font-medium transition-colors cursor-pointer',
+                  activeTab === 'global'
+                    ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>全站托管模型</span>
+                {!canEditGlobal && (
+                  <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--text-muted)]">
+                    只读
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {activeTab === 'byok' && byokSettings?.usePersonalKey && (
+              <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--status-success)]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-success)]" />
+                <span>个人 Key 已生效</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* ==================== Tab 1: 个人自带 Key (BYOK) ==================== */}
+        {activeTab === 'byok' && canShowByokTab ? (
+          <>
+            {/* 总开关条 */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-5 py-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  优先使用个人 Key（不消耗站点每日额度）
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  密钥仅归当前账号私有并加密落库，开启后所有对话生成均走你的个人配置
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={byokToggling || byokLoading}
+                aria-checked={Boolean(byokSettings?.usePersonalKey)}
+                onClick={() => void handleToggleUsePersonalKey()}
+                className={cn(
+                  'relative h-5.5 w-10 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-50',
+                  byokSettings?.usePersonalKey
+                    ? 'bg-[var(--status-success)]'
+                    : 'bg-[var(--border-strong)]',
+                )}
+              >
+                <span
+                  className={cn(
+                    'absolute top-0.5 left-0.5 h-4.5 w-4.5 rounded-full bg-white transition-transform',
+                    byokSettings?.usePersonalKey && 'translate-x-4.5',
+                  )}
+                />
+              </button>
+            </div>
+
+            {/* 主体：左侧 3 大模型选择 + 右侧个人配置表单 */}
+            <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
+              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
+                {byokProviderList.map((item) => {
+                  const isSelected = selectedByokItem?.providerId === item.providerId;
+                  const isPersonalActive =
+                    Boolean(byokSettings?.usePersonalKey) &&
+                    (byokSettings?.activeProviderId === item.providerId || item.isActive);
+
+                  return (
+                    <button
+                      key={item.providerId}
+                      type="button"
+                      onClick={() => setByokSelectedId(item.providerId)}
+                      className={cn(
+                        'flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer',
+                        isSelected
+                          ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs'
+                          : 'border-transparent hover:bg-[var(--bg-hover)]',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {item.name}
+                        </span>
+                        {isPersonalActive && (
+                          <span
+                            title="当前个人 Key 生效中"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-success)]"
+                          />
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {item.isConfigured ? (
+                          <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
+                            已配置
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            未配置
+                          </span>
+                        )}
+                        {isPersonalActive && (
+                          <span className="text-[10px] text-[var(--status-success)]">使用中</span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5">
+                {selectedByokItem && selectedByokMeta ? (
+                  <div className="space-y-5">
+                    <div className="space-y-1.5 border-b border-[var(--border-subtle)] pb-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                          {selectedByokMeta.name}
+                        </h3>
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {selectedByokMeta.id}
+                        </span>
+                        {selectedByokItem.isConfigured && (
+                          <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
+                            已保存个人密钥
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                        {selectedByokMeta.description}
+                      </p>
+                    </div>
+
+                    <div className="space-y-4">
+                      {!selectedByokMeta.configSchema.some((f) => f.key === 'baseUrl') && (
+                        <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                          {BYOK_SSRF_HINT}
+                        </p>
+                      )}
+                      {selectedByokMeta.configSchema.map((field) =>
+                        renderSchemaField({
+                          prefix: `byok-${selectedByokItem.providerId}`,
+                          field,
+                          draft: byokDraft,
+                          setDraft: setByokDraft,
+                          maskedSecrets: selectedByokItem.maskedSecrets,
+                          revealedSecrets: byokRevealedSecrets,
+                          setRevealedSecrets: setByokRevealedSecrets,
+                          defaultModels: selectedByokMeta.defaultModels,
+                          clearTestResult: () => setByokTestResult(null),
+                          extraFieldHints: { baseUrl: BYOK_SSRF_HINT },
+                        }),
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
+                    {byokLoading ? '正在加载个人密钥配置…' : '暂无可用模型选项'}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* BYOK 底部操作栏 */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {byokTestResult ? (
+                  renderTestFeedback(byokTestResult)
+                ) : selectedByokItem?.isConfigured ? (
+                  <button
+                    type="button"
+                    disabled={byokDeleting || byokSaving || byokTesting}
+                    onClick={() => void handleDeleteByok()}
+                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {byokDeleting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>清除密钥</span>
+                  </button>
+                ) : (
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    保存后将自动切换为个人 Key 优先模式
                   </span>
                 )}
               </div>
-            ) : (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => {
-                  setSettingsOpen(false);
-                  openMarketplace('provider');
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-              >
-                <Blocks className="h-3.5 w-3.5" />
-                <span>打开插件与能力市场 →</span>
-              </button>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!selectedByokItem || byokTesting || byokSaving || byokDeleting}
+                  onClick={() => void handleTestByok()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {byokTesting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>测试连接</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!selectedByokItem || byokSaving || byokDeleting}
+                  onClick={() => void handleSaveByok()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {byokSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>保存并启用</span>
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* ==================== Tab 2: 全站托管模型 ==================== */
+          <>
+            {!canEditGlobal && (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-5 py-2 text-[11.5px] text-[var(--text-secondary)]">
+                <div className="flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span>
+                    全站托管模型由站点管理员统一维护，当前为只读视图。
+                  </span>
+                </div>
+                {canShowByokTab ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('byok')}
+                    className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                  >
+                    配置个人自带 Key →
+                  </button>
+                ) : !authenticated ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      openAuthModal('login', '登录后可配置你的个人自带 Key (BYOK)');
+                    }}
+                    className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                  >
+                    登录以配置个人 Key →
+                  </button>
+                ) : null}
+              </div>
             )}
-          </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              disabled={!selectedProvider || testing || saving}
-              onClick={() => void handleTestConnection()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>测试连接</span>
-            </button>
+            <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
+              {/* 左侧插件清单 */}
+              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
+                {providers.map((item) => {
+                  const isSelected = selectedGlobalProvider?.meta.id === item.meta.id;
+                  const isActive = item.meta.id === activeProviderId || item.isActive;
+                  const configured = !item.meta.requiresApiKey || item.isConfigured;
 
-            <button
-              type="button"
-              disabled={!selectedProvider || saving}
-              onClick={() => void handleSaveAndActivate()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>保存并启用</span>
-            </button>
-          </div>
-        </div>
+                  return (
+                    <button
+                      key={item.meta.id}
+                      type="button"
+                      onClick={() => setSelectedGlobalId(item.meta.id)}
+                      className={cn(
+                        'flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer',
+                        isSelected
+                          ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs'
+                          : 'border-transparent hover:bg-[var(--bg-hover)]',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {item.meta.name}
+                        </span>
+                        {isActive && (
+                          <span
+                            title="站点当前已启用"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-success)]"
+                          />
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]',
+                            item.meta.isBuiltin
+                              ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                              : 'bg-[var(--accent-soft)] text-[var(--accent-focus)]',
+                          )}
+                        >
+                          {item.meta.isBuiltin ? (
+                            <Plug className="h-2.5 w-2.5" />
+                          ) : (
+                            <Puzzle className="h-2.5 w-2.5" />
+                          )}
+                          {item.meta.isBuiltin ? '内置' : '扩展插件'}
+                        </span>
+                        {!configured && (
+                          <span className="text-[10px] text-[var(--status-warning)]">未配置</span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 右侧内容区：管理员可编辑，普通用户只读展示状态 */}
+              <div className="flex-1 overflow-y-auto p-5">
+                {selectedGlobalProvider ? (
+                  <div className="space-y-5">
+                    <div className="space-y-1.5 border-b border-[var(--border-subtle)] pb-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                          {selectedGlobalProvider.meta.name}
+                        </h3>
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {selectedGlobalProvider.meta.id}
+                        </span>
+                        {selectedGlobalProvider.meta.id === activeProviderId && (
+                          <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
+                            当前托管激活
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                        {selectedGlobalProvider.meta.description}
+                      </p>
+                    </div>
+
+                    {canEditGlobal ? (
+                      selectedGlobalProvider.meta.configSchema.length === 0 ? (
+                        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                          该插件开箱即用，无需配置 API Key 或外部地址，点击下方「保存并启用」即可切换使用。
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          {selectedGlobalProvider.meta.configSchema.map((field) =>
+                            renderSchemaField({
+                              prefix: `global-${selectedGlobalProvider.meta.id}`,
+                              field,
+                              draft: globalDraft,
+                              setDraft: setGlobalDraft,
+                              maskedSecrets: selectedGlobalProvider.maskedSecrets,
+                              revealedSecrets: globalRevealedSecrets,
+                              setRevealedSecrets: setGlobalRevealedSecrets,
+                              defaultModels: selectedGlobalProvider.meta.defaultModels,
+                              clearTestResult: () => setGlobalTestResult(null),
+                            }),
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-4 space-y-2.5 text-[12.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--text-muted)]">站点托管状态</span>
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1.5 font-medium',
+                                !selectedGlobalProvider.meta.requiresApiKey ||
+                                  selectedGlobalProvider.isConfigured
+                                  ? 'text-[var(--status-success)]'
+                                  : 'text-[var(--status-warning)]',
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  'h-1.5 w-1.5 rounded-full',
+                                  !selectedGlobalProvider.meta.requiresApiKey ||
+                                    selectedGlobalProvider.isConfigured
+                                    ? 'bg-[var(--status-success)]'
+                                    : 'bg-[var(--status-warning)]',
+                                )}
+                              />
+                              {!selectedGlobalProvider.meta.requiresApiKey ||
+                              selectedGlobalProvider.isConfigured
+                                ? '已就绪'
+                                : '管理员尚未配置'}
+                            </span>
+                          </div>
+
+                          {selectedGlobalModelName && (
+                            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                              <span className="text-[var(--text-muted)]">当前托管模型</span>
+                              <span className="font-mono text-[12px] text-[var(--text-primary)]">
+                                {selectedGlobalModelName}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                            <span className="text-[var(--text-muted)]">能力支持</span>
+                            <div className="flex items-center gap-1.5">
+                              {selectedGlobalProvider.meta.supportsStreaming && (
+                                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                  流式输出
+                                </span>
+                              )}
+                              {selectedGlobalProvider.meta.supportsToolCalling && (
+                                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                  Agent 工具调用
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {canShowByokTab && (
+                          <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)]">
+                            <span>想使用自己的模型或跳过每日额度限制？</span>
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('byok')}
+                              className="shrink-0 rounded-md bg-[var(--action-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+                            >
+                              配置个人 Key
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
+                    {providersLoading ? '正在加载插件清单…' : '暂无可用模型插件'}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 全站模型底部操作栏：仅管理员显示测试与保存按钮 */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {canEditGlobal && globalTestResult ? (
+                  renderTestFeedback(globalTestResult)
+                ) : canEditGlobal ? (
+                  <button
+                    type="button"
+                    disabled={globalSaving}
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      openMarketplace('provider');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <Blocks className="h-3.5 w-3.5" />
+                    <span>打开插件与能力市场 →</span>
+                  </button>
+                ) : (
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    站点托管模型配置仅限管理员修改
+                  </span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {canEditGlobal ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!selectedGlobalProvider || globalTesting || globalSaving}
+                      onClick={() => void handleTestGlobal()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {globalTesting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>测试连接</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!selectedGlobalProvider || globalSaving}
+                      onClick={() => void handleSaveGlobal()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {globalSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>保存并启用</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(false)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                  >
+                    <span>关闭</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

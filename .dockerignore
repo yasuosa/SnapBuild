@@ -1,0 +1,28 @@
+# 依赖与构建缓存
+node_modules
+**/node_modules
+apps/*/dist
+packages/*/dist
+apps/web/public/sandbox
+.vite-temp
+
+# 本地数据、数据库与密钥（严禁打入镜像）
+data
+data/**
+*.db
+*.db-wal
+*.db-shm
+.secret.key
+.env
+.env.local
+.env.*.local
+
+# 版本控制与本地文档/草稿
+.git
+.gitignore
+.snapbuild-dev-memory.md
+_ref
+tmp
+*.log
+.DS_Store
+Thumbs.db

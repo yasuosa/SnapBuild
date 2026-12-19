@@ -29,7 +29,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   },
   {
     name: 'read_file',
-    description: '读取工作区内指定文件的源码内容，支持通过行号范围分段读取',
+    description: '读取工作区内指定文件的源码内容（单次上限 24KB，超限时按行边界截断），支持通过 start_line/end_line 分段读取',
     parameters: {
       type: 'object',
       properties: {
@@ -392,12 +392,19 @@ export async function executeAgentTool(
         const startLine = asOptionalInt(args.start_line ?? args.startLine);
         const endLine = asOptionalInt(args.end_line ?? args.endLine);
         const readRes = ctx.workspace.readFile(targetPath, startLine, endLine);
+        const truncationNotice = readRes.truncated
+          ? readRes.endLine < readRes.totalLines
+            ? `\n...[已达单次 24KB 读取上限，本次已返回第 ${readRes.startLine}-${readRes.endLine} 行（共 ${readRes.totalLines} 行），请使用 start_line=${readRes.endLine + 1} 和 end_line 分段读取后续内容]...`
+            : `\n...[当前行内容超过单次 24KB 读取上限，已在安全字符边界截断（第 ${readRes.startLine}-${readRes.endLine}/${readRes.totalLines} 行）]...`
+          : '';
         return {
           ok: true,
           toolName: call.name,
           toolSource,
-          summary: `读取 ${readRes.path}（第 ${readRes.startLine}-${readRes.endLine}/${readRes.totalLines} 行）`,
-          llmOutput: `File: ${readRes.path} (Lines ${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines})\n${readRes.content}`,
+          summary: readRes.truncated
+            ? `读取 ${readRes.path}（第 ${readRes.startLine}-${readRes.endLine}/${readRes.totalLines} 行，24KB 限幅）`
+            : `读取 ${readRes.path}（第 ${readRes.startLine}-${readRes.endLine}/${readRes.totalLines} 行）`,
+          llmOutput: `File: ${readRes.path} (Lines ${readRes.startLine}-${readRes.endLine} of ${readRes.totalLines})\n${readRes.content}${truncationNotice}`,
           durationMs: Date.now() - start,
         };
       }

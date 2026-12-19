@@ -14,6 +14,7 @@ import {
   Moon,
   RefreshCw,
   Shield,
+  Sparkles,
   Sun,
   UserPlus,
   X,
@@ -22,7 +23,7 @@ import type { AuthUser, ClaimedAssetsSummary, OAuthProviderId } from '@snapbuild
 import { ApiClientError } from '../../lib/api';
 import { authApi } from '../../lib/authApi';
 import { cn } from '../../lib/cn';
-import { useAuthStore, type AuthModalTab } from '../../stores/useAuthStore';
+import { peekPendingAction, useAuthStore, type AuthModalTab } from '../../stores/useAuthStore';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
 import {
@@ -40,6 +41,7 @@ type AuthView = 'login' | 'register' | 'verify_email' | 'forgot_password';
 export interface AuthGatePageProps {
   mode?: 'fullscreen' | 'modal';
   initialTab?: AuthModalTab;
+  hint?: string | null;
   onClose?: () => void;
   onAuthenticated?: (user: AuthUser) => void;
 }
@@ -51,6 +53,10 @@ function readSafeRedirectFromUrl(): string | null {
 }
 
 function getOAuthRedirectTarget(safeRedirect: string | null): string {
+  // 存在待执行的延迟动作（如生成或复刻）时，OAuth 回调统一落回主工作台 `/` 自动消费执行
+  if (peekPendingAction()) {
+    return '/';
+  }
   if (safeRedirect) return safeRedirect;
   if (typeof window !== 'undefined' && /^\/profile\/?$/.test(window.location.pathname)) {
     return '/profile';
@@ -61,6 +67,7 @@ function getOAuthRedirectTarget(safeRedirect: string | null): string {
 export function AuthGatePage({
   mode = 'fullscreen',
   initialTab = 'login',
+  hint = null,
   onClose,
   onAuthenticated,
 }: AuthGatePageProps) {
@@ -499,6 +506,15 @@ export function AuthGatePage({
     window.location.href = authApi.getOAuthStartUrl(provider, 'login', oauthRedirectTarget);
   };
 
+  const resolvedHint = useMemo(() => {
+    if (hint && hint.trim()) return hint.trim();
+    if (mode !== 'modal') return null;
+    const pending = peekPendingAction();
+    if (pending?.type === 'generate') return '登录后将自动为你开始生成';
+    if (pending?.type === 'fork') return '登录后将自动为你复刻该作品';
+    return null;
+  }, [hint, mode]);
+
   const anyOAuthDisabled = !authConfig.githubOAuthEnabled || !authConfig.googleOAuthEnabled;
 
   const renderOAuthSection = () => (
@@ -645,6 +661,14 @@ export function AuthGatePage({
             >
               注册账号
             </button>
+          </div>
+        )}
+
+        {/* 延迟动作登录引导提示条 */}
+        {resolvedHint && (
+          <div className="mb-4 flex items-center gap-2 rounded-lg border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] px-3 py-2 text-[12px] font-medium text-[var(--accent-focus)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            <span className="leading-snug">{resolvedHint}</span>
           </div>
         )}
 

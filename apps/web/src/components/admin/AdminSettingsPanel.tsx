@@ -5,11 +5,13 @@ import {
   Archive,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Database,
   Download,
   Eye,
   EyeOff,
+  Gauge,
   Globe,
   Info,
   KeyRound,
@@ -37,7 +39,7 @@ import { api, ApiClientError } from '../../lib/api';
 import { formatBytes } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
-import { formatDateTime, formatDurationMs } from './adminFormat';
+import { formatDateTime, formatDurationMs, formatNumberCompact } from './adminFormat';
 
 interface AdminSettingsPanelProps {
   onUnauthorized: () => void;
@@ -56,7 +58,52 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   requireLogin: true,
   allowUserRegistration: true,
   requireEmailVerification: true,
+  defaultDailyRunLimit: 0,
+  defaultDailyTokenLimit: 0,
+  allowUserByok: true,
+  allowGuestTrialRuns: 0,
+  autoBackupEnabled: false,
+  autoBackupIntervalHours: 24,
+  autoBackupRetentionCount: 7,
 };
+
+const DAILY_RUN_LIMIT_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '不限', value: 0 },
+  { label: '10 次', value: 10 },
+  { label: '30 次', value: 30 },
+  { label: '100 次', value: 100 },
+];
+
+const DAILY_TOKEN_LIMIT_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '不限', value: 0 },
+  { label: '200k', value: 200_000 },
+  { label: '1M', value: 1_000_000 },
+  { label: '5M', value: 5_000_000 },
+];
+
+const GUEST_TRIAL_OPTIONS = [0, 1, 2, 3, 4, 5] as const;
+
+const BACKUP_INTERVAL_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '6h', value: 6 },
+  { label: '12h', value: 12 },
+  { label: '24h', value: 24 },
+  { label: '72h', value: 72 },
+  { label: '7 天', value: 168 },
+];
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function formatBackupIntervalLabel(hours: number): string {
+  const clamped = clampInt(hours, 1, 168, 24);
+  if (clamped === 24) return '每 24 小时（每日一次）';
+  if (clamped === 168) return '每 168 小时（每周一次）';
+  if (clamped % 24 === 0) return `每 ${clamped} 小时（每 ${clamped / 24} 天）`;
+  return `每 ${clamped} 小时`;
+}
 
 interface SmtpDraft {
   enabled: boolean;
@@ -128,13 +175,55 @@ function isAdminUnauthorized(err: unknown): boolean {
 }
 
 function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsConfig {
-  return {
+  const merged: SiteOpsConfig = {
     ...DEFAULT_CONFIG,
     ...raw,
     announcement: {
       ...DEFAULT_CONFIG.announcement,
       ...(raw?.announcement ?? {}),
     },
+  };
+  return {
+    ...merged,
+    maxAgentSteps: clampInt(merged.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
+    generateRateLimitPerMin: clampInt(
+      merged.generateRateLimitPerMin,
+      0,
+      120,
+      DEFAULT_CONFIG.generateRateLimitPerMin,
+    ),
+    defaultDailyRunLimit: clampInt(
+      merged.defaultDailyRunLimit,
+      0,
+      10_000,
+      DEFAULT_CONFIG.defaultDailyRunLimit,
+    ),
+    defaultDailyTokenLimit: clampInt(
+      merged.defaultDailyTokenLimit,
+      0,
+      100_000_000,
+      DEFAULT_CONFIG.defaultDailyTokenLimit,
+    ),
+    allowUserByok: Boolean(merged.allowUserByok),
+    allowGuestTrialRuns: clampInt(
+      merged.allowGuestTrialRuns,
+      0,
+      5,
+      DEFAULT_CONFIG.allowGuestTrialRuns,
+    ),
+    autoBackupEnabled: Boolean(merged.autoBackupEnabled),
+    autoBackupIntervalHours: clampInt(
+      merged.autoBackupIntervalHours,
+      1,
+      168,
+      DEFAULT_CONFIG.autoBackupIntervalHours,
+    ),
+    autoBackupRetentionCount: clampInt(
+      merged.autoBackupRetentionCount,
+      1,
+      30,
+      DEFAULT_CONFIG.autoBackupRetentionCount,
+    ),
   };
 }
 
@@ -149,7 +238,14 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.generateRateLimitPerMin === b.generateRateLimitPerMin &&
     a.requireLogin === b.requireLogin &&
     a.allowUserRegistration === b.allowUserRegistration &&
-    a.requireEmailVerification === b.requireEmailVerification
+    a.requireEmailVerification === b.requireEmailVerification &&
+    a.defaultDailyRunLimit === b.defaultDailyRunLimit &&
+    a.defaultDailyTokenLimit === b.defaultDailyTokenLimit &&
+    a.allowUserByok === b.allowUserByok &&
+    a.allowGuestTrialRuns === b.allowGuestTrialRuns &&
+    a.autoBackupEnabled === b.autoBackupEnabled &&
+    a.autoBackupIntervalHours === b.autoBackupIntervalHours &&
+    a.autoBackupRetentionCount === b.autoBackupRetentionCount
   );
 }
 
@@ -513,10 +609,44 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
         ...draft.announcement,
         text: draft.announcement.text.trim(),
       },
-      maxAgentSteps: Math.min(20, Math.max(4, Math.round(draft.maxAgentSteps))),
-      generateRateLimitPerMin: Math.min(
+      maxAgentSteps: clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
+      generateRateLimitPerMin: clampInt(
+        draft.generateRateLimitPerMin,
+        0,
         120,
-        Math.max(0, Math.round(draft.generateRateLimitPerMin)),
+        DEFAULT_CONFIG.generateRateLimitPerMin,
+      ),
+      defaultDailyRunLimit: clampInt(
+        draft.defaultDailyRunLimit,
+        0,
+        10_000,
+        DEFAULT_CONFIG.defaultDailyRunLimit,
+      ),
+      defaultDailyTokenLimit: clampInt(
+        draft.defaultDailyTokenLimit,
+        0,
+        100_000_000,
+        DEFAULT_CONFIG.defaultDailyTokenLimit,
+      ),
+      allowUserByok: Boolean(draft.allowUserByok),
+      allowGuestTrialRuns: clampInt(
+        draft.allowGuestTrialRuns,
+        0,
+        5,
+        DEFAULT_CONFIG.allowGuestTrialRuns,
+      ),
+      autoBackupEnabled: Boolean(draft.autoBackupEnabled),
+      autoBackupIntervalHours: clampInt(
+        draft.autoBackupIntervalHours,
+        1,
+        168,
+        DEFAULT_CONFIG.autoBackupIntervalHours,
+      ),
+      autoBackupRetentionCount: clampInt(
+        draft.autoBackupRetentionCount,
+        1,
+        30,
+        DEFAULT_CONFIG.autoBackupRetentionCount,
       ),
     };
 
@@ -1036,6 +1166,486 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                 <p className="text-[11px] text-[var(--text-muted)]">
                   有效范围 0 ~ 120（0 表示关闭限流），用于防止公网部署时接口被高频刷爆。
                 </p>
+              </div>
+            </div>
+
+            {/* 5. 用户额度、个人 BYOK 与游客体验 */}
+            <div className="space-y-3.5 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                  <Gauge className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  <span>用户额度、个人 BYOK 与游客体验</span>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  控制公网默认日额度、个人自带 Key 策略与游客免登录试跑门槛
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                {/* 每日默认生成次数上限 */}
+                <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-daily-run-limit"
+                      className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      每日默认生成次数上限
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {draft.defaultDailyRunLimit === 0
+                        ? '不限'
+                        : `${draft.defaultDailyRunLimit.toLocaleString()} 次/日`}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      id="site-daily-run-limit"
+                      type="number"
+                      min={0}
+                      max={10000}
+                      step={1}
+                      value={draft.defaultDailyRunLimit}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '') {
+                          setDraft((prev) => ({ ...prev, defaultDailyRunLimit: 0 }));
+                          return;
+                        }
+                        const val = Number(raw);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({
+                            ...prev,
+                            defaultDailyRunLimit: Math.max(0, Math.min(10_000, Math.round(val))),
+                          }));
+                        }
+                      }}
+                      className="h-8.5 w-32 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                    <div className="flex flex-wrap items-center gap-1">
+                      {DAILY_RUN_LIMIT_PRESETS.map((preset) => {
+                        const active = draft.defaultDailyRunLimit === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                defaultDailyRunLimit: preset.value,
+                              }))
+                            }
+                            className={cn(
+                              'h-7 rounded-md border px-2 font-mono text-[11px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    有效范围 0 ~ 10,000（0 表示不限）；可在「用户管理」中为单个账号设置独立额度覆盖。
+                  </p>
+                </div>
+
+                {/* 每日默认 Token 上限 */}
+                <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-daily-token-limit"
+                      className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      每日默认 Token 上限
+                    </label>
+                    <span
+                      title={
+                        draft.defaultDailyTokenLimit === 0
+                          ? '不限制每日 Token 消耗'
+                          : `${draft.defaultDailyTokenLimit.toLocaleString()} Tokens / 日`
+                      }
+                      className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]"
+                    >
+                      {draft.defaultDailyTokenLimit === 0
+                        ? '不限'
+                        : `${formatNumberCompact(draft.defaultDailyTokenLimit)} / 日`}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      id="site-daily-token-limit"
+                      type="number"
+                      min={0}
+                      max={100000000}
+                      step={10000}
+                      value={draft.defaultDailyTokenLimit}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '') {
+                          setDraft((prev) => ({ ...prev, defaultDailyTokenLimit: 0 }));
+                          return;
+                        }
+                        const val = Number(raw);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({
+                            ...prev,
+                            defaultDailyTokenLimit: Math.max(
+                              0,
+                              Math.min(100_000_000, Math.round(val)),
+                            ),
+                          }));
+                        }
+                      }}
+                      className="h-8.5 w-36 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                    <div className="flex flex-wrap items-center gap-1">
+                      {DAILY_TOKEN_LIMIT_PRESETS.map((preset) => {
+                        const active = draft.defaultDailyTokenLimit === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                defaultDailyTokenLimit: preset.value,
+                              }))
+                            }
+                            className={cn(
+                              'h-7 rounded-md border px-2 font-mono text-[11px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    有效范围 0 ~ 100,000,000（0 表示不限）；达到上限后将提示次日重置或改用个人 BYOK。
+                  </p>
+                </div>
+
+                {/* 允许普通用户配置个人 BYOK */}
+                <div className="flex flex-col justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+                        <span>允许普通用户配置加密个人自带 Key（BYOK）</span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        开启后普通用户可在工作台加密保存个人模型 API Key；使用个人 Key 发起的生成任务
+                        <strong>不扣减站点每日额度</strong>。
+                      </p>
+                    </div>
+                    <SwitchToggle
+                      ariaLabel="开关允许普通用户配置个人 BYOK"
+                      checked={draft.allowUserByok}
+                      onToggle={() =>
+                        setDraft((prev) => ({ ...prev, allowUserByok: !prev.allowUserByok }))
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+                        draft.allowUserByok
+                          ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full',
+                          draft.allowUserByok
+                            ? 'bg-[var(--status-success)]'
+                            : 'bg-[var(--text-muted)]',
+                        )}
+                      />
+                      <span>
+                        {draft.allowUserByok
+                          ? '已开启 · 个人 Key 免扣站点日额度'
+                          : '已关闭 · 仅使用站点托管模型密钥'}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
+                {/* 允许未登录游客免登录试跑次数 */}
+                <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      未登录游客免登录试跑次数
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded border px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold',
+                        draft.allowGuestTrialRuns === 0
+                          ? 'border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                          : 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+                      )}
+                    >
+                      {draft.allowGuestTrialRuns === 0
+                        ? '0 次（关闭防刷）'
+                        : `${draft.allowGuestTrialRuns} 次试跑`}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-6 gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
+                    {GUEST_TRIAL_OPTIONS.map((count) => {
+                      const active = draft.allowGuestTrialRuns === count;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          onClick={() =>
+                            setDraft((prev) => ({ ...prev, allowGuestTrialRuns: count }))
+                          }
+                          className={cn(
+                            'h-7.5 rounded-md font-mono text-[11.5px] font-medium transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          {count === 0 ? '关闭' : `${count}次`}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    有效范围 0 ~ 5 次（默认 0 关闭防刷）；适合受控推广活动临时开启 1 次，试跑耗尽后自动引导登录。
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* 6. SQLite 自动定时热备份 */}
+            <div className="space-y-3.5 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                  <Clock className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  <span>SQLite 自动定时热备份</span>
+                </div>
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium leading-none',
+                    draft.autoBackupEnabled
+                      ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      draft.autoBackupEnabled
+                        ? 'bg-[var(--status-success)]'
+                        : 'bg-[var(--text-muted)]',
+                    )}
+                  />
+                  <span>
+                    {draft.autoBackupEnabled
+                      ? `已启用 · 每 ${draft.autoBackupIntervalHours}h / 保留 ${draft.autoBackupRetentionCount} 份`
+                      : '未启用'}
+                  </span>
+                </span>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4 space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      启用定时 <code className="font-mono">VACUUM INTO</code> 在线热备份
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      后台按固定间隔自动生成一致性 SQLite 数据库快照（不锁读写、不中断生成任务），并按保留份数自动轮转清理最早的自动备份。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关 SQLite 自动定时热备份"
+                    checked={draft.autoBackupEnabled}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        autoBackupEnabled: !prev.autoBackupEnabled,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div
+                  className={cn(
+                    'grid grid-cols-1 gap-4 border-t border-[var(--border-subtle)] pt-4 md:grid-cols-2 transition-opacity',
+                    !draft.autoBackupEnabled && 'opacity-65',
+                  )}
+                >
+                  {/* 备份间隔小时数 */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="site-auto-backup-interval"
+                        className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                      >
+                        备份间隔小时数
+                      </label>
+                      <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {formatBackupIntervalLabel(draft.autoBackupIntervalHours)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={1}
+                        max={168}
+                        step={1}
+                        value={clampInt(draft.autoBackupIntervalHours, 1, 168, 24)}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoBackupIntervalHours: Number(e.target.value),
+                          }))
+                        }
+                        className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                      />
+                      <input
+                        id="site-auto-backup-interval"
+                        type="number"
+                        min={1}
+                        max={168}
+                        value={draft.autoBackupIntervalHours}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          if (Number.isFinite(val)) {
+                            setDraft((prev) => ({
+                              ...prev,
+                              autoBackupIntervalHours: Math.round(val),
+                            }));
+                          }
+                        }}
+                        onBlur={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoBackupIntervalHours: clampInt(
+                              prev.autoBackupIntervalHours,
+                              1,
+                              168,
+                              24,
+                            ),
+                          }))
+                        }
+                        className="h-8 w-18 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        有效范围 1 ~ 168 小时（默认 24）
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {BACKUP_INTERVAL_PRESETS.map((preset) => {
+                          const active = draft.autoBackupIntervalHours === preset.value;
+                          return (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  autoBackupIntervalHours: preset.value,
+                                }))
+                              }
+                              className={cn(
+                                'h-6 rounded border px-1.5 font-mono text-[10.5px] transition-colors cursor-pointer',
+                                active
+                                  ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                              )}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 保留最近自动备份份数 */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="site-auto-backup-retention"
+                        className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                      >
+                        保留最近自动备份份数
+                      </label>
+                      <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        最近 {clampInt(draft.autoBackupRetentionCount, 1, 30, 7)} 份
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={1}
+                        max={30}
+                        step={1}
+                        value={clampInt(draft.autoBackupRetentionCount, 1, 30, 7)}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoBackupRetentionCount: Number(e.target.value),
+                          }))
+                        }
+                        className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                      />
+                      <input
+                        id="site-auto-backup-retention"
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={draft.autoBackupRetentionCount}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          if (Number.isFinite(val)) {
+                            setDraft((prev) => ({
+                              ...prev,
+                              autoBackupRetentionCount: Math.round(val),
+                            }));
+                          }
+                        }}
+                        onBlur={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoBackupRetentionCount: clampInt(
+                              prev.autoBackupRetentionCount,
+                              1,
+                              30,
+                              7,
+                            ),
+                          }))
+                        }
+                        className="h-8 w-18 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                      />
+                    </div>
+
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      有效范围 1 ~ 30 份（默认 7）；超额旧自动备份会被自动清理，手动快照不受影响。
+                    </p>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1772,9 +2382,20 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
           <div className="flex items-center gap-2">
             <Database className="h-4 w-4 text-[var(--text-secondary)]" />
             <div>
-              <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                SQLite 在线热备份（VACUUM INTO）
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  SQLite 在线热备份（VACUUM INTO）
+                </h3>
+                {savedConfig.autoBackupEnabled && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium leading-none text-[var(--status-success)]">
+                    <Clock className="h-2.5 w-2.5" />
+                    <span>
+                      自动热备：每 {savedConfig.autoBackupIntervalHours}h · 留{' '}
+                      {savedConfig.autoBackupRetentionCount} 份
+                    </span>
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-[var(--text-muted)]">
                 不锁读写、不中断正在进行的生成任务，生成独立可迁移的单文件数据库快照
               </p>

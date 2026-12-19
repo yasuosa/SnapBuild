@@ -28,6 +28,7 @@ import {
   upsertCustomSkillBundleFile,
 } from '../services/skillService.js';
 import { MAX_ZIP_UPLOAD_BYTES } from '../services/zipImport.js';
+import { requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
 import { AppError } from '../utils/httpError.js';
 
 const stackEnumSchema = z.enum([
@@ -110,14 +111,14 @@ export function createSkillRoutes(): Hono {
     return c.json(body);
   });
 
-  router.post('/skills/rescan', (c) => {
+  router.post('/skills/rescan', requireAdminRoleMiddleware, (c) => {
     const db = getDb();
     const result = syncBuiltinSkills(db);
     const body: SkillRescanResponse = result;
     return c.json(body);
   });
 
-  router.post('/skills/import-zip', async (c) => {
+  router.post('/skills/import-zip', requireAdminRoleMiddleware, async (c) => {
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
     let zipBuffer: Buffer;
     let fileName: string | undefined;
@@ -180,7 +181,7 @@ export function createSkillRoutes(): Hono {
     return c.json(file);
   });
 
-  router.put('/skills/:id/files', async (c) => {
+  router.put('/skills/:id/files', requireAdminRoleMiddleware, async (c) => {
     const skillId = c.req.param('id');
     const input = await parseBody(c, upsertSkillFileSchema);
     const db = getDb();
@@ -188,7 +189,7 @@ export function createSkillRoutes(): Hono {
     return c.json(result);
   });
 
-  router.delete('/skills/:id/files', (c) => {
+  router.delete('/skills/:id/files', requireAdminRoleMiddleware, (c) => {
     const skillId = c.req.param('id');
     const relPath = c.req.query('path') ?? '';
     if (!relPath.trim()) {
@@ -199,7 +200,7 @@ export function createSkillRoutes(): Hono {
     return c.json({ ok: true, skill: result.skill });
   });
 
-  router.post('/skills', async (c) => {
+  router.post('/skills', requireAdminRoleMiddleware, async (c) => {
     const input = await parseBody(c, createSkillSchema);
     assertContentMdSize(input.contentMd);
 
@@ -229,7 +230,7 @@ export function createSkillRoutes(): Hono {
     return c.json(body, 201);
   });
 
-  router.put('/skills/:id', async (c) => {
+  router.put('/skills/:id', requireAdminRoleMiddleware, async (c) => {
     const skillId = c.req.param('id');
     const input = await parseBody(c, updateSkillSchema);
 
@@ -289,7 +290,7 @@ export function createSkillRoutes(): Hono {
     return c.json(body);
   });
 
-  router.delete('/skills/:id', (c) => {
+  router.delete('/skills/:id', requireAdminRoleMiddleware, (c) => {
     const skillId = c.req.param('id');
     const db = getDb();
     deleteCustomSkillWithDisk(db, skillId);

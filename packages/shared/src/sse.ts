@@ -17,6 +17,7 @@ export type GenerateSSEEvent =
         runId?: string;
         mode?: AgentMode;
         activeSkills?: string[];
+        isByok?: boolean;
       };
     }
   | { event: 'step_start'; data: { runId: string; stepIndex: number; maxSteps: number } }
@@ -95,6 +96,8 @@ export type GenerateSSEEvent =
         versionId: string | null;
         usage: TokenUsage | null;
         runId?: string;
+        durationMs?: number;
+        isByok?: boolean;
       };
     }
   | {

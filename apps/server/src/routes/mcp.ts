@@ -22,6 +22,7 @@ import {
   validateMcpStdioCommand,
 } from '../mcp/mcpManager.js';
 import { decryptSecrets, encryptSecrets } from '../security/keyVault.js';
+import { isAdminRequest, requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
 import { isBlockedChildEnvKey } from '../security/minimalEnv.js';
 import { validateExternalUrl } from '../security/urlGuard.js';
 import { siteConfigService } from '../services/siteConfigService.js';
@@ -90,13 +91,26 @@ export function createMcpRoutes(): Hono {
 
   router.get('/mcp/servers', (c) => {
     const db = getDb();
+    const isAdmin = isAdminRequest(c);
+    const rawServers = listMcpServers(db);
+    const servers = isAdmin
+      ? rawServers
+      : rawServers.map((item) => ({
+          ...item,
+          endpointUrl: null,
+          command: null,
+          args: [],
+          headers: {},
+          maskedSecrets: {},
+          lastError: null,
+        }));
     const body: McpServerListResponse = {
-      servers: listMcpServers(db),
+      servers,
     };
     return c.json(body);
   });
 
-  router.post('/mcp/servers', async (c) => {
+  router.post('/mcp/servers', requireAdminRoleMiddleware, async (c) => {
     const input = await parseBody(c, createMcpServerSchema);
     const db = getDb();
 
@@ -141,7 +155,7 @@ export function createMcpRoutes(): Hono {
     return c.json(body, 201);
   });
 
-  router.put('/mcp/servers/:id', async (c) => {
+  router.put('/mcp/servers/:id', requireAdminRoleMiddleware, async (c) => {
     const id = c.req.param('id');
     const input = await parseBody(c, updateMcpServerSchema);
     const db = getDb();
@@ -211,7 +225,7 @@ export function createMcpRoutes(): Hono {
     return c.json(body);
   });
 
-  router.delete('/mcp/servers/:id', async (c) => {
+  router.delete('/mcp/servers/:id', requireAdminRoleMiddleware, async (c) => {
     const id = c.req.param('id');
     const db = getDb();
     const existing = getMcpServerRecordById(db, id);
@@ -224,7 +238,7 @@ export function createMcpRoutes(): Hono {
     return c.json({ ok: true });
   });
 
-  router.post('/mcp/servers/:id/test', async (c) => {
+  router.post('/mcp/servers/:id/test', requireAdminRoleMiddleware, async (c) => {
     const id = c.req.param('id');
     const db = getDb();
     const result: McpTestResponse = await mcpManager.testServer(db, id, c.req.raw.signal);

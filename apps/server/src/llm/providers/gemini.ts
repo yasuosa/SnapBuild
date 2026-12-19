@@ -21,6 +21,24 @@ import {
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  cachedContentTokenCount?: number;
+}
+
+function parseGeminiUsage(meta: GeminiUsageMetadata): TokenUsage {
+  return {
+    ...(typeof meta.promptTokenCount === 'number' ? { inputTokens: meta.promptTokenCount } : {}),
+    ...(typeof meta.candidatesTokenCount === 'number'
+      ? { outputTokens: meta.candidatesTokenCount }
+      : {}),
+    ...(typeof meta.cachedContentTokenCount === 'number'
+      ? { cachedInputTokens: meta.cachedContentTokenCount }
+      : {}),
+  };
+}
+
 function buildGeminiModelPath(baseUrl: string, model: string): string {
   const clean = normalizeBaseUrl(baseUrl, DEFAULT_BASE_URL);
   const cleanModel = model.replace(/^models\//, '');
@@ -190,6 +208,7 @@ export const geminiPlugin: LLMProviderPlugin = {
     try {
       const res = await fetch(endpoint, {
         method: 'GET',
+        redirect: 'error',
         signal,
         headers: {
           'x-goog-api-key': apiKey,
@@ -295,10 +314,7 @@ export const geminiPlugin: LLMProviderPlugin = {
               parts?: Array<{ text?: string; thought?: boolean }>;
             };
           }>;
-          usageMetadata?: {
-            promptTokenCount?: number;
-            candidatesTokenCount?: number;
-          };
+          usageMetadata?: GeminiUsageMetadata;
           error?: { message?: string };
         };
         try {
@@ -319,10 +335,7 @@ export const geminiPlugin: LLMProviderPlugin = {
         }
 
         if (parsed.usageMetadata) {
-          usage = {
-            inputTokens: parsed.usageMetadata.promptTokenCount,
-            outputTokens: parsed.usageMetadata.candidatesTokenCount,
-          };
+          usage = parseGeminiUsage(parsed.usageMetadata);
         }
       }
 
@@ -421,10 +434,7 @@ export const geminiPlugin: LLMProviderPlugin = {
               }>;
             };
           }>;
-          usageMetadata?: {
-            promptTokenCount?: number;
-            candidatesTokenCount?: number;
-          };
+          usageMetadata?: GeminiUsageMetadata;
           error?: { message?: string };
         };
         try {
@@ -463,10 +473,7 @@ export const geminiPlugin: LLMProviderPlugin = {
         }
 
         if (parsed.usageMetadata) {
-          usage = {
-            inputTokens: parsed.usageMetadata.promptTokenCount,
-            outputTokens: parsed.usageMetadata.candidatesTokenCount,
-          };
+          usage = parseGeminiUsage(parsed.usageMetadata);
         }
       }
 

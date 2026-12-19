@@ -63,6 +63,21 @@ export interface UserProfileStats {
   totalShareForks: number;
 }
 
+export interface UserQuotaSummary {
+  ymd: string;
+  dailyRunLimit: number;
+  usedRuns: number;
+  byokRuns: number;
+  remainingRuns: number | null;
+  dailyTokenLimit: number;
+  usedTokens: number;
+  cachedTokens: number;
+  remainingTokens: number | null;
+  isByokActive: boolean;
+  allowUserByok: boolean;
+  unlimited: boolean;
+}
+
 export interface PublicAuthConfig {
   githubOAuthEnabled: boolean;
   googleOAuthEnabled: boolean;
@@ -70,6 +85,8 @@ export interface PublicAuthConfig {
   requireLogin: boolean;
   allowUserRegistration: boolean;
   requireEmailVerification: boolean;
+  allowUserByok?: boolean;
+  allowGuestTrialRuns?: number;
 }
 
 export interface AuthMeResponse {
@@ -78,6 +95,9 @@ export interface AuthMeResponse {
   currentSessionId: string | null;
   authConfig: PublicAuthConfig;
   bannedNotice?: string;
+  isAdminSession?: boolean;
+  quota?: UserQuotaSummary | null;
+  guestTrialRemaining?: number | null;
 }
 
 export interface RegisterRequest {

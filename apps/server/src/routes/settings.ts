@@ -1,11 +1,24 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type {
+  ProviderSettingsItem,
   ProviderSettingsListResponse,
   TestProviderResponse,
   UpdateProviderConfigResponse,
+  UserByokSettingsResponse,
 } from '@snapbuild/shared';
+import { getDb } from '../db/index.js';
 import { providerRegistry } from '../llm/registry.js';
+import { isAdminRequest, requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
+import { getEffectiveOwnerId, requireAuthenticatedUser } from '../security/userAuth.js';
+import {
+  deleteUserByokProvider,
+  getUserByokSettings,
+  testUserByokProvider,
+  toggleUserByokMode,
+  updateUserByokProvider,
+} from '../services/byokService.js';
+import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
 const configValueSchema = z.union([z.string(), z.number(), z.boolean()]);
@@ -17,6 +30,18 @@ const updateProviderSchema = z.object({
   setActive: z.boolean().optional(),
 });
 
+const updateUserByokSchema = z.object({
+  config: z.record(configValueSchema).optional(),
+  secrets: z.record(z.string()).optional(),
+  clearSecrets: z.array(z.string()).optional(),
+  setActive: z.boolean().optional(),
+  usePersonalKey: z.boolean().optional(),
+});
+
+const toggleByokSchema = z.object({
+  usePersonalKey: z.boolean(),
+});
+
 const testProviderSchema = z
   .object({
     config: z.record(configValueSchema).optional(),
@@ -25,18 +50,68 @@ const testProviderSchema = z
   })
   .optional();
 
+/**
+ * 对非管理员请求脱敏全局 Provider 配置：隐藏 maskedSecrets 与自定义代理 URL，
+ * 仅保留 isConfigured、默认配置及安全的非敏感选项字段。
+ */
+function sanitizeProviderItemForNonAdmin(item: ProviderSettingsItem): ProviderSettingsItem {
+  const safeConfig: Record<string, string | number | boolean> = {};
+  const urlKeys = new Set<string>(['baseUrl']);
+  const secretKeys = new Set<string>();
+
+  for (const field of item.meta.configSchema) {
+    if (field.secret) {
+      secretKeys.add(field.key);
+      continue;
+    }
+    if (field.type === 'url') {
+      urlKeys.add(field.key);
+      if (field.defaultValue !== undefined) {
+        safeConfig[field.key] = field.defaultValue;
+      }
+      continue;
+    }
+    if (field.defaultValue !== undefined) {
+      safeConfig[field.key] = field.defaultValue;
+    }
+  }
+
+  for (const [k, v] of Object.entries(item.config)) {
+    if (secretKeys.has(k) || urlKeys.has(k) || k.toLowerCase().includes('url')) {
+      continue;
+    }
+    safeConfig[k] = v;
+  }
+
+  return {
+    ...item,
+    config: safeConfig,
+    maskedSecrets: {},
+  };
+}
+
 export function createSettingsRoutes(): Hono {
   const router = new Hono();
 
   router.get('/settings/providers', (c) => {
+    const db = getDb();
+    const isAdmin = isAdminRequest(c);
+    const allowUserByok = siteConfigService.getConfig(db).allowUserByok;
+    const rawProviders = providerRegistry.getProviderSettingsList();
+    const providers = isAdmin
+      ? rawProviders
+      : rawProviders.map(sanitizeProviderItemForNonAdmin);
+
     const body: ProviderSettingsListResponse = {
-      providers: providerRegistry.getProviderSettingsList(),
+      providers,
       activeProviderId: providerRegistry.getActiveProviderId(),
+      canEditGlobal: isAdmin,
+      allowUserByok,
     };
     return c.json(body);
   });
 
-  router.put('/settings/providers/:providerId', async (c) => {
+  router.put('/settings/providers/:providerId', requireAdminRoleMiddleware, async (c) => {
     const providerId = c.req.param('providerId');
     let raw: unknown;
     try {
@@ -51,7 +126,7 @@ export function createSettingsRoutes(): Hono {
     return c.json(body);
   });
 
-  router.post('/settings/providers/:providerId/test', async (c) => {
+  router.post('/settings/providers/:providerId/test', requireAdminRoleMiddleware, async (c) => {
     const providerId = c.req.param('providerId');
     let overrides:
       | {
@@ -82,6 +157,98 @@ export function createSettingsRoutes(): Hono {
       c.req.raw.signal,
     );
     return c.json(result);
+  });
+
+  // ==================== 登录用户个人 BYOK 接口 ====================
+
+  router.get('/settings/my-providers', (c) => {
+    requireAuthenticatedUser(c);
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const body: UserByokSettingsResponse = getUserByokSettings(db, ownerId);
+    return c.json(body);
+  });
+
+  router.put('/settings/my-providers/:providerId', async (c) => {
+    requireAuthenticatedUser(c);
+    const providerId = c.req.param('providerId');
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = updateUserByokSchema.parse(raw);
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const body: UserByokSettingsResponse = await updateUserByokProvider(
+      db,
+      ownerId,
+      providerId,
+      input,
+    );
+    return c.json(body);
+  });
+
+  router.delete('/settings/my-providers/:providerId', (c) => {
+    requireAuthenticatedUser(c);
+    const providerId = c.req.param('providerId');
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const body: UserByokSettingsResponse = deleteUserByokProvider(db, ownerId, providerId);
+    return c.json(body);
+  });
+
+  router.post('/settings/my-providers/:providerId/test', async (c) => {
+    requireAuthenticatedUser(c);
+    const providerId = c.req.param('providerId');
+    let overrides:
+      | {
+          config?: Record<string, string | number | boolean>;
+          secrets?: Record<string, string>;
+          clearSecrets?: string[];
+        }
+      | undefined;
+
+    const contentType = c.req.header('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      const text = await c.req.text();
+      if (text.trim()) {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(text);
+        } catch {
+          throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+        }
+        overrides = testProviderSchema.parse(raw);
+      }
+    }
+
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const result: TestProviderResponse = await testUserByokProvider(
+      db,
+      ownerId,
+      providerId,
+      overrides,
+      c.req.raw.signal,
+    );
+    return c.json(result);
+  });
+
+  router.post('/settings/my-byok/toggle', async (c) => {
+    requireAuthenticatedUser(c);
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = toggleByokSchema.parse(raw);
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const body: UserByokSettingsResponse = toggleUserByokMode(db, ownerId, input.usePersonalKey);
+    return c.json(body);
   });
 
   return router;

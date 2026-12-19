@@ -30,9 +30,17 @@ import {
 import { api, ApiClientError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { highlightCodeToLines } from '../../lib/highlight';
+import {
+  clearPendingAction,
+  consumePendingAction,
+  peekPendingAction,
+  savePendingAction,
+  useAuthStore,
+} from '../../stores/useAuthStore';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
 import type { PreviewViewport } from '../../stores/useWorkspaceStore';
+import { AuthGatePage } from '../auth/AuthGatePage';
 import { FileTree, type FileTreeEntry } from '../code/FileTree';
 import { StackBadge } from '../common/StackBadge';
 import { compileSandboxHtml } from '../preview/sandboxCompiler';
@@ -88,6 +96,11 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
 
+  const authInitialized = useAuthStore((s) => s.initialized);
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const authConfig = useAuthStore((s) => s.authConfig);
+  const fetchMe = useAuthStore((s) => s.fetchMe);
+
   const [status, setStatus] = useState<PageStatus>('loading');
   const [errorMessage, setErrorMessage] = useState('');
   const [share, setShare] = useState<PublicShareMeta | null>(null);
@@ -125,8 +138,10 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
 
   // 复刻与更多菜单
   const [forking, setForking] = useState(false);
+  const [forkAuthModalOpen, setForkAuthModalOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const autoForkConsumedRef = useRef(false);
 
   // 举报弹窗
   const [reportModalOpen, setReportModalOpen] = useState(false);
@@ -188,6 +203,11 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
   useEffect(() => {
     void loadShare();
   }, [loadShare]);
+
+  // 静默同步当前登录态与站点 requireLogin 策略，不阻塞公开作品加载
+  useEffect(() => {
+    void fetchMe();
+  }, [fetchMe]);
 
   useEffect(() => {
     if (share?.title) {
@@ -338,8 +358,8 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
     }
   };
 
-  const handleFork = async () => {
-    if (!share || !share.allowFork || forking) return;
+  const executeFork = useCallback(async () => {
+    if (forking) return;
     setForking(true);
     try {
       const res = await api.forkPublicShare(slug);
@@ -347,16 +367,37 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
       window.location.href = `/?session=${encodeURIComponent(res.session.id)}`;
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
-        toast.info('请先登录后复刻此作品');
-        window.setTimeout(() => {
-          window.location.href = `/?redirect=/s/${encodeURIComponent(slug)}`;
-        }, 350);
+        savePendingAction({ type: 'fork', slug });
+        setForking(false);
+        setForkAuthModalOpen(true);
         return;
       }
       const msg = err instanceof Error ? err.message : '复刻作品失败';
       toast.error('一键复刻失败', msg);
       setForking(false);
     }
+  }, [forking, slug]);
+
+  // 若用户在分享页触发登录（含 OAuth 回调回到当前分享页），就绪后自动消费 pending fork 动作
+  useEffect(() => {
+    if (!authInitialized || !authenticated || status !== 'ready' || !share?.allowFork) return;
+    if (autoForkConsumedRef.current) return;
+    const pending = peekPendingAction();
+    if (pending?.type === 'fork' && pending.slug === slug) {
+      autoForkConsumedRef.current = true;
+      consumePendingAction();
+      void executeFork();
+    }
+  }, [authInitialized, authenticated, status, share?.allowFork, slug, executeFork]);
+
+  const handleFork = async () => {
+    if (!share || !share.allowFork || forking) return;
+    if (authConfig.requireLogin && !authenticated) {
+      savePendingAction({ type: 'fork', slug });
+      setForkAuthModalOpen(true);
+      return;
+    }
+    await executeFork();
   };
 
   const handleCopyShareUrl = async () => {
@@ -1059,6 +1100,25 @@ export function SharePreviewPage({ slug }: SharePreviewPageProps) {
             </form>
           </div>
         </div>
+      )}
+
+      {/* 未登录一键复刻触发的页内延迟登录弹窗，登录成功后自动完成复刻 */}
+      {forkAuthModalOpen && !authenticated && (
+        <AuthGatePage
+          mode="modal"
+          initialTab="login"
+          hint="登录后将自动为你复刻该作品"
+          onClose={() => {
+            clearPendingAction();
+            setForkAuthModalOpen(false);
+          }}
+          onAuthenticated={() => {
+            setForkAuthModalOpen(false);
+            autoForkConsumedRef.current = true;
+            consumePendingAction();
+            void executeFork();
+          }}
+        />
       )}
     </div>
   );
