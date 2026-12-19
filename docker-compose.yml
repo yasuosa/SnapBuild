@@ -1,0 +1,62 @@
+services:
+  snapbuild:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: snapbuild:latest
+    container_name: snapbuild
+    restart: unless-stopped
+    ports:
+      - "${SNAPBUILD_PORT:-3001}:3001"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3001"
+      SNAPBUILD_DATA_DIR: "/app/data"
+      # 挂在 Caddy / Nginx 反代后方公网部署时请设为 true
+      SNAPBUILD_TRUST_PROXY: "${SNAPBUILD_TRUST_PROXY:-false}"
+      APP_PUBLIC_URL: "${APP_PUBLIC_URL:-http://127.0.0.1:3001}"
+      # 可选：通过环境变量托管管理员密码与默认模型 Key（也可登录后在界面内加密配置）
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      # 默认使用命名卷避免宿主机 UID 权限冲突；如需直挂宿主机目录请确保目录属主为 1000:1000
+      - snapbuild_data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # 可选自动 HTTPS 反向代理：使用 `docker compose --profile caddy up -d` 启用
+  # 启动前请复制 deploy/Caddyfile.example 为 deploy/Caddyfile 并替换为真实域名
+  caddy:
+    image: caddy:2-alpine
+    container_name: snapbuild-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      snapbuild:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  snapbuild_data:
+  caddy_data:
+  caddy_config:

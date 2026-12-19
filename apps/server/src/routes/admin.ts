@@ -44,11 +44,19 @@ import {
   updateAdminShare,
   updateAdminUser,
 } from '../services/adminService.js';
+import { opsScheduler } from '../services/opsScheduler.js';
 import {
   MAX_AGENT_STEPS_LIMIT,
   MAX_ANNOUNCEMENT_TEXT_LEN,
+  MAX_AUTO_BACKUP_INTERVAL_HOURS,
+  MAX_AUTO_BACKUP_RETENTION_COUNT,
+  MAX_DAILY_RUN_LIMIT,
+  MAX_DAILY_TOKEN_LIMIT,
   MAX_GENERATE_RATE_LIMIT_PER_MIN,
+  MAX_GUEST_TRIAL_RUNS,
   MIN_AGENT_STEPS,
+  MIN_AUTO_BACKUP_INTERVAL_HOURS,
+  MIN_AUTO_BACKUP_RETENTION_COUNT,
 } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -108,6 +116,38 @@ const siteOpsPatchSchema = z.object({
   requireLogin: z.boolean().optional(),
   allowUserRegistration: z.boolean().optional(),
   requireEmailVerification: z.boolean().optional(),
+  defaultDailyRunLimit: z
+    .number()
+    .int('每日默认生成次数上限必须为整数')
+    .min(0, '每日默认生成次数上限不能小于 0')
+    .max(MAX_DAILY_RUN_LIMIT, `每日默认生成次数上限不能超过 ${MAX_DAILY_RUN_LIMIT}`)
+    .optional(),
+  defaultDailyTokenLimit: z
+    .number()
+    .int('每日默认 Token 上限必须为整数')
+    .min(0, '每日默认 Token 上限不能小于 0')
+    .max(MAX_DAILY_TOKEN_LIMIT, `每日默认 Token 上限不能超过 ${MAX_DAILY_TOKEN_LIMIT}`)
+    .optional(),
+  allowUserByok: z.boolean().optional(),
+  allowGuestTrialRuns: z
+    .number()
+    .int('游客免登录体验次数必须为整数')
+    .min(0, '游客免登录体验次数不能小于 0')
+    .max(MAX_GUEST_TRIAL_RUNS, `游客免登录体验次数不能超过 ${MAX_GUEST_TRIAL_RUNS}`)
+    .optional(),
+  autoBackupEnabled: z.boolean().optional(),
+  autoBackupIntervalHours: z
+    .number()
+    .int('自动备份间隔小时数必须为整数')
+    .min(MIN_AUTO_BACKUP_INTERVAL_HOURS, `自动备份间隔不能小于 ${MIN_AUTO_BACKUP_INTERVAL_HOURS} 小时`)
+    .max(MAX_AUTO_BACKUP_INTERVAL_HOURS, `自动备份间隔不能超过 ${MAX_AUTO_BACKUP_INTERVAL_HOURS} 小时`)
+    .optional(),
+  autoBackupRetentionCount: z
+    .number()
+    .int('自动备份保留份数必须为整数')
+    .min(MIN_AUTO_BACKUP_RETENTION_COUNT, `自动备份保留份数不能小于 ${MIN_AUTO_BACKUP_RETENTION_COUNT}`)
+    .max(MAX_AUTO_BACKUP_RETENTION_COUNT, `自动备份保留份数不能超过 ${MAX_AUTO_BACKUP_RETENTION_COUNT}`)
+    .optional(),
 });
 
 const updateAdminUserSchema = z.object({
@@ -115,6 +155,20 @@ const updateAdminUserSchema = z.object({
   banReason: z.string().max(300, '封禁原因不能超过 300 字符').nullable().optional(),
   role: z.enum(['user', 'admin']).optional(),
   emailVerified: z.boolean().optional(),
+  dailyRunLimitOverride: z
+    .number()
+    .int('每日生成次数覆盖上限必须为整数')
+    .min(0, '每日生成次数覆盖上限不能小于 0')
+    .max(MAX_DAILY_RUN_LIMIT, `每日生成次数覆盖上限不能超过 ${MAX_DAILY_RUN_LIMIT}`)
+    .nullable()
+    .optional(),
+  dailyTokenLimitOverride: z
+    .number()
+    .int('每日 Token 覆盖上限必须为整数')
+    .min(0, '每日 Token 覆盖上限不能小于 0')
+    .max(MAX_DAILY_TOKEN_LIMIT, `每日 Token 覆盖上限不能超过 ${MAX_DAILY_TOKEN_LIMIT}`)
+    .nullable()
+    .optional(),
 });
 
 const smtpPatchSchema = z.object({
@@ -334,7 +388,7 @@ export function createAdminRoutes(): Hono {
     return c.json(getAdminSettings(db));
   });
 
-  router.put('/admin/settings', async (c) => {
+  const handleUpdateSettings = async (c: Context) => {
     let raw: unknown;
     try {
       raw = await c.req.json();
@@ -356,8 +410,12 @@ export function createAdminRoutes(): Hono {
     const db = getDb();
     const { actorId, ipHash } = getAdminActor(c);
     const result = await updateAdminSettings(db, { patch, actorId, ipHash });
+    opsScheduler.reschedule(db);
     return c.json(result);
-  });
+  };
+
+  router.put('/admin/settings', handleUpdateSettings);
+  router.patch('/admin/settings', handleUpdateSettings);
 
   router.get('/admin/ops/backups', (c) => {
     const body: AdminBackupListResponse = {

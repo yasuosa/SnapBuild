@@ -7,13 +7,16 @@ import {
   createUserSession,
   deleteAllUserSessionsByUserId,
   deleteUserSessionByTokenHash,
+  getDailyUsage,
   getUserSessionWithUserByTokenHash,
   updateUserSessionActivity,
   type UserRecord,
   type UserSessionRecord,
 } from '../db/repositories.js';
+import { getGuestTrialRemaining, getTodayYmd } from '../services/quotaService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
+import { isAdminRequest } from './adminRoleGuard.js';
 import {
   buildSetCookieString,
   getAnonId,
@@ -277,7 +280,8 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
     if (
       normalizedPath === '/api/health' ||
       normalizedPath === '/api/stacks' ||
-      normalizedPath === '/api/site/config'
+      normalizedPath === '/api/site/config' ||
+      normalizedPath === '/api/public/showcase'
     ) {
       return true;
     }
@@ -298,6 +302,89 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
   }
 
   return false;
+}
+
+/**
+ * 全局管理配置路由域：允许仅持有效 sb_admin_session 的站点管理员穿透 requireLogin 门禁，
+ * 交由各路由自身的 requireAdminRoleMiddleware / requireAuthenticatedUser 独立鉴权；
+ * 绝不包含 /api/profile/*。
+ */
+function isGlobalAdminConfigRoute(normalizedPath: string): boolean {
+  return (
+    normalizedPath === '/api/settings' ||
+    normalizedPath.startsWith('/api/settings/') ||
+    normalizedPath === '/api/mcp' ||
+    normalizedPath.startsWith('/api/mcp/') ||
+    normalizedPath === '/api/skills' ||
+    normalizedPath.startsWith('/api/skills/') ||
+    normalizedPath === '/api/marketplace' ||
+    normalizedPath.startsWith('/api/marketplace/')
+  );
+}
+
+type GuestTrialAccessDecision = 'allow' | 'trial_exceeded' | 'auth_required';
+
+/**
+ * 强制登录模式下若管理员开放游客体验配额（allowGuestTrialRuns > 0）：
+ * - 新建会话、发起生成仅在剩余体验次数（anonId 与 IP 哈希双维最小值）> 0 时放行，否则返回 GUEST_TRIAL_EXCEEDED；
+ * - 严禁放行 POST/DELETE /api/attachments（游客试跑仅允许纯文本，杜绝匿名循环上传打满磁盘）；
+ * - 查询活跃任务、续流、取消、审批与查看工作区结果，在剩余次数 > 0 或当日已启动过体验任务时放行；
+ * - 严禁放行 /api/admin/*、/api/profile/*、分享复刻及任何全局配置写接口。
+ */
+function evaluateGuestTrialRoute(
+  db: DatabaseSync,
+  anonId: string,
+  ipHash: string,
+  method: string,
+  normalizedPath: string,
+): GuestTrialAccessDecision {
+  const upperMethod = method.toUpperCase();
+  const remaining = getGuestTrialRemaining(db, anonId, ipHash) ?? 0;
+
+  const isCreateOrGenerateRoute =
+    upperMethod === 'POST' &&
+    (normalizedPath === '/api/sessions' ||
+      /^\/api\/sessions\/[^/]+\/generate$/.test(normalizedPath));
+
+  if (isCreateOrGenerateRoute) {
+    return remaining > 0 ? 'allow' : 'trial_exceeded';
+  }
+
+  const isSessionMutateRoute =
+    (upperMethod === 'PATCH' || upperMethod === 'DELETE') &&
+    /^\/api\/sessions\/[^/]+$/.test(normalizedPath);
+
+  if (isSessionMutateRoute) {
+    return remaining > 0 ? 'allow' : 'auth_required';
+  }
+
+  const isReadOrResumeRoute =
+    (upperMethod === 'GET' &&
+      (normalizedPath === '/api/sessions' ||
+        /^\/api\/sessions\/[^/]+$/.test(normalizedPath) ||
+        /^\/api\/sessions\/[^/]+\/runs$/.test(normalizedPath) ||
+        /^\/api\/sessions\/[^/]+\/active-run$/.test(normalizedPath) ||
+        /^\/api\/sessions\/[^/]+\/versions\/[^/]+$/.test(normalizedPath) ||
+        /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPath) ||
+        /^\/api\/runs\/[^/]+\/steps$/.test(normalizedPath) ||
+        normalizedPath === '/api/settings/providers' ||
+        normalizedPath === '/api/skills' ||
+        normalizedPath === '/api/mcp/servers' ||
+        normalizedPath === '/api/templates')) ||
+    (upperMethod === 'POST' &&
+      (/^\/api\/runs\/[^/]+\/cancel$/.test(normalizedPath) ||
+        /^\/api\/runs\/[^/]+\/approvals\/[^/]+$/.test(normalizedPath)));
+
+  if (!isReadOrResumeRoute) {
+    return 'auth_required';
+  }
+
+  if (remaining > 0) {
+    return 'allow';
+  }
+
+  const usage = getDailyUsage(db, anonId, getTodayYmd());
+  return (usage?.runCount ?? 0) > 0 ? 'allow' : 'auth_required';
 }
 
 /**
@@ -382,13 +469,33 @@ export const userAuthMiddleware: MiddlewareHandler = async (c, next) => {
   }
 
   // /api/profile 与 /api/profile/* 恒强制登录
+  const siteConfig = siteConfigService.getConfig(db);
   if (normalizedPath === '/api/profile' || normalizedPath.startsWith('/api/profile/')) {
     if (!c.get('currentUser')) {
       throw new AppError(401, 'AUTH_REQUIRED', '请先登录后再访问个人中心');
     }
-  } else if (!c.get('currentUser') && siteConfigService.getConfig(db).requireLogin) {
-    if (!isPublicWhitelistedRoute(c.req.method, normalizedPath)) {
-      throw new AppError(401, 'AUTH_REQUIRED', '当前站点已开启强制登录，请先登录账号');
+  } else if (!c.get('currentUser') && siteConfig.requireLogin) {
+    if (
+      !isPublicWhitelistedRoute(c.req.method, normalizedPath) &&
+      !(isAdminRequest(c) && isGlobalAdminConfigRoute(normalizedPath))
+    ) {
+      if (siteConfig.allowGuestTrialRuns > 0) {
+        const anonId = getAnonId(c);
+        const ipHash = hashIp(getClientIp(c));
+        const decision = evaluateGuestTrialRoute(db, anonId, ipHash, c.req.method, normalizedPath);
+        if (decision === 'trial_exceeded') {
+          throw new AppError(401, 'GUEST_TRIAL_EXCEEDED', '免费体验次数已用完，请登录后继续创作');
+        }
+        if (decision !== 'allow') {
+          throw new AppError(
+            401,
+            'AUTH_REQUIRED',
+            '游客体验次数已用完或该操作需要登录，请先登录账号',
+          );
+        }
+      } else {
+        throw new AppError(401, 'AUTH_REQUIRED', '当前站点已开启强制登录，请先登录账号');
+      }
     }
   }
 

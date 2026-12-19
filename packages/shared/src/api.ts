@@ -113,6 +113,8 @@ export interface RestoreVersionResponse {
 export interface ProviderSettingsListResponse {
   providers: ProviderSettingsItem[];
   activeProviderId: string;
+  canEditGlobal?: boolean;
+  allowUserByok?: boolean;
 }
 
 export interface UpdateProviderConfigRequest {

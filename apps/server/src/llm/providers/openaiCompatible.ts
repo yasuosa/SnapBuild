@@ -23,6 +23,24 @@ import {
 const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1';
 const DEFAULT_MODEL = 'deepseek-chat';
 
+interface OpenAiUsagePayload {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+  };
+  prompt_cache_hit_tokens?: number;
+}
+
+function parseOpenAiUsage(raw: OpenAiUsagePayload): TokenUsage {
+  const cachedTokens = raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens;
+  return {
+    ...(typeof raw.prompt_tokens === 'number' ? { inputTokens: raw.prompt_tokens } : {}),
+    ...(typeof raw.completion_tokens === 'number' ? { outputTokens: raw.completion_tokens } : {}),
+    ...(typeof cachedTokens === 'number' ? { cachedInputTokens: cachedTokens } : {}),
+  };
+}
+
 // 记住近期明确不支持视觉输入的 OpenAI 兼容端点+模型，避免多步 Agent 每轮重复触发 400 重试
 const NON_VISION_MODEL_TTL_MS = 30 * 60 * 1000;
 const nonVisionModelCache = new Map<string, number>();
@@ -257,6 +275,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
     try {
       const modelsRes = await fetch(`${baseUrl}/models`, {
         method: 'GET',
+        redirect: 'error',
         headers,
         signal,
       });
@@ -273,6 +292,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
       if (modelsRes.status === 404 || modelsRes.status === 405) {
         const chatRes = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
+          redirect: 'error',
           headers,
           signal,
           body: JSON.stringify({
@@ -484,10 +504,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
               reasoning?: string | null;
             };
           }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-          };
+          usage?: OpenAiUsagePayload;
           error?: { message?: string } | string;
         };
         try {
@@ -522,10 +539,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
         }
 
         if (parsed.usage) {
-          usage = {
-            inputTokens: parsed.usage.prompt_tokens,
-            outputTokens: parsed.usage.completion_tokens,
-          };
+          usage = parseOpenAiUsage(parsed.usage);
         }
       }
 
@@ -731,10 +745,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
               }>;
             };
           }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-          };
+          usage?: OpenAiUsagePayload;
           error?: { message?: string } | string;
         };
         try {
@@ -825,10 +836,7 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
         }
 
         if (parsed.usage) {
-          usage = {
-            inputTokens: parsed.usage.prompt_tokens,
-            outputTokens: parsed.usage.completion_tokens,
-          };
+          usage = parseOpenAiUsage(parsed.usage);
         }
       }
 

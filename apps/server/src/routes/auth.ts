@@ -1,7 +1,15 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
+import type { AuthMeResponse } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
-import { USER_PASSWORD_MAX_LEN, USER_PASSWORD_MIN_LEN } from '../security/userAuth.js';
+import { isAdminRequest } from '../security/adminRoleGuard.js';
+import { getClientIp, hashIp } from '../security/clientIp.js';
+import {
+  USER_PASSWORD_MAX_LEN,
+  USER_PASSWORD_MIN_LEN,
+  getCurrentUser,
+  getEffectiveOwnerId,
+} from '../security/userAuth.js';
 import {
   getAuthMe,
   loginUser,
@@ -18,6 +26,8 @@ import {
   handleOAuthCallback,
   parseOAuthProviderParam,
 } from '../services/oauthService.js';
+import { getGuestTrialRemaining, getUserQuotaSummary } from '../services/quotaService.js';
+import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
 const registerSchema = z.object({
@@ -97,7 +107,36 @@ export function createAuthRoutes(): Hono {
 
   router.get('/auth/me', (c) => {
     const db = getDb();
-    return c.json(getAuthMe(db, c));
+    const baseMe = getAuthMe(db, c);
+    const siteConfig = siteConfigService.getConfig(db);
+    const user = getCurrentUser(c);
+    const ownerId = getEffectiveOwnerId(c);
+    const ipHash = hashIp(getClientIp(c));
+    const quota = user ? getUserQuotaSummary(db, ownerId, user) : null;
+    const guestTrialRemaining = user ? null : getGuestTrialRemaining(db, ownerId, ipHash);
+
+    const body: AuthMeResponse = {
+      ...baseMe,
+      authConfig: {
+        ...baseMe.authConfig,
+        allowUserByok: siteConfig.allowUserByok,
+        allowGuestTrialRuns: siteConfig.allowGuestTrialRuns,
+      },
+      isAdminSession: isAdminRequest(c),
+      quota,
+      guestTrialRemaining,
+    };
+    return c.json(body);
+  });
+
+  router.get('/auth/quota', (c) => {
+    const db = getDb();
+    const user = getCurrentUser(c);
+    const ownerId = getEffectiveOwnerId(c);
+    const ipHash = hashIp(getClientIp(c));
+    const quota = user ? getUserQuotaSummary(db, ownerId, user) : null;
+    const guestTrialRemaining = user ? null : getGuestTrialRemaining(db, ownerId, ipHash);
+    return c.json({ quota, guestTrialRemaining });
   });
 
   router.post('/auth/register', async (c) => {

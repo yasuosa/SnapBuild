@@ -5,8 +5,12 @@ import {
   Blocks,
   Bot,
   Clock,
+  Compass,
   Cpu,
+  Eye,
   FolderUp,
+  GitFork,
+  KeyRound,
   Layers,
   Loader2,
   Paperclip,
@@ -16,7 +20,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { BACKEND_STACKS, FRONTEND_STACKS } from '@snapbuild/shared';
+import {
+  BACKEND_STACKS,
+  FRONTEND_STACKS,
+  type PublicShowcaseItem,
+} from '@snapbuild/shared';
+import { api } from '../../lib/api';
 import {
   extractClipboardAttachmentFiles,
   extractDataTransferAttachmentFiles,
@@ -25,6 +34,8 @@ import {
 import { cn } from '../../lib/cn';
 import { SCENARIO_TEMPLATES, type ScenarioTemplate } from '../../lib/templates';
 import { formatRelativeTime } from '../../lib/time';
+import { savePendingAction, useAuthStore } from '../../stores/useAuthStore';
+import { toast } from '../../stores/useToastStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from '../chat/AttachmentTray';
 import { StackBadge } from '../common/StackBadge';
@@ -55,9 +66,17 @@ export function LandingWorkspace() {
   const removeDraftFolder = useWorkspaceStore((s) => s.removeDraftFolder);
   const clearDraftNotice = useWorkspaceStore((s) => s.clearDraftNotice);
 
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const authConfig = useAuthStore((s) => s.authConfig);
+  const guestTrialRemaining = useAuthStore((s) => s.guestTrialRemaining);
+  const quota = useAuthStore((s) => s.quota);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
+
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [showcaseItems, setShowcaseItems] = useState<PublicShowcaseItem[]>([]);
+  const [showcaseLoading, setShowcaseLoading] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -69,6 +88,35 @@ export function LandingWorkspace() {
       folderInputRef.current.setAttribute('directory', '');
     }
   }, []);
+
+  const recentSessions = sessions.slice(0, 3);
+  const shouldLoadShowcase = !authenticated && recentSessions.length === 0;
+
+  useEffect(() => {
+    if (!shouldLoadShowcase) return;
+    let cancelled = false;
+    setShowcaseLoading(true);
+    void api
+      .getPublicShowcase(6)
+      .then((res) => {
+        if (!cancelled) {
+          setShowcaseItems(res.items ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setShowcaseItems([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setShowcaseLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLoadShowcase]);
 
   const mergedTemplates = useMemo<Array<ScenarioTemplate & { isMarketplace?: boolean }>>(() => {
     const builtinList: Array<ScenarioTemplate & { isMarketplace?: boolean }> =
@@ -94,8 +142,13 @@ export function LandingWorkspace() {
   const providerReady = activeProvider
     ? !activeProvider.meta.requiresApiKey || activeProvider.isConfigured
     : true;
+  const isByokActive = Boolean(authenticated && quota?.isByokActive);
 
-  const recentSessions = sessions.slice(0, 3);
+  // 未登录且开启强制登录：无试玩余额时走延迟登录拦截，有试玩余额时直接放行并提示剩余次数
+  const needsLoginForGenerate =
+    !authenticated && authConfig.requireLogin && (guestTrialRemaining ?? 0) <= 0;
+  const isGuestTrialMode =
+    !authenticated && authConfig.requireLogin && (guestTrialRemaining ?? 0) > 0;
 
   const canSubmit =
     (prompt.trim().length > 0 || draftAttachments.length > 0) &&
@@ -105,6 +158,27 @@ export function LandingWorkspace() {
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
     if ((!trimmed && draftAttachments.length === 0) || submitting || uploadingAttachments) return;
+
+    if (needsLoginForGenerate) {
+      savePendingAction({
+        type: 'generate',
+        prompt: trimmed,
+        frontendStack: draftFrontendStack,
+        backendStack: draftBackendStack,
+        mode: agentMode,
+        ...(selectedSkillSlugs.length > 0 ? { skillSlugs: [...selectedSkillSlugs] } : {}),
+      });
+      openAuthModal('login', '登录后将自动为你开始生成');
+      return;
+    }
+
+    if (isGuestTrialMode) {
+      toast.info(
+        '正在以游客身份体验生成',
+        `当前剩余 ${guestTrialRemaining} 次免费试玩，登录后可保存云端会话并解锁更多额度`,
+      );
+    }
+
     setSubmitting(true);
     try {
       await createSessionAndGenerate({
@@ -117,11 +191,20 @@ export function LandingWorkspace() {
     }
   };
 
+  const guardGuestAttachmentUpload = (): boolean => {
+    if (!needsLoginForGenerate) return false;
+    toast.info('请先登录后上传附件', '登录账号后即可粘贴截图或拖入本地项目源码');
+    openAuthModal('login', '登录后即可上传参考截图与代码附件');
+    return true;
+  };
+
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (fileList && fileList.length > 0) {
-      const prepared = prepareFileListForUpload(fileList);
-      void addDraftFiles(prepared.files, prepared.relativePaths, prepared.skipped);
+      if (!guardGuestAttachmentUpload()) {
+        const prepared = prepareFileListForUpload(fileList);
+        void addDraftFiles(prepared.files, prepared.relativePaths, prepared.skipped);
+      }
     }
     e.target.value = '';
   };
@@ -134,6 +217,7 @@ export function LandingWorkspace() {
     if (!plainText) {
       e.preventDefault();
     }
+    if (guardGuestAttachmentUpload()) return;
     void addDraftFiles(batch.files, batch.relativePaths, batch.skipped);
   };
 
@@ -168,6 +252,7 @@ export function LandingWorkspace() {
     e.stopPropagation();
     dragDepthRef.current = 0;
     setIsDraggingFiles(false);
+    if (guardGuestAttachmentUpload()) return;
     void extractDataTransferAttachmentFiles(e.dataTransfer).then((prepared) => {
       if (prepared.files.length > 0 || prepared.skipped.length > 0) {
         void addDraftFiles(prepared.files, prepared.relativePaths, prepared.skipped);
@@ -177,9 +262,32 @@ export function LandingWorkspace() {
 
   const handleTemplateClick = async (tpl: ScenarioTemplate) => {
     if (submitting) return;
-    setSubmitting(true);
     setDraftFrontendStack(tpl.frontendStack);
     setDraftBackendStack(tpl.backendStack);
+
+    if (needsLoginForGenerate) {
+      setPrompt(tpl.prompt);
+      savePendingAction({
+        type: 'generate',
+        prompt: tpl.prompt,
+        frontendStack: tpl.frontendStack,
+        backendStack: tpl.backendStack,
+        mode: agentMode,
+        ...(selectedSkillSlugs.length > 0 ? { skillSlugs: [...selectedSkillSlugs] } : {}),
+        title: tpl.title,
+      });
+      openAuthModal('login', '登录后将自动为你开始生成');
+      return;
+    }
+
+    if (isGuestTrialMode) {
+      toast.info(
+        '正在以游客身份体验生成',
+        `当前剩余 ${guestTrialRemaining} 次免费试玩，登录后可保存云端会话并解锁更多额度`,
+      );
+    }
+
+    setSubmitting(true);
     try {
       await createSessionAndGenerate({
         prompt: tpl.prompt,
@@ -404,7 +512,11 @@ export function LandingWorkspace() {
                 <button
                   type="button"
                   disabled={submitting || uploadingAttachments}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (!guardGuestAttachmentUpload()) {
+                      fileInputRef.current?.click();
+                    }
+                  }}
                   title="上传图片或代码/文本文件（支持 Ctrl+V 粘贴截图）"
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -415,7 +527,11 @@ export function LandingWorkspace() {
                 <button
                   type="button"
                   disabled={submitting || uploadingAttachments}
-                  onClick={() => folderInputRef.current?.click()}
+                  onClick={() => {
+                    if (!guardGuestAttachmentUpload()) {
+                      folderInputRef.current?.click();
+                    }
+                  }}
                   title="上传整个项目文件夹（自动忽略 node_modules/.git 等目录）"
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -440,27 +556,56 @@ export function LandingWorkspace() {
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
-                      providerReady ? 'bg-[var(--status-success)]' : 'bg-[var(--status-warning)]',
+                      isByokActive || providerReady
+                        ? 'bg-[var(--status-success)]'
+                        : 'bg-[var(--status-warning)]',
                     )}
                   />
-                  <Cpu className="h-3 w-3 text-[var(--text-muted)]" />
-                  <span>{activeProvider ? activeProvider.meta.name : '内置演示模式'}</span>
+                  {isByokActive ? (
+                    <KeyRound className="h-3 w-3 text-[var(--status-success)]" />
+                  ) : (
+                    <Cpu className="h-3 w-3 text-[var(--text-muted)]" />
+                  )}
+                  <span>
+                    {isByokActive
+                      ? '个人 Key 模式'
+                      : activeProvider
+                        ? activeProvider.meta.name
+                        : '内置演示模式'}
+                  </span>
                 </button>
               </div>
 
-              <button
-                type="button"
-                disabled={!canSubmit}
-                onClick={() => void handleSubmit()}
-                className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-4 py-1.5 text-[13px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-              >
-                {submitting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <ArrowRight className="h-3.5 w-3.5" />
+              <div className="ml-auto flex items-center gap-2">
+                {isGuestTrialMode && (
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal('login')}
+                    title="登录账号解锁每日更多免费额度与云端历史记录"
+                    className="hidden sm:inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <span>游客免费试玩剩余</span>
+                    <span className="font-mono tabular-nums font-medium text-[var(--text-primary)]">
+                      {guestTrialRemaining}
+                    </span>
+                    <span>次</span>
+                  </button>
                 )}
-                <span>开始生成</span>
-              </button>
+
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={() => void handleSubmit()}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-4 py-1.5 text-[13px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {submitting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  )}
+                  <span>开始生成</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -527,8 +672,8 @@ export function LandingWorkspace() {
           </div>
         </section>
 
-        {/* 最近会话快捷行 */}
-        {recentSessions.length > 0 && (
+        {/* 最近会话快捷行（游客态且无最近会话时展示精选公开作品展廊） */}
+        {recentSessions.length > 0 ? (
           <section className="space-y-2.5">
             <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
               <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -561,6 +706,87 @@ export function LandingWorkspace() {
               ))}
             </div>
           </section>
+        ) : (
+          !authenticated &&
+          (showcaseLoading || showcaseItems.length > 0) && (
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
+                  <Compass className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>精选公开作品</span>
+                </div>
+                <span className="text-[11.5px] text-[var(--text-muted)]">
+                  点击即开离线隔离沙箱预览，支持查看源码与一键复刻
+                </span>
+              </div>
+
+              {showcaseLoading && showcaseItems.length === 0 ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {[1, 2, 3].map((i) => (
+                    <div
+                      key={i}
+                      className="h-32 animate-pulse rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {showcaseItems.map((item) => (
+                    <a
+                      key={item.slug}
+                      href={`/s/${encodeURIComponent(item.slug)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="group flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] transition-all"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {item.featured && (
+                              <span className="shrink-0 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-[var(--accent-focus)]">
+                                精选
+                              </span>
+                            )}
+                            {item.authorName && (
+                              <span className="truncate text-[11px] text-[var(--text-muted)]">
+                                {item.authorName}
+                              </span>
+                            )}
+                          </div>
+                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
+                        </div>
+
+                        <h3 className="truncate text-[13.5px] font-semibold text-[var(--text-primary)] leading-snug">
+                          {item.title}
+                        </h3>
+                        <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] line-clamp-2">
+                          {item.description || '由 SnapBuild 生成的在线可交互作品，支持沙箱体验与复刻。'}
+                        </p>
+                      </div>
+
+                      <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                        <StackBadge
+                          frontendStack={item.frontendStack}
+                          backendStack={item.backendStack}
+                          compact
+                        />
+                        <div className="flex shrink-0 items-center gap-2.5 font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
+                          <span className="inline-flex items-center gap-1" title="浏览次数">
+                            <Eye className="h-3 w-3" />
+                            <span>{item.viewCount}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1" title="复刻次数">
+                            <GitFork className="h-3 w-3" />
+                            <span>{item.forkCount}</span>
+                          </span>
+                        </div>
+                      </div>
+                    </a>
+                  ))}
+                </div>
+              )}
+            </section>
+          )
         )}
       </div>
     </div>

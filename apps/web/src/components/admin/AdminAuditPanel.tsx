@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   Cpu,
+  KeyRound,
   Loader2,
   RefreshCw,
   ScrollText,
@@ -117,6 +118,23 @@ function ActorTypeBadge({ actorType }: { actorType: AdminAuditLogItem['actorType
   );
 }
 
+function computeCacheHitPct(cachedTokens: number, inputTokens: number): number | null {
+  if (cachedTokens <= 0 || inputTokens <= 0) return null;
+  return Math.min(100, Math.round((cachedTokens / inputTokens) * 1000) / 10);
+}
+
+function ByokBadge() {
+  return (
+    <span
+      title="本次运行使用用户个人加密 BYOK Key，不扣减站点每日额度"
+      className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-[var(--accent-focus)]"
+    >
+      <KeyRound className="h-2.5 w-2.5" />
+      <span>自带 Key</span>
+    </span>
+  );
+}
+
 function summarizeDetailJson(detail: Record<string, unknown>): string {
   const keys = Object.keys(detail || {});
   if (keys.length === 0) return '{}';
@@ -175,6 +193,8 @@ function RunReplayDrawer({ run, onClose, onUnauthorized }: RunReplayDrawerProps)
 
   const activeRun = detail?.run;
   const steps = detail?.steps ?? [];
+  const drawerCachedTokens = run.cachedInputTokens ?? 0;
+  const drawerCacheHitPct = computeCacheHitPct(drawerCachedTokens, run.inputTokens);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[1px]">
@@ -221,7 +241,10 @@ function RunReplayDrawer({ run, onClose, onUnauthorized }: RunReplayDrawerProps)
             </div>
 
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
-              <div className="text-[10.5px] text-[var(--text-muted)]">模型</div>
+              <div className="flex items-center justify-between gap-1 text-[10.5px] text-[var(--text-muted)]">
+                <span>模型</span>
+                {run.isByok && <ByokBadge />}
+              </div>
               <div className="mt-1 truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                 {run.modelName || run.providerId}
               </div>
@@ -240,6 +263,12 @@ function RunReplayDrawer({ run, onClose, onUnauthorized }: RunReplayDrawerProps)
               <div className="mt-1 font-mono tabular-nums text-[11.5px] font-medium text-[var(--text-primary)]">
                 {run.inputTokens.toLocaleString()} / {run.outputTokens.toLocaleString()}
               </div>
+              {drawerCachedTokens > 0 && (
+                <div className="mt-0.5 font-mono tabular-nums text-[10.5px] text-[var(--status-success)]">
+                  缓存 {drawerCachedTokens.toLocaleString()}
+                  {drawerCacheHitPct !== null ? ` (${drawerCacheHitPct}%)` : ''}
+                </div>
+              )}
             </div>
           </div>
 
@@ -502,7 +531,7 @@ export function AdminAuditPanel({ onUnauthorized }: AdminAuditPanelProps) {
                     <th className="px-3 py-2.5">模型</th>
                     <th className="px-3 py-2.5">状态</th>
                     <th className="px-3 py-2.5 text-right">步数 / 工具</th>
-                    <th className="px-3 py-2.5 text-right">Token (入/出)</th>
+                    <th className="px-3 py-2.5 text-right">Token (入/出 · 缓存)</th>
                     <th className="px-3 py-2.5 text-right">耗时</th>
                     <th className="px-4 py-2.5 text-right">时间</th>
                   </tr>
@@ -524,77 +553,99 @@ export function AdminAuditPanel({ onUnauthorized }: AdminAuditPanelProps) {
                       </td>
                     </tr>
                   ) : (
-                    runs.map((run) => (
-                      <tr
-                        key={run.id}
-                        onClick={() => setSelectedRun(run)}
-                        title="点击查看完整工具调用与审批步骤回放"
-                        className="cursor-pointer hover:bg-[var(--bg-hover)]/55 transition-colors"
-                      >
-                        <td className="max-w-[240px] px-4 py-3">
-                          <div className="truncate font-medium text-[var(--text-primary)]">
-                            {run.sessionTitle || '未命名会话'}
-                          </div>
-                          <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                            {truncateHash(run.id, 10, 6)}
-                          </div>
-                        </td>
-
-                        <td className="px-3 py-3 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                            {run.mode === 'agent' ? (
-                              <Bot className="h-3 w-3 text-[var(--accent-focus)]" />
-                            ) : (
-                              <Zap className="h-3 w-3 text-[var(--status-warning)]" />
-                            )}
-                            <span>{run.mode === 'agent' ? 'Agent' : '快速'}</span>
-                          </span>
-                        </td>
-
-                        <td className="max-w-[180px] px-3 py-3">
-                          <div className="flex items-center gap-1 truncate font-mono text-[11.5px] text-[var(--text-primary)]">
-                            <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                            <span className="truncate">{run.modelName || run.providerId}</span>
-                          </div>
-                          {run.modelName && (
-                            <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                              {run.providerId}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="max-w-[200px] px-3 py-3">
-                          <RunStatusBadge status={run.status} />
-                          {run.errorMessage && (
-                            <div
-                              title={run.errorMessage}
-                              className="mt-1 truncate text-[11px] text-[var(--status-danger)]"
-                            >
-                              {run.errorMessage}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
-                          {run.stepCount} / {run.toolCallCount}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
-                          {run.inputTokens.toLocaleString()} / {run.outputTokens.toLocaleString()}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
-                          {formatDurationMs(run.durationMs)}
-                        </td>
-
-                        <td
-                          className="px-4 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-muted)] whitespace-nowrap"
-                          title={formatDateTime(run.createdAt)}
+                    runs.map((run) => {
+                      const cachedTokens = run.cachedInputTokens ?? 0;
+                      const cacheHitPct = computeCacheHitPct(cachedTokens, run.inputTokens);
+                      return (
+                        <tr
+                          key={run.id}
+                          onClick={() => setSelectedRun(run)}
+                          title="点击查看完整工具调用与审批步骤回放"
+                          className="cursor-pointer hover:bg-[var(--bg-hover)]/55 transition-colors"
                         >
-                          {formatShortDateTime(run.createdAt)}
-                        </td>
-                      </tr>
-                    ))
+                          <td className="max-w-[240px] px-4 py-3">
+                            <div className="truncate font-medium text-[var(--text-primary)]">
+                              {run.sessionTitle || '未命名会话'}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                              {truncateHash(run.id, 10, 6)}
+                            </div>
+                          </td>
+
+                          <td className="px-3 py-3 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {run.mode === 'agent' ? (
+                                <Bot className="h-3 w-3 text-[var(--accent-focus)]" />
+                              ) : (
+                                <Zap className="h-3 w-3 text-[var(--status-warning)]" />
+                              )}
+                              <span>{run.mode === 'agent' ? 'Agent' : '快速'}</span>
+                            </span>
+                          </td>
+
+                          <td className="max-w-[200px] px-3 py-3">
+                            <div className="flex items-center gap-1 truncate font-mono text-[11.5px] text-[var(--text-primary)]">
+                              <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                              <span className="truncate">{run.modelName || run.providerId}</span>
+                            </div>
+                            {(run.modelName || run.isByok) && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                                {run.modelName && (
+                                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                    {run.providerId}
+                                  </span>
+                                )}
+                                {run.isByok && <ByokBadge />}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="max-w-[200px] px-3 py-3">
+                            <RunStatusBadge status={run.status} />
+                            {run.errorMessage && (
+                              <div
+                                title={run.errorMessage}
+                                className="mt-1 truncate text-[11px] text-[var(--status-danger)]"
+                              >
+                                {run.errorMessage}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
+                            {run.stepCount} / {run.toolCallCount}
+                          </td>
+
+                          <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
+                            <div>
+                              {run.inputTokens.toLocaleString()} / {run.outputTokens.toLocaleString()}
+                            </div>
+                            {cachedTokens > 0 && (
+                              <div className="mt-1 flex items-center justify-end">
+                                <span
+                                  title={`Prompt Caching 命中 ${cachedTokens.toLocaleString()} 输入 Token${cacheHitPct !== null ? `（占输入 Token 的 ${cacheHitPct}%）` : ''}`}
+                                  className="inline-flex items-center gap-1 rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--status-success)]"
+                                >
+                                  <span>缓存 {cachedTokens.toLocaleString()}</span>
+                                  {cacheHitPct !== null && <span>{cacheHitPct}%</span>}
+                                </span>
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-secondary)] whitespace-nowrap">
+                            {formatDurationMs(run.durationMs)}
+                          </td>
+
+                          <td
+                            className="px-4 py-3 text-right font-mono tabular-nums text-[11.5px] text-[var(--text-muted)] whitespace-nowrap"
+                            title={formatDateTime(run.createdAt)}
+                          >
+                            {formatShortDateTime(run.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

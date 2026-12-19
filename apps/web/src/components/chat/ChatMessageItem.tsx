@@ -261,6 +261,66 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
     !resultVersion &&
     completedChangeItems.length === 0;
 
+  const resolvedInputTokens = savedRun?.inputTokens || message.tokenUsage?.inputTokens || 0;
+  const resolvedOutputTokens = savedRun?.outputTokens || message.tokenUsage?.outputTokens || 0;
+  const resolvedCachedInputTokens =
+    savedRun?.cachedInputTokens || message.tokenUsage?.cachedInputTokens || 0;
+  const resolvedIsByok = Boolean(savedRun?.isByok);
+
+  const fastMetricsSummary = useMemo(() => {
+    if (isCurrentStreaming || useAgentTimeline || message.status !== 'completed') return null;
+    const totalTokens = resolvedInputTokens + resolvedOutputTokens;
+    const durationMs = savedRun?.durationMs ?? 0;
+    const durationText =
+      durationMs > 0
+        ? durationMs < 1000
+          ? `${Math.round(durationMs)}ms`
+          : `${(durationMs / 1000).toFixed(1)}s`
+        : '';
+    const tokenText =
+      totalTokens > 0
+        ? totalTokens >= 1_000_000
+          ? `${(totalTokens / 1_000_000).toFixed(1)}M tok`
+          : totalTokens >= 1000
+            ? `${(totalTokens / 1000).toFixed(1)}k tok`
+            : `${Math.round(totalTokens)} tok`
+        : '';
+    const primaryLabel = [durationText, tokenText].filter(Boolean).join(' · ');
+    const cacheRate =
+      resolvedInputTokens > 0 && resolvedCachedInputTokens > 0
+        ? Math.min(100, Math.round((resolvedCachedInputTokens / resolvedInputTokens) * 100))
+        : 0;
+    const cacheBadge =
+      resolvedCachedInputTokens > 0
+        ? cacheRate > 0
+          ? `缓存 ${cacheRate}%`
+          : `缓存 ${resolvedCachedInputTokens >= 1000 ? `${(resolvedCachedInputTokens / 1000).toFixed(1)}k` : resolvedCachedInputTokens}`
+        : '';
+    if (!primaryLabel && !cacheBadge && !resolvedIsByok) return null;
+    const lines: string[] = [];
+    if (resolvedInputTokens > 0 || resolvedOutputTokens > 0) {
+      lines.push(`输入：${resolvedInputTokens.toLocaleString()} tok`);
+      lines.push(`输出：${resolvedOutputTokens.toLocaleString()} tok`);
+    }
+    if (resolvedCachedInputTokens > 0) {
+      lines.push(
+        `缓存命中：${resolvedCachedInputTokens.toLocaleString()} tok${cacheRate > 0 ? ` (${cacheRate}%)` : ''}`,
+      );
+    }
+    if (durationText) lines.push(`耗时：${durationText}`);
+    if (resolvedIsByok) lines.push('密钥来源：个人自带 Key (BYOK)');
+    return { primaryLabel, cacheBadge, tooltip: lines.join('\n') };
+  }, [
+    isCurrentStreaming,
+    useAgentTimeline,
+    message.status,
+    savedRun?.durationMs,
+    resolvedInputTokens,
+    resolvedOutputTokens,
+    resolvedCachedInputTokens,
+    resolvedIsByok,
+  ]);
+
   const handleRetryGenerateCode = () => {
     if (isGenerating) return;
     const retryPrompt =
@@ -298,9 +358,39 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
             </span>
           )}
         </div>
-        <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
-          {formatClockTime(message.createdAt)}
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {fastMetricsSummary && (
+            <>
+              {resolvedIsByok && (
+                <span
+                  title="本次生成使用个人自带 Key，不消耗站点额度"
+                  className="inline-flex items-center rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono text-[9.5px] font-medium leading-none text-[var(--status-success)]"
+                >
+                  BYOK
+                </span>
+              )}
+              {fastMetricsSummary.primaryLabel && (
+                <span
+                  title={fastMetricsSummary.tooltip || undefined}
+                  className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]"
+                >
+                  {fastMetricsSummary.primaryLabel}
+                </span>
+              )}
+              {fastMetricsSummary.cacheBadge && (
+                <span
+                  title={fastMetricsSummary.tooltip || undefined}
+                  className="inline-flex items-center rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--status-success)]"
+                >
+                  {fastMetricsSummary.cacheBadge}
+                </span>
+              )}
+            </>
+          )}
+          <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+            {formatClockTime(message.createdAt)}
+          </span>
+        </div>
       </div>
 
       <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-[13.5px]">
@@ -318,6 +408,10 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
             elapsedSec={elapsedSec}
             runDurationMs={savedRun?.durationMs}
             runStatus={savedRun?.status}
+            inputTokens={resolvedInputTokens}
+            outputTokens={resolvedOutputTokens}
+            cachedInputTokens={resolvedCachedInputTokens}
+            isByok={resolvedIsByok}
             versionNumber={resultVersion?.versionNumber}
             isNoCodeCompleted={isNoCodeCompleted}
             onSelectFile={handleSelectFile}

@@ -51,6 +51,8 @@ export interface VersionFile {
 export interface TokenUsage {
   inputTokens?: number;
   outputTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
 }
 
 export interface Message {

@@ -4,6 +4,7 @@ import { AppError } from '../utils/httpError.js';
 
 export interface ValidateUrlOptions {
   allowLoopback: boolean;
+  strictNoLoopback?: boolean;
 }
 
 export interface SafeFetchTextOptions {
@@ -158,19 +159,26 @@ export async function validateExternalUrl(
     throw new AppError(400, 'URL_PROTOCOL_FORBIDDEN', '仅允许 http:// 或 https:// 协议地址');
   }
 
-  const allowLoopback =
-    options.allowLoopback || process.env.SNAPBUILD_ALLOW_LOCAL_PLUGIN_URL === 'true';
+  const allowLoopback = options.strictNoLoopback
+    ? false
+    : options.allowLoopback || process.env.SNAPBUILD_ALLOW_LOCAL_PLUGIN_URL === 'true';
 
   const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!hostname) {
     throw new AppError(400, 'INVALID_URL', 'URL 缺少有效主机名');
   }
 
-  if (!allowLoopback && (hostname === 'localhost' || hostname.endsWith('.localhost'))) {
+  const normalizedHost = hostname.replace(/\.+$/, '');
+  if (
+    !allowLoopback &&
+    (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost'))
+  ) {
     throw new AppError(
       400,
       'URL_BLOCKED',
-      '安全策略禁止访问本机回环地址（localhost），如需本地联调请配置 SNAPBUILD_ALLOW_LOCAL_PLUGIN_URL=true',
+      options.strictNoLoopback
+        ? '安全策略禁止访问本机回环地址（localhost）'
+        : '安全策略禁止访问本机回环地址（localhost），如需本地联调请配置 SNAPBUILD_ALLOW_LOCAL_PLUGIN_URL=true',
     );
   }
 

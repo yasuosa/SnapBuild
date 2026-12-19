@@ -43,6 +43,7 @@ import {
   getGenerationRun,
   getShareRecordById,
   getUserById,
+  getUserQuotaOverride,
   listAdminRunsPaginated,
   listAdminSharesPaginated,
   listAdminUsersPaginated,
@@ -52,6 +53,7 @@ import {
   listMcpServerRecords,
   softDeleteShare,
   toAdminShareItem,
+  upsertUserQuotaOverride,
 } from '../db/repositories.js';
 import { mcpManager } from '../mcp/mcpManager.js';
 import { pluginWorkerRunner } from '../plugins/pluginWorkerRunner.js';
@@ -78,7 +80,9 @@ import {
 } from './oauthService.js';
 import { siteConfigService, type SiteOpsConfigPatch } from './siteConfigService.js';
 
-export const BACKUP_FILENAME_RE = /^snapbuild-\d{8}-\d{6}-[a-z0-9]{4}\.db$/;
+export const MANUAL_BACKUP_FILENAME_RE = /^snapbuild-\d{8}-\d{6}-[a-z0-9]{4}\.db$/;
+export const AUTO_BACKUP_FILENAME_RE = /^auto-snapbuild-\d{8}-\d{6}-[a-z0-9]{4}\.db$/;
+export const BACKUP_FILENAME_RE = /^(?:auto-)?snapbuild-\d{8}-\d{6}-[a-z0-9]{4}\.db$/;
 const BACKUP_SUFFIX_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const MAX_RETAINED_BACKUPS = 10;
 
@@ -131,14 +135,14 @@ function generateBackupRandomSuffix(length = 4): string {
   return out;
 }
 
-function generateBackupFilename(now = new Date()): string {
+function generateBackupFilename(prefix: 'auto-' | '' = '', now = new Date()): string {
   const yyyy = String(now.getFullYear());
   const mm = String(now.getMonth() + 1).padStart(2, '0');
   const dd = String(now.getDate()).padStart(2, '0');
   const hh = String(now.getHours()).padStart(2, '0');
   const mi = String(now.getMinutes()).padStart(2, '0');
   const ss = String(now.getSeconds()).padStart(2, '0');
-  return `snapbuild-${yyyy}${mm}${dd}-${hh}${mi}${ss}-${generateBackupRandomSuffix(4)}.db`;
+  return `${prefix}snapbuild-${yyyy}${mm}${dd}-${hh}${mi}${ss}-${generateBackupRandomSuffix(4)}.db`;
 }
 
 export function listAdminBackups(): AdminBackupItem[] {
@@ -492,21 +496,33 @@ export async function updateAdminSettings(
 }
 
 /**
- * 使用 SQLite 原生非事务 `VACUUM INTO` 执行在线一致性热备份，滚动保留最新 10 份。
+ * 使用 SQLite 原生非事务 `VACUUM INTO` 执行在线一致性热备份，
+ * 手动备份与自动备份（auto- 前缀）各自独立滚动清理，互不误删。
  */
-export function createAdminHotBackup(
+export function createDatabaseBackup(
   db: DatabaseSync,
-  params: {
-    actorId: string;
-    ipHash: string;
-  },
+  options: {
+    prefix?: 'auto-' | '';
+    retentionCount?: number;
+    actorType?: 'admin' | 'system';
+    actorId?: string;
+    ipHash?: string;
+  } = {},
 ): AdminCreateBackupResponse {
+  const prefix = options.prefix ?? '';
+  const retentionCount = Math.max(
+    1,
+    Math.floor(options.retentionCount ?? MAX_RETAINED_BACKUPS),
+  );
+  const actorType = options.actorType ?? (prefix === 'auto-' ? 'system' : 'admin');
+  const actorId = options.actorId ?? (prefix === 'auto-' ? 'ops-scheduler' : 'admin');
+  const ipHash = options.ipHash ?? '';
   const backupsDir = getBackupsDir();
 
-  let filename = generateBackupFilename();
+  let filename = generateBackupFilename(prefix);
   let targetPath = path.join(backupsDir, filename);
   for (let i = 0; i < 8 && fs.existsSync(targetPath); i++) {
-    filename = generateBackupFilename();
+    filename = generateBackupFilename(prefix);
     targetPath = path.join(backupsDir, filename);
   }
 
@@ -539,9 +555,10 @@ export function createAdminHotBackup(
     createdAt: Math.round(stat.mtimeMs),
   };
 
-  // 滚动清理超出 10 份的旧备份文件
-  const allBackups = listAdminBackups();
-  const stale = allBackups.slice(MAX_RETAINED_BACKUPS);
+  // 仅清理同类型（手动 / 自动）超出保留份数的旧备份，绝不删除管理员手动备份
+  const matchRe = prefix === 'auto-' ? AUTO_BACKUP_FILENAME_RE : MANUAL_BACKUP_FILENAME_RE;
+  const sameKindBackups = listAdminBackups().filter((item) => matchRe.test(item.filename));
+  const stale = sameKindBackups.slice(retentionCount);
   for (const oldItem of stale) {
     const oldPath = path.join(backupsDir, oldItem.filename);
     if (isPathInsideDir(oldPath, backupsDir)) {
@@ -555,22 +572,43 @@ export function createAdminHotBackup(
 
   const retained = listAdminBackups();
   createAuditLog(db, {
-    actorType: 'admin',
-    actorId: params.actorId,
-    action: 'admin.ops.backup',
+    actorType,
+    actorId,
+    action: prefix === 'auto-' ? 'system.ops.auto_backup' : 'admin.ops.backup',
     targetType: 'backup',
     targetId: backup.filename,
     detail: {
       sizeBytes: backup.sizeBytes,
+      auto: prefix === 'auto-',
+      retentionCount,
       retainedCount: retained.length,
     },
-    ipHash: params.ipHash,
+    ipHash,
   });
 
   return {
     backup,
     backups: retained,
   };
+}
+
+/**
+ * 管理员手动触发 SQLite 在线一致性热备份，滚动保留最新 10 份手动备份。
+ */
+export function createAdminHotBackup(
+  db: DatabaseSync,
+  params: {
+    actorId: string;
+    ipHash: string;
+  },
+): AdminCreateBackupResponse {
+  return createDatabaseBackup(db, {
+    prefix: '',
+    retentionCount: MAX_RETAINED_BACKUPS,
+    actorType: 'admin',
+    actorId: params.actorId,
+    ipHash: params.ipHash,
+  });
 }
 
 export function readAdminBackupForDownload(
@@ -644,10 +682,23 @@ export function updateAdminUser(
     ipHash: string;
   },
 ): AdminUpdateUserResponse {
+  const beforeQuota = getUserQuotaOverride(db, params.userId);
   const result = adminUpdateUserAtomic(db, params.userId, params.input);
   if (!result) {
     throw new AppError(404, 'USER_NOT_FOUND', '用户不存在');
   }
+
+  if (
+    params.input.dailyRunLimitOverride !== undefined ||
+    params.input.dailyTokenLimitOverride !== undefined
+  ) {
+    upsertUserQuotaOverride(db, {
+      userId: params.userId,
+      dailyRunLimit: params.input.dailyRunLimitOverride,
+      dailyTokenLimit: params.input.dailyTokenLimitOverride,
+    });
+  }
+  const afterQuota = getUserQuotaOverride(db, params.userId);
 
   if (result.after.status === 'banned') {
     registerBannedTokenNotices(
@@ -671,12 +722,16 @@ export function updateAdminUser(
         banReason: result.before.banReason,
         role: result.before.role,
         emailVerified: result.before.emailVerified,
+        dailyRunLimitOverride: beforeQuota?.dailyRunLimit ?? null,
+        dailyTokenLimitOverride: beforeQuota?.dailyTokenLimit ?? null,
       },
       after: {
         status: result.after.status,
         banReason: result.after.banReason,
         role: result.after.role,
         emailVerified: result.after.emailVerified,
+        dailyRunLimitOverride: afterQuota?.dailyRunLimit ?? null,
+        dailyTokenLimitOverride: afterQuota?.dailyTokenLimit ?? null,
       },
       revokedSessions: result.revokedSessions,
     },

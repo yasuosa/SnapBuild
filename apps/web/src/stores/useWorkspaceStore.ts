@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  ActiveRunSnapshot,
   AgentMode,
   ApprovalDecision,
   BackendStack,
@@ -20,10 +21,11 @@ import type {
   SharedArtifact,
   SkillItem,
   SubmitApprovalRequest,
+  TokenUsage,
   Version,
   VersionFile,
 } from '@snapbuild/shared';
-import { api, ApiClientError, streamGenerate } from '../lib/api';
+import { api, ApiClientError, streamGenerate, streamRunReconnect } from '../lib/api';
 import {
   buildSkippedNotice,
   classifyAttachmentFile,
@@ -34,7 +36,7 @@ import {
   type SkippedAttachmentItem,
 } from '../lib/attachmentFiles';
 import { computeLineStats, type FileDiffSummary } from '../lib/fileDiff';
-import { useAuthStore } from './useAuthStore';
+import { isAuthBlockingError, savePendingAction, useAuthStore } from './useAuthStore';
 import { toast } from './useToastStore';
 
 export type RightTab = 'preview' | 'code' | 'diff';
@@ -137,8 +139,11 @@ interface WorkspaceState {
   providers: ProviderSettingsItem[];
   activeProviderId: string;
   providersLoading: boolean;
+  canEditGlobal: boolean;
+  allowUserByok: boolean;
   settingsOpen: boolean;
   settingsTargetProviderId: string | null;
+  settingsInitialTab: 'byok' | 'global' | null;
 
   // M2.1: Agent 模式与 Skill 技能状态
   agentMode: AgentMode;
@@ -160,7 +165,7 @@ interface WorkspaceState {
   installedPlugins: InstalledPluginItem[];
   customTemplates: CustomTemplateItem[];
 
-  // M2.1: Agent 工具轨迹状态（历史持久化 + 实时流）
+  // M2.1 + M4.1: Agent 工具轨迹与运行态（历史持久化 + 实时流 + 续传/取消）
   runsByMessageId: Record<string, GenerationRun>;
   liveTraceSteps: GenerationStep[];
   liveRunningCallIds: Record<string, boolean>;
@@ -168,7 +173,10 @@ interface WorkspaceState {
   liveMaxSteps: number;
   liveActiveSkills: string[];
   liveRunId: string | null;
+  activeRunId: string | null;
   liveRunMode: AgentMode;
+  lastRunDurationMs: number | null;
+  lastRunIsByok: boolean;
 
   // M2.1: 当前会话分享状态
   sessionShares: SharedArtifact[];
@@ -215,6 +223,7 @@ interface WorkspaceState {
   // Actions
   bootstrap: () => Promise<void>;
   resetWorkspaceForAuthChange: () => void;
+  abortLocalGenerationForAuth: () => void;
   refreshSessions: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   refreshSkills: () => Promise<void>;
@@ -228,7 +237,8 @@ interface WorkspaceState {
   openMarketplace: (tab?: MarketplaceTab) => void;
   closeMarketplace: () => void;
   setMarketplaceOpen: (open: boolean, tab?: MarketplaceTab) => void;
-  openModelSettings: (providerId?: string) => void;
+  openModelSettings: (providerId?: string, tab?: 'byok' | 'global') => void;
+  openByokSettings: () => void;
   respondToApproval: (
     decision: SubmitApprovalRequest['decision'],
     reason?: string,
@@ -239,9 +249,11 @@ interface WorkspaceState {
   toggleSkillSlug: (slug: string) => void;
   addSkillSlug: (slug: string) => boolean;
   removeSkillSlug: (slug: string) => void;
+  setSelectedSkillSlugs: (slugs: string[]) => void;
   clearSelectedSkills: () => void;
   setSkillPinScope: (scope: SkillPinScope) => void;
   ensureRunSteps: (messageId: string, runId: string) => Promise<void>;
+  reattachActiveRun: (sessionId: string, snapshot: ActiveRunSnapshot) => Promise<void>;
 
   refreshCurrentSessionShares: (sessionId?: string) => Promise<void>;
   setSharePopoverOpen: (open: boolean) => void;
@@ -298,7 +310,7 @@ interface WorkspaceState {
   confirmRestoreVersion: (versionId: string) => Promise<void>;
 
   sendPrompt: (prompt: string, options?: SendPromptOptions) => Promise<void>;
-  stopGeneration: (silent?: boolean) => void;
+  stopGeneration: (silent?: boolean, options?: { cancelServer?: boolean }) => void;
   saveManualEdit: (
     files: Array<{ path: string; content: string }>,
     summary?: string,
@@ -441,6 +453,883 @@ function formatApprovalDecisionSummary(decision: ApprovalDecision, reason?: stri
   return reason?.trim() ? `${base}：${reason.trim()}` : base;
 }
 
+const QUOTA_EXCEEDED_CODES = new Set([
+  'DAILY_RUN_QUOTA_EXCEEDED',
+  'DAILY_TOKEN_QUOTA_EXCEEDED',
+]);
+
+function isServerRunId(runId: string | null | undefined): runId is string {
+  return Boolean(runId && !runId.startsWith('run-local-') && !runId.startsWith('run-aborted-'));
+}
+
+function handleQuotaOrTrialError(
+  code: string | undefined,
+  message: string,
+  openByok: () => void,
+): boolean {
+  if (!code) return false;
+  if (QUOTA_EXCEEDED_CODES.has(code)) {
+    const authState = useAuthStore.getState();
+    const allowByok =
+      useWorkspaceStore.getState().allowUserByok !== false &&
+      authState.quota?.allowUserByok !== false;
+    const title =
+      code === 'DAILY_TOKEN_QUOTA_EXCEEDED'
+        ? '今日站点 Token 额度已用完'
+        : '今日站点生成次数已用完';
+    const desc =
+      authState.authenticated && allowByok
+        ? '你可以配置个人 API Key (BYOK) 继续不限次生成，明日零点站点额度将自动重置。'
+        : message || '今日站点托管额度已达上限，请明日再试。';
+    toast.warning(
+      title,
+      desc,
+      authState.authenticated && allowByok
+        ? {
+            label: '配置个人 Key',
+            onClick: openByok,
+          }
+        : undefined,
+    );
+    void authState.refreshQuota();
+    return true;
+  }
+  if (code === 'GUEST_TRIAL_EXCEEDED' || code === 'GUEST_QUOTA_EXCEEDED') {
+    const authState = useAuthStore.getState();
+    toast.warning('游客免费试玩次数已用完', '登录账号即可解锁每日免费生成额度与云端历史记录');
+    authState.openAuthModal('login', '游客试玩次数已用完，登录后即可继续生成');
+    void authState.fetchMe();
+    return true;
+  }
+  return false;
+}
+
+interface RunStreamMeta {
+  runId: string;
+  mode: AgentMode;
+  providerId: string;
+  modelName: string;
+  activeSkills: string[];
+  stepCount: number;
+  toolCallCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  isByok: boolean;
+  durationMs: number | null;
+  startedAt: number;
+}
+
+type WorkspaceSetFn = (
+  partial:
+    | Partial<WorkspaceState>
+    | ((state: WorkspaceState) => Partial<WorkspaceState>),
+) => void;
+type WorkspaceGetFn = () => WorkspaceState;
+
+function createRunStreamProcessor(params: {
+  sessionId: string;
+  initialAssistantMsgId: string;
+  baseVersionId: string | null;
+  abortController: AbortController;
+  runMeta: RunStreamMeta;
+  set: WorkspaceSetFn;
+  get: WorkspaceGetFn;
+  syncSessionTitleOnStart?: boolean;
+  pendingAuthGenerate?: {
+    prompt: string;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    mode: AgentMode;
+    skillSlugs?: string[];
+    sessionId: string;
+    baseVersionId: string | null;
+  };
+}) {
+  const {
+    sessionId,
+    baseVersionId,
+    abortController,
+    runMeta,
+    set,
+    get,
+    syncSessionTitleOnStart = true,
+    pendingAuthGenerate,
+  } = params;
+
+  let assistantMsgId = params.initialAssistantMsgId;
+  let createdVersionId: string | null = null;
+  let receivedTerminalEvent = false;
+  let receivedRunStarted = false;
+
+  const isStillActiveRun = () =>
+    !abortController.signal.aborted &&
+    get().currentSession?.id === sessionId &&
+    get().abortController === abortController;
+
+  const buildFinalizedRun = (
+    state: WorkspaceState,
+    status: GenerationRunStatus,
+    finalVersionId: string | null,
+    errorCode: string | null = null,
+    errorMessage: string | null = null,
+  ): GenerationRun | null => {
+    const steps = state.liveTraceSteps.map((step) => ({
+      ...step,
+      durationMs: Math.max(0, step.durationMs),
+    }));
+    const hasMetrics =
+      runMeta.inputTokens > 0 ||
+      runMeta.outputTokens > 0 ||
+      runMeta.cachedInputTokens > 0 ||
+      runMeta.isByok ||
+      (runMeta.durationMs !== null && runMeta.durationMs > 0);
+    if (
+      steps.length === 0 &&
+      runMeta.mode !== 'agent' &&
+      runMeta.activeSkills.length === 0 &&
+      !hasMetrics
+    ) {
+      return null;
+    }
+    const finishedAt = Date.now();
+    const resolvedDuration =
+      runMeta.durationMs !== null && runMeta.durationMs > 0
+        ? runMeta.durationMs
+        : Math.max(0, finishedAt - runMeta.startedAt);
+    return {
+      id: state.activeRunId || state.liveRunId || runMeta.runId,
+      sessionId,
+      messageId: assistantMsgId,
+      baseVersionId,
+      resultVersionId: finalVersionId,
+      mode: state.liveRunMode || runMeta.mode,
+      providerId: runMeta.providerId,
+      modelName: runMeta.modelName,
+      activeSkills:
+        state.liveActiveSkills.length > 0 ? state.liveActiveSkills : runMeta.activeSkills,
+      status,
+      stepCount: Math.max(runMeta.stepCount, state.liveStepIndex, steps.length > 0 ? 1 : 0),
+      toolCallCount: Math.max(
+        runMeta.toolCallCount,
+        steps.filter((s) => s.kind === 'tool_call').length,
+      ),
+      inputTokens: runMeta.inputTokens,
+      outputTokens: runMeta.outputTokens,
+      ...(runMeta.cachedInputTokens > 0 ? { cachedInputTokens: runMeta.cachedInputTokens } : {}),
+      ...(runMeta.isByok ? { isByok: true } : {}),
+      durationMs: resolvedDuration,
+      errorCode,
+      errorMessage,
+      createdAt: runMeta.startedAt,
+      finishedAt,
+      steps,
+    };
+  };
+
+  const handleEvent = (evt: GenerateSSEEvent) => {
+    if (!isStillActiveRun()) return;
+    switch (evt.event) {
+      case 'run_started': {
+        receivedRunStarted = true;
+        const nextId = evt.data.messageId || assistantMsgId;
+        if (evt.data.runId) runMeta.runId = evt.data.runId;
+        if (evt.data.mode) runMeta.mode = evt.data.mode;
+        if (evt.data.providerId) runMeta.providerId = evt.data.providerId;
+        if (evt.data.model) runMeta.modelName = evt.data.model;
+        if (evt.data.activeSkills) runMeta.activeSkills = [...evt.data.activeSkills];
+        if (evt.data.isByok !== undefined) runMeta.isByok = Boolean(evt.data.isByok);
+
+        set((state) => {
+          const nextReasoningMap = { ...state.reasoningByMessage };
+          if (nextId !== assistantMsgId && nextReasoningMap[assistantMsgId]) {
+            nextReasoningMap[nextId] = nextReasoningMap[assistantMsgId];
+            delete nextReasoningMap[assistantMsgId];
+          }
+          const nextRunsMap = { ...state.runsByMessageId };
+          if (nextId !== assistantMsgId && nextRunsMap[assistantMsgId]) {
+            nextRunsMap[nextId] = { ...nextRunsMap[assistantMsgId], messageId: nextId };
+            delete nextRunsMap[assistantMsgId];
+          }
+          const resolvedRunId = evt.data.runId ?? state.activeRunId ?? state.liveRunId;
+          return {
+            streamingMessageId: nextId,
+            reasoningByMessage: nextReasoningMap,
+            runsByMessageId: nextRunsMap,
+            liveRunId: resolvedRunId,
+            activeRunId: resolvedRunId,
+            liveRunMode: evt.data.mode ?? state.liveRunMode,
+            liveActiveSkills: evt.data.activeSkills ?? state.liveActiveSkills,
+            messages: state.messages.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, id: nextId, runId: evt.data.runId ?? m.runId }
+                : m,
+            ),
+          };
+        });
+        assistantMsgId = nextId;
+
+        if (syncSessionTitleOnStart) {
+          // 后端在 run_started 前已完成首轮自动命名，静默同步侧栏与顶栏标题
+          void api
+            .listSessions()
+            .then((res) => {
+              const sorted = [...res.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+              set((state) => {
+                const updatedCurrent = sorted.find((s) => s.id === state.currentSession?.id);
+                return {
+                  sessions: sorted,
+                  currentSession:
+                    state.currentSession && updatedCurrent
+                      ? {
+                          ...state.currentSession,
+                          title: updatedCurrent.title,
+                          updatedAt: updatedCurrent.updatedAt,
+                        }
+                      : state.currentSession,
+                };
+              });
+            })
+            .catch(() => {});
+        }
+        break;
+      }
+      case 'step_start': {
+        const { runId, stepIndex, maxSteps } = evt.data;
+        if (runId) runMeta.runId = runId;
+        runMeta.stepCount = Math.max(runMeta.stepCount, stepIndex);
+        set((state) => ({
+          liveRunId: runId || state.liveRunId,
+          activeRunId: runId || state.activeRunId,
+          liveStepIndex: stepIndex,
+          liveMaxSteps: maxSteps,
+        }));
+        break;
+      }
+      case 'tool_call': {
+        const { runId, stepIndex, callId, toolName, toolSource, argsPreview } = evt.data;
+        if (runId) runMeta.runId = runId;
+        const kind: GenerationStep['kind'] =
+          toolName === 'verify_build'
+            ? 'verify'
+            : FALLBACK_TOOL_NAMES.has(toolName)
+              ? 'fallback'
+              : 'tool_call';
+
+        let isNewCall = true;
+        set((state) => {
+          const existingIdx = callId
+            ? state.liveTraceSteps.findIndex((s) => s.callId === callId)
+            : -1;
+
+          const nextRunning = callId
+            ? { ...state.liveRunningCallIds, [callId]: true }
+            : state.liveRunningCallIds;
+
+          if (existingIdx !== -1) {
+            isNewCall = false;
+            const prev = state.liveTraceSteps[existingIdx];
+            const steps = [...state.liveTraceSteps];
+            steps[existingIdx] = {
+              ...prev,
+              kind,
+              toolName,
+              toolSource,
+              argsPreview: argsPreview ?? prev.argsPreview,
+            };
+            return {
+              liveRunId: runId || state.liveRunId,
+              activeRunId: runId || state.activeRunId,
+              liveTraceSteps: steps,
+              liveRunningCallIds: nextRunning,
+            };
+          }
+
+          const newStep: GenerationStep = {
+            id: `live-step-${callId || `${stepIndex}-${state.liveTraceSteps.length}`}`,
+            runId: runId || state.liveRunId || runMeta.runId,
+            stepIndex,
+            callId: callId || null,
+            kind,
+            toolName,
+            toolSource,
+            argsPreview: argsPreview ?? {},
+            resultSummary: '',
+            isError: false,
+            durationMs: 0,
+            createdAt: Date.now(),
+          };
+          return {
+            liveRunId: runId || state.liveRunId,
+            activeRunId: runId || state.activeRunId,
+            liveTraceSteps: [...state.liveTraceSteps, newStep],
+            liveRunningCallIds: nextRunning,
+          };
+        });
+        if (isNewCall) {
+          runMeta.toolCallCount += 1;
+        }
+        break;
+      }
+      case 'tool_result': {
+        const { runId, stepIndex, callId, toolName, ok, summary, durationMs } = evt.data;
+        set((state) => {
+          const steps = [...state.liveTraceSteps];
+          let matchedIdx = -1;
+          if (callId) {
+            for (let i = steps.length - 1; i >= 0; i--) {
+              if (steps[i].callId === callId) {
+                matchedIdx = i;
+                break;
+              }
+            }
+          }
+
+          let loadedSkillSlug: string | null = null;
+
+          if (matchedIdx !== -1) {
+            const target = steps[matchedIdx];
+            const preserveVerifySummary =
+              target.kind === 'verify' && Boolean(target.resultSummary);
+            steps[matchedIdx] = {
+              ...target,
+              isError: !ok,
+              durationMs: Math.max(0, durationMs),
+              resultSummary: preserveVerifySummary ? target.resultSummary : summary,
+            };
+            if (toolName === 'load_skill' && ok) {
+              loadedSkillSlug = extractSkillSlugFromArgs(target.argsPreview);
+            }
+          } else {
+            const kind: GenerationStep['kind'] =
+              toolName === 'verify_build'
+                ? 'verify'
+                : FALLBACK_TOOL_NAMES.has(toolName)
+                  ? 'fallback'
+                  : 'tool_call';
+            steps.push({
+              id: `live-result-${callId || `${stepIndex}-${steps.length}`}`,
+              runId: runId || state.liveRunId || runMeta.runId,
+              stepIndex,
+              callId: callId || null,
+              kind,
+              toolName,
+              toolSource: 'builtin',
+              argsPreview: {},
+              resultSummary: summary,
+              isError: !ok,
+              durationMs: Math.max(0, durationMs),
+              createdAt: Date.now(),
+            });
+          }
+
+          const nextRunning = { ...state.liveRunningCallIds };
+          if (callId) {
+            delete nextRunning[callId];
+          }
+
+          let nextActiveSkills = state.liveActiveSkills;
+          if (loadedSkillSlug && !nextActiveSkills.includes(loadedSkillSlug)) {
+            nextActiveSkills = [...nextActiveSkills, loadedSkillSlug];
+            if (!runMeta.activeSkills.includes(loadedSkillSlug)) {
+              runMeta.activeSkills.push(loadedSkillSlug);
+            }
+          }
+
+          return {
+            liveTraceSteps: steps,
+            liveRunningCallIds: nextRunning,
+            liveActiveSkills: nextActiveSkills,
+          };
+        });
+        break;
+      }
+      case 'approval_required': {
+        const approval = evt.data;
+        if (approval.runId) runMeta.runId = approval.runId;
+        const approvalCallKey = `approval:${approval.approvalId}`;
+        set((state) => {
+          const newStep: GenerationStep = {
+            id: `live-approval-${approval.approvalId}`,
+            runId: approval.runId || state.liveRunId || runMeta.runId,
+            stepIndex: approval.stepIndex,
+            callId: approvalCallKey,
+            kind: 'approval',
+            toolName: approval.toolName,
+            toolSource: approval.toolSource,
+            argsPreview: {
+              approvalId: approval.approvalId,
+              title: approval.title,
+              summary: approval.summary,
+              riskLevel: approval.riskLevel,
+              ...(approval.argsPreview ?? {}),
+            },
+            resultSummary: `等待确认：${approval.title || approval.summary || approval.toolName}`,
+            isError: false,
+            durationMs: 0,
+            createdAt: Date.now(),
+          };
+          return {
+            liveRunId: approval.runId || state.liveRunId,
+            activeRunId: approval.runId || state.activeRunId,
+            pendingApproval: approval,
+            submittingApprovalId: null,
+            liveTraceSteps: [...state.liveTraceSteps, newStep],
+            liveRunningCallIds: {
+              ...state.liveRunningCallIds,
+              [approvalCallKey]: true,
+            },
+          };
+        });
+        break;
+      }
+      case 'approval_resolved': {
+        const { approvalId, decision, reason } = evt.data;
+        const approvalCallKey = `approval:${approvalId}`;
+        const decisionText = formatApprovalDecisionSummary(decision, reason);
+        const isRejected =
+          decision === 'reject' || decision === 'timeout' || decision === 'aborted';
+        set((state) => {
+          const steps = [...state.liveTraceSteps];
+          let matchedIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i--) {
+            const s = steps[i];
+            if (
+              s.kind === 'approval' &&
+              (s.callId === approvalCallKey ||
+                s.id === `live-approval-${approvalId}` ||
+                s.argsPreview?.approvalId === approvalId)
+            ) {
+              matchedIdx = i;
+              break;
+            }
+          }
+          if (matchedIdx !== -1) {
+            const target = steps[matchedIdx];
+            steps[matchedIdx] = {
+              ...target,
+              argsPreview: {
+                ...target.argsPreview,
+                decision,
+                ...(reason ? { reason } : {}),
+              },
+              resultSummary: decisionText,
+              isError: isRejected,
+              durationMs:
+                target.durationMs > 0
+                  ? target.durationMs
+                  : Math.max(0, Date.now() - target.createdAt),
+            };
+          }
+          const nextRunning = { ...state.liveRunningCallIds };
+          delete nextRunning[approvalCallKey];
+          return {
+            pendingApproval:
+              state.pendingApproval?.approvalId === approvalId ? null : state.pendingApproval,
+            submittingApprovalId:
+              state.submittingApprovalId === approvalId ? null : state.submittingApprovalId,
+            liveTraceSteps: steps,
+            liveRunningCallIds: nextRunning,
+          };
+        });
+        break;
+      }
+      case 'verify_result': {
+        const { runId, stepIndex, ok, errorCount, errors, warnings } = evt.data;
+        const summary = formatVerifySummary({ ok, errorCount, errors, warnings });
+        const verifyPayload: Record<string, unknown> = {
+          ok,
+          errorCount,
+          ...(errors && errors.length > 0 ? { errors } : {}),
+          ...(warnings && warnings.length > 0 ? { warnings } : {}),
+        };
+
+        set((state) => {
+          const steps = [...state.liveTraceSteps];
+          // 优先匹配同一 stepIndex 内尚未补充详情的 verify_build 节点，避免重复展示两条校验行
+          let matchedIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i--) {
+            const s = steps[i];
+            if (
+              s.kind === 'verify' &&
+              s.stepIndex === stepIndex &&
+              !('errorCount' in s.argsPreview)
+            ) {
+              matchedIdx = i;
+              break;
+            }
+          }
+
+          if (matchedIdx !== -1) {
+            const existing = steps[matchedIdx];
+            steps[matchedIdx] = {
+              ...existing,
+              kind: 'verify',
+              argsPreview: { ...existing.argsPreview, ...verifyPayload },
+              resultSummary: summary,
+              isError: !ok,
+            };
+          } else {
+            steps.push({
+              id: `live-verify-${stepIndex}-${steps.length}`,
+              runId: runId || state.liveRunId || runMeta.runId,
+              stepIndex,
+              callId: null,
+              kind: 'verify',
+              toolName: 'verify_build',
+              toolSource: 'builtin',
+              argsPreview: verifyPayload,
+              resultSummary: summary,
+              isError: !ok,
+              durationMs: 0,
+              createdAt: Date.now(),
+            });
+          }
+
+          return { liveTraceSteps: steps };
+        });
+        break;
+      }
+      case 'step_end': {
+        const usage = evt.data.usage;
+        if (usage?.inputTokens) runMeta.inputTokens += usage.inputTokens;
+        if (usage?.outputTokens) runMeta.outputTokens += usage.outputTokens;
+        if (usage?.cachedInputTokens) runMeta.cachedInputTokens += usage.cachedInputTokens;
+        break;
+      }
+      case 'reasoning_delta': {
+        const delta = evt.data.delta;
+        set((state) => {
+          const nextReasoning = state.streamingReasoning + delta;
+          return {
+            streamingReasoning: nextReasoning,
+            reasoningByMessage: {
+              ...state.reasoningByMessage,
+              [assistantMsgId]: nextReasoning,
+            },
+          };
+        });
+        break;
+      }
+      case 'text_delta': {
+        const delta = evt.data.delta;
+        set((state) => {
+          const nextText = state.streamingText + delta;
+          return {
+            streamingText: nextText,
+            messages: state.messages.map((m) =>
+              m.id === assistantMsgId ? { ...m, content: nextText } : m,
+            ),
+          };
+        });
+        break;
+      }
+      case 'file_start': {
+        const { path, action } = evt.data;
+        set((state) => {
+          const exists = state.streamingFileOrder.includes(path);
+          return {
+            streamingActiveFilePath: path,
+            streamingFileOrder: exists
+              ? state.streamingFileOrder
+              : [...state.streamingFileOrder, path],
+            streamingFiles: {
+              ...state.streamingFiles,
+              [path]: {
+                path,
+                action,
+                content: '',
+                lineCount: 0,
+                completed: false,
+              },
+            },
+            selectedFilePath: state.rightTab === 'code' ? path : state.selectedFilePath,
+          };
+        });
+        break;
+      }
+      case 'file_delta': {
+        const { path, delta } = evt.data;
+        set((state) => {
+          const prev = state.streamingFiles[path] ?? {
+            path,
+            action: 'upsert' as const,
+            content: '',
+            lineCount: 0,
+            completed: false,
+          };
+          const nextContent = prev.content + delta;
+          return {
+            streamingFiles: {
+              ...state.streamingFiles,
+              [path]: {
+                ...prev,
+                content: nextContent,
+                lineCount: countLines(nextContent),
+              },
+            },
+          };
+        });
+        break;
+      }
+      case 'file_end': {
+        const { path } = evt.data;
+        set((state) => {
+          const prev = state.streamingFiles[path];
+          if (!prev) return {};
+          return {
+            streamingFiles: {
+              ...state.streamingFiles,
+              [path]: {
+                ...prev,
+                completed: true,
+              },
+            },
+          };
+        });
+        break;
+      }
+      case 'version_created': {
+        const { version, files } = evt.data;
+        createdVersionId = version.id;
+        set((state) => {
+          const updatedSession: Session | null = state.currentSession
+            ? {
+                ...state.currentSession,
+                activeVersionId: version.id,
+                latestVersionNumber: Math.max(
+                  state.currentSession.latestVersionNumber,
+                  version.versionNumber,
+                ),
+                updatedAt: version.createdAt,
+              }
+            : null;
+
+          // 计算本轮最终文件变更摘要（对比基准快照），兼容快速流式与 Agent 工具写改两种模式
+          const baseMap = state.streamingBaseFiles;
+          const newMap = new Map(files.map((f) => [f.path, f.content]));
+          const hasStreamedFiles = state.streamingFileOrder.length > 0;
+          const orderedPaths = hasStreamedFiles
+            ? state.streamingFileOrder
+            : Array.from(new Set([...files.map((f) => f.path), ...Object.keys(baseMap)]));
+          const changeSummaries: FileDiffSummary[] = [];
+          for (const p of orderedPaths) {
+            const streamEntry = state.streamingFiles[p];
+            const oldContent = baseMap[p];
+            const newContent = newMap.get(p);
+            if (streamEntry?.action === 'delete' || newContent === undefined) {
+              if (oldContent === undefined) continue;
+              const stats = computeLineStats(oldContent, '', 'delete');
+              changeSummaries.push({
+                path: p,
+                action: 'delete',
+                added: 0,
+                removed: stats.removed,
+                isNew: false,
+                completed: true,
+              });
+            } else {
+              if (!hasStreamedFiles && oldContent !== undefined && oldContent === newContent) {
+                continue;
+              }
+              const stats = computeLineStats(oldContent, newContent, 'upsert');
+              changeSummaries.push({
+                path: p,
+                action: 'upsert',
+                added: stats.added,
+                removed: stats.removed,
+                isNew: stats.isNew,
+                completed: true,
+              });
+            }
+          }
+
+          return {
+            currentSession: updatedSession,
+            versions: upsertVersion(state.versions, version),
+            activeVersionId: version.id,
+            viewingVersionId: version.id,
+            versionFilesCache: {
+              ...state.versionFilesCache,
+              [version.id]: files,
+            },
+            fileChangesByMessage: {
+              ...state.fileChangesByMessage,
+              [assistantMsgId]: changeSummaries,
+            },
+            selectedFilePath: pickInitialFilePath(files, version.entryFile),
+            previewError: null,
+            messages: state.messages.map((m) =>
+              m.id === assistantMsgId ? { ...m, resultVersionId: version.id } : m,
+            ),
+            sessions: updatedSession
+              ? upsertSessionSummary(
+                  state.sessions,
+                  toSessionSummary(updatedSession, version.versionNumber),
+                )
+              : state.sessions,
+          };
+        });
+        break;
+      }
+      case 'done': {
+        receivedTerminalEvent = true;
+        if (evt.data.runId) runMeta.runId = evt.data.runId;
+        if (evt.data.usage?.inputTokens) {
+          runMeta.inputTokens = Math.max(runMeta.inputTokens, evt.data.usage.inputTokens);
+        }
+        if (evt.data.usage?.outputTokens) {
+          runMeta.outputTokens = Math.max(runMeta.outputTokens, evt.data.usage.outputTokens);
+        }
+        if (evt.data.usage?.cachedInputTokens) {
+          runMeta.cachedInputTokens = Math.max(
+            runMeta.cachedInputTokens,
+            evt.data.usage.cachedInputTokens,
+          );
+        }
+        if (evt.data.durationMs !== undefined && Number.isFinite(evt.data.durationMs)) {
+          runMeta.durationMs = Math.max(0, evt.data.durationMs);
+        }
+        if (evt.data.isByok !== undefined) {
+          runMeta.isByok = Boolean(evt.data.isByok);
+        }
+
+        const mergedUsage: TokenUsage | null =
+          evt.data.usage || runMeta.inputTokens > 0 || runMeta.outputTokens > 0
+            ? {
+                ...(evt.data.usage ?? {}),
+                ...(runMeta.inputTokens > 0 ? { inputTokens: runMeta.inputTokens } : {}),
+                ...(runMeta.outputTokens > 0 ? { outputTokens: runMeta.outputTokens } : {}),
+                ...(runMeta.cachedInputTokens > 0
+                  ? { cachedInputTokens: runMeta.cachedInputTokens }
+                  : {}),
+              }
+            : null;
+
+        const finalVersionId = evt.data.versionId ?? createdVersionId;
+        const resolvedDurationMs =
+          runMeta.durationMs !== null && runMeta.durationMs > 0
+            ? runMeta.durationMs
+            : Math.max(0, Date.now() - runMeta.startedAt);
+        const resolvedIsByok = Boolean(runMeta.isByok);
+
+        set((state) => {
+          const finalizedRun = buildFinalizedRun(state, 'completed', finalVersionId);
+          return {
+            isGenerating: false,
+            abortController: null,
+            streamingMessageId: null,
+            streamingActiveFilePath: null,
+            liveTraceSteps: [],
+            liveRunningCallIds: {},
+            liveStepIndex: 0,
+            liveMaxSteps: 0,
+            liveActiveSkills: [],
+            liveRunId: null,
+            activeRunId: null,
+            lastRunDurationMs: resolvedDurationMs,
+            lastRunIsByok: resolvedIsByok,
+            pendingApproval: null,
+            submittingApprovalId: null,
+            runsByMessageId: finalizedRun
+              ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
+              : state.runsByMessageId,
+            messages: state.messages.map((m) =>
+              m.id === assistantMsgId
+                ? {
+                    ...m,
+                    status: 'completed',
+                    resultVersionId: finalVersionId ?? m.resultVersionId,
+                    runId: evt.data.runId ?? finalizedRun?.id ?? m.runId,
+                    tokenUsage: mergedUsage,
+                  }
+                : m,
+            ),
+          };
+        });
+
+        // 生成结束后同步刷新登录用户额度或游客剩余试玩次数
+        const authState = useAuthStore.getState();
+        if (authState.authenticated) {
+          void authState.refreshQuota();
+        } else {
+          void authState.fetchMe();
+        }
+        break;
+      }
+      case 'error': {
+        receivedTerminalEvent = true;
+        const errMsg = evt.data.message || '模型生成过程中发生错误';
+        set((state) => {
+          const finalizedRun = buildFinalizedRun(
+            state,
+            'error',
+            createdVersionId,
+            evt.data.code,
+            errMsg,
+          );
+          return {
+            isGenerating: false,
+            abortController: null,
+            streamingMessageId: null,
+            streamingActiveFilePath: null,
+            liveTraceSteps: [],
+            liveRunningCallIds: {},
+            liveStepIndex: 0,
+            liveMaxSteps: 0,
+            liveActiveSkills: [],
+            liveRunId: null,
+            activeRunId: null,
+            pendingApproval: null,
+            submittingApprovalId: null,
+            runsByMessageId: finalizedRun
+              ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
+              : state.runsByMessageId,
+            messages: state.messages.map((m) =>
+              m.id === assistantMsgId ? { ...m, status: 'error', errorMessage: errMsg } : m,
+            ),
+          };
+        });
+        if (
+          evt.data.code === 'AUTH_REQUIRED' ||
+          evt.data.code === 'GUEST_TRIAL_EXCEEDED' ||
+          evt.data.code === 'GUEST_QUOTA_EXCEEDED' ||
+          evt.data.code === 'USER_BANNED'
+        ) {
+          if (evt.data.code !== 'USER_BANNED' && pendingAuthGenerate?.prompt) {
+            savePendingAction({
+              type: 'generate',
+              ...pendingAuthGenerate,
+            });
+          }
+          useAuthStore
+            .getState()
+            .handleAuthError(
+              new ApiClientError(
+                errMsg,
+                evt.data.code === 'USER_BANNED' ? 403 : 401,
+                evt.data.code,
+              ),
+            );
+        } else if (!handleQuotaOrTrialError(evt.data.code, errMsg, () => get().openByokSettings())) {
+          toast.error('生成失败', errMsg);
+        }
+        break;
+      }
+    }
+  };
+
+  return {
+    handleEvent,
+    buildFinalizedRun,
+    isStillActiveRun,
+    getAssistantMsgId: () => assistantMsgId,
+    getCreatedVersionId: () => createdVersionId,
+    hasReceivedTerminal: () => receivedTerminalEvent,
+    hasReceivedRunStarted: () => receivedRunStarted,
+  };
+}
+
 let sessionLoadSeq = 0;
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -461,8 +1350,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   providers: [],
   activeProviderId: 'demo',
   providersLoading: false,
+  canEditGlobal: false,
+  allowUserByok: true,
   settingsOpen: false,
   settingsTargetProviderId: null,
+  settingsInitialTab: null,
 
   agentMode: readInitialAgentMode(),
   skills: [],
@@ -489,7 +1381,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   liveMaxSteps: 0,
   liveActiveSkills: [],
   liveRunId: null,
+  activeRunId: null,
   liveRunMode: readInitialAgentMode(),
+  lastRunDurationMs: null,
+  lastRunIsByok: false,
 
   sessionShares: [],
   sessionSharesLoading: false,
@@ -529,6 +1424,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   sandboxRestartKey: 0,
 
   bootstrap: async () => {
+    const authState = useAuthStore.getState();
+    const isGuestRestricted =
+      !authState.authenticated &&
+      authState.authConfig.requireLogin &&
+      (authState.guestTrialRemaining ?? 0) <= 0 &&
+      !authState.isAdminSession;
+
+    if (isGuestRestricted) {
+      // 开放门户受限游客态仅拉取公开站点配置，不预调用需登录的 providers/skills/templates/sessions 避免首屏 401 噪声
+      set((state) => ({
+        sessions: state.currentSession ? state.sessions : [],
+        sessionsLoading: false,
+        providersLoading: false,
+        skillsLoading: false,
+        mcpLoading: false,
+        allowUserByok: authState.authConfig.allowUserByok ?? true,
+        canEditGlobal: false,
+      }));
+      await get().refreshSiteConfig();
+      return;
+    }
+
     await Promise.all([
       get().refreshSessions(),
       get().refreshProviders(),
@@ -549,7 +1466,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   resetWorkspaceForAuthChange: () => {
     sessionLoadSeq += 1;
     if (get().isGenerating) {
-      get().stopGeneration(true);
+      get().stopGeneration(true, { cancelServer: true });
     }
     syncSessionUrl(null);
     set({
@@ -565,6 +1482,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       loadingVersionId: null,
       settingsOpen: false,
       settingsTargetProviderId: null,
+      settingsInitialTab: null,
       skillsModalOpen: false,
       marketplaceOpen: false,
       runsByMessageId: {},
@@ -574,6 +1492,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveMaxSteps: 0,
       liveActiveSkills: [],
       liveRunId: null,
+      activeRunId: null,
+      lastRunDurationMs: null,
+      lastRunIsByok: false,
       pendingApproval: null,
       submittingApprovalId: null,
       sessionShares: [],
@@ -601,6 +1522,49 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
   },
 
+  abortLocalGenerationForAuth: () => {
+    const { abortController, streamingMessageId } = get();
+    if (abortController && !abortController.signal.aborted) {
+      abortController.abort();
+    }
+    set((state) => ({
+      isGenerating: false,
+      abortController: null,
+      streamingMessageId: null,
+      streamingStartedAt: null,
+      streamingReasoning: '',
+      streamingText: '',
+      streamingFiles: {},
+      streamingFileOrder: [],
+      streamingActiveFilePath: null,
+      streamingBaseVersionId: null,
+      liveTraceSteps: [],
+      liveRunningCallIds: {},
+      liveStepIndex: 0,
+      liveMaxSteps: 0,
+      liveActiveSkills: [],
+      liveRunId: null,
+      activeRunId: null,
+      pendingApproval: null,
+      submittingApprovalId: null,
+      messages: streamingMessageId
+        ? state.messages
+            .filter(
+              (m) =>
+                !(
+                  m.id === streamingMessageId &&
+                  (m.id.startsWith('temp-assistant-') || m.id.startsWith('reattach-assistant-'))
+                ),
+            )
+            .map((m) =>
+              m.id === streamingMessageId && m.status === 'streaming'
+                ? { ...m, status: 'aborted' }
+                : m,
+            )
+        : state.messages,
+    }));
+  },
+
   refreshSessions: async () => {
     set({ sessionsLoading: true });
     try {
@@ -608,6 +1572,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const sorted = [...res.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
       set({ sessions: sorted });
     } catch (err) {
+      // 游客浏览开放门户时若遇 401 静默清空，不弹出「登录失效」干扰
+      if (
+        !useAuthStore.getState().authenticated &&
+        err instanceof ApiClientError &&
+        err.status === 401
+      ) {
+        set({ sessions: [] });
+        return;
+      }
       if (useAuthStore.getState().handleAuthError(err)) return;
       const msg = err instanceof Error ? err.message : '无法加载会话列表';
       toast.error('加载会话列表失败', msg);
@@ -620,11 +1593,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ providersLoading: true });
     try {
       const res = await api.listProviders();
+      const authState = useAuthStore.getState();
+      const fallbackCanEdit = authState.user?.role === 'admin' || authState.isAdminSession;
       set({
         providers: res.providers,
         activeProviderId: res.activeProviderId,
+        canEditGlobal:
+          res.canEditGlobal !== undefined ? Boolean(res.canEditGlobal) : fallbackCanEdit,
+        allowUserByok:
+          res.allowUserByok !== undefined
+            ? Boolean(res.allowUserByok)
+            : (authState.authConfig.allowUserByok ?? true),
       });
     } catch (err) {
+      if (
+        !useAuthStore.getState().authenticated &&
+        err instanceof ApiClientError &&
+        err.status === 401
+      ) {
+        return;
+      }
       if (useAuthStore.getState().handleAuthError(err)) return;
       const msg = err instanceof Error ? err.message : '无法加载模型插件配置';
       toast.error('加载模型配置失败', msg);
@@ -737,10 +1725,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       marketplaceInitialTab: tab ?? state.marketplaceInitialTab,
     })),
 
-  openModelSettings: (providerId) =>
+  openModelSettings: (providerId, tab) =>
     set({
       settingsOpen: true,
       settingsTargetProviderId: providerId ?? null,
+      settingsInitialTab: tab ?? (providerId ? 'global' : null),
+    }),
+
+  openByokSettings: () =>
+    set({
+      settingsOpen: true,
+      settingsTargetProviderId: null,
+      settingsInitialTab: 'byok',
     }),
 
   respondToApproval: async (decision, reason) => {
@@ -843,6 +1839,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((state) => ({
       selectedSkillSlugs: state.selectedSkillSlugs.filter((s) => s !== slug),
     }));
+  },
+
+  setSelectedSkillSlugs: (slugs) => {
+    const unique = Array.from(new Set(slugs.filter((s) => s.trim().length > 0))).slice(
+      0,
+      MAX_SELECTED_SKILLS,
+    );
+    set({ selectedSkillSlugs: unique });
   },
 
   clearSelectedSkills: () => set({ selectedSkillSlugs: [] }),
@@ -1066,6 +2070,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((state) => ({
       settingsOpen: open,
       settingsTargetProviderId: open ? state.settingsTargetProviderId : null,
+      settingsInitialTab: open ? state.settingsInitialTab : null,
     })),
   setSelectedFilePath: (path) => set({ selectedFilePath: path }),
   setPreviewStatus: (status) => set({ previewStatus: status }),
@@ -1082,6 +2087,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   goHome: () => {
     sessionLoadSeq += 1;
     if (get().isGenerating) {
+      // 切回首页时仅断开本地事件流订阅，不取消后台任务，再次点进该会话可自动续传
       get().stopGeneration(true);
     }
     syncSessionUrl(null);
@@ -1104,6 +2110,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveMaxSteps: 0,
       liveActiveSkills: [],
       liveRunId: null,
+      activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
       sessionShares: [],
@@ -1134,6 +2141,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveMaxSteps: 0,
       liveActiveSkills: [],
       liveRunId: null,
+      activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
     });
@@ -1174,6 +2182,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       // 静默拉取当前会话已发布分享记录，供顶栏「分享 / 已分享」按钮实时呈现
       void get().refreshCurrentSessionShares(detail.session.id);
+
+      // 检查该会话是否存在正在后台运行的生成任务（例如页面刷新后），若有则无缝接回实时事件流
+      void api
+        .getSessionActiveRun(detail.session.id)
+        .then((res) => {
+          if (seq !== sessionLoadSeq) return;
+          if (res.activeRun && res.activeRun.status === 'running') {
+            void get().reattachActiveRun(detail.session.id, res.activeRun);
+          }
+        })
+        .catch(() => {
+          // 静默忽略未启用后台任务检测或网络瞬时异常
+        });
     } catch (err) {
       if (seq !== sessionLoadSeq) return;
       if (useAuthStore.getState().handleAuthError(err)) return;
@@ -1183,6 +2204,222 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (seq === sessionLoadSeq) {
         set({ sessionLoading: false });
       }
+    }
+  },
+
+  reattachActiveRun: async (sessionId: string, snapshot: ActiveRunSnapshot) => {
+    if (get().currentSession?.id !== sessionId) return;
+    if (get().isGenerating && get().activeRunId === snapshot.runId) return;
+
+    const baseVersionId = get().activeVersionId;
+    const baseFilesSnapshot: Record<string, string> = {};
+    if (baseVersionId) {
+      const cachedBase = get().versionFilesCache[baseVersionId] ?? [];
+      for (const f of cachedBase) {
+        baseFilesSnapshot[f.path] = f.content;
+      }
+    }
+
+    const abortController = new AbortController();
+    const startedAt = snapshot.startedAt || Date.now();
+    const targetMsgId = snapshot.messageId || `reattach-assistant-${startedAt}`;
+    const hadExistingMsg = get().messages.some((m) => m.id === targetMsgId);
+
+    set((state) => {
+      const hasExistingMsg = state.messages.some((m) => m.id === targetMsgId);
+      const nextMessages: Message[] = hasExistingMsg
+        ? state.messages.map((m) =>
+            m.id === targetMsgId
+              ? {
+                  ...m,
+                  // 从 afterSeq=0 完整重放缓冲事件前清空文本，避免重放增量重复叠加
+                  content: '',
+                  status: 'streaming',
+                  runId: snapshot.runId,
+                  errorMessage: null,
+                }
+              : m,
+          )
+        : [
+            ...state.messages,
+            {
+              id: targetMsgId,
+              sessionId,
+              role: 'assistant',
+              content: '',
+              baseVersionId,
+              resultVersionId: null,
+              runId: snapshot.runId,
+              status: 'streaming',
+              errorMessage: null,
+              tokenUsage: null,
+              createdAt: startedAt,
+            },
+          ];
+
+      return {
+        messages: nextMessages,
+        isGenerating: true,
+        abortController,
+        streamingMessageId: targetMsgId,
+        streamingStartedAt: startedAt,
+        streamingReasoning: '',
+        streamingBaseFiles: baseFilesSnapshot,
+        liveBuildOverlayMode: 'auto',
+        streamingText: '',
+        streamingFiles: {},
+        streamingFileOrder: [],
+        streamingActiveFilePath: null,
+        streamingBaseVersionId: baseVersionId,
+        liveTraceSteps: [],
+        liveRunningCallIds: {},
+        liveStepIndex: 0,
+        liveMaxSteps: 0,
+        liveActiveSkills: [],
+        liveRunId: snapshot.runId,
+        activeRunId: snapshot.runId,
+        liveRunMode: snapshot.mode,
+        pendingApproval: null,
+        submittingApprovalId: null,
+      };
+    });
+
+    const runMeta: RunStreamMeta = {
+      runId: snapshot.runId,
+      mode: snapshot.mode,
+      providerId: snapshot.providerId || get().activeProviderId || 'demo',
+      modelName: snapshot.model || '',
+      activeSkills: [],
+      stepCount: 0,
+      toolCallCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      isByok: Boolean(snapshot.isByok),
+      durationMs: null,
+      startedAt,
+    };
+
+    const processor = createRunStreamProcessor({
+      sessionId,
+      initialAssistantMsgId: targetMsgId,
+      baseVersionId,
+      abortController,
+      runMeta,
+      set,
+      get,
+      syncSessionTitleOnStart: false,
+    });
+
+    try {
+      await streamRunReconnect(snapshot.runId, 0, processor.handleEvent, abortController.signal);
+
+      if (!processor.hasReceivedTerminal() && processor.isStillActiveRun()) {
+        // 续传流结束但未收到终态事件时，从数据库拉取最新状态兜底对齐
+        set({
+          isGenerating: false,
+          abortController: null,
+          streamingMessageId: null,
+          streamingActiveFilePath: null,
+          liveTraceSteps: [],
+          liveRunningCallIds: {},
+          liveStepIndex: 0,
+          liveMaxSteps: 0,
+          liveActiveSkills: [],
+          liveRunId: null,
+          activeRunId: null,
+          pendingApproval: null,
+          submittingApprovalId: null,
+        });
+        const refreshed = await api.getSessionDetail(sessionId);
+        if (get().currentSession?.id === sessionId) {
+          const sortedVersions = sortVersionsAsc(refreshed.versions);
+          const activeId = refreshed.session.activeVersionId;
+          const nextCache = { ...get().versionFilesCache };
+          if (activeId && refreshed.activeVersionFiles) {
+            nextCache[activeId] = refreshed.activeVersionFiles;
+          }
+          set({
+            currentSession: refreshed.session,
+            messages: refreshed.messages,
+            versions: sortedVersions,
+            activeVersionId: activeId,
+            viewingVersionId: activeId,
+            versionFilesCache: nextCache,
+            runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+          });
+        }
+      }
+    } catch (err) {
+      const stillOwnsRun =
+        get().currentSession?.id === sessionId && get().abortController === abortController;
+      if (abortController.signal.aborted || !stillOwnsRun) return;
+      if (isAuthBlockingError(err)) {
+        // 先彻底收敛本地生成态并清理未落库重连占位消息，再交由鉴权弹窗处理，避免游客态卡死
+        set((state) => ({
+          isGenerating: false,
+          abortController: null,
+          streamingMessageId: null,
+          streamingStartedAt: null,
+          streamingActiveFilePath: null,
+          liveTraceSteps: [],
+          liveRunningCallIds: {},
+          liveStepIndex: 0,
+          liveMaxSteps: 0,
+          liveActiveSkills: [],
+          liveRunId: null,
+          activeRunId: null,
+          pendingApproval: null,
+          submittingApprovalId: null,
+          messages: hadExistingMsg
+            ? state.messages.map((m) =>
+                m.id === targetMsgId && m.status === 'streaming'
+                  ? { ...m, status: 'aborted' }
+                  : m,
+              )
+            : state.messages.filter((m) => m.id !== targetMsgId),
+        }));
+        useAuthStore.getState().handleAuthError(err);
+        return;
+      }
+
+      // 若后台任务已结束释放（404/410）或连接中断，尝试静默重载会话同步最终落库结果
+      set({
+        isGenerating: false,
+        abortController: null,
+        streamingMessageId: null,
+        streamingActiveFilePath: null,
+        liveTraceSteps: [],
+        liveRunningCallIds: {},
+        liveStepIndex: 0,
+        liveMaxSteps: 0,
+        liveActiveSkills: [],
+        liveRunId: null,
+        activeRunId: null,
+        pendingApproval: null,
+        submittingApprovalId: null,
+      });
+      void api
+        .getSessionDetail(sessionId)
+        .then((refreshed) => {
+          if (get().currentSession?.id !== sessionId) return;
+          const sortedVersions = sortVersionsAsc(refreshed.versions);
+          const activeId = refreshed.session.activeVersionId;
+          const nextCache = { ...get().versionFilesCache };
+          if (activeId && refreshed.activeVersionFiles) {
+            nextCache[activeId] = refreshed.activeVersionFiles;
+          }
+          set({
+            currentSession: refreshed.session,
+            messages: refreshed.messages,
+            versions: sortedVersions,
+            activeVersionId: activeId,
+            viewingVersionId: activeId,
+            versionFilesCache: nextCache,
+            runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+          });
+        })
+        .catch(() => {});
     }
   },
 
@@ -1246,7 +2483,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       await get().sendPrompt(trimmed, { ignoreDraftAttachments });
     } catch (err) {
-      if (useAuthStore.getState().handleAuthError(err)) return;
+      if (isAuthBlockingError(err)) {
+        if (
+          get().isGenerating ||
+          get().abortController ||
+          get().streamingMessageId ||
+          get().activeRunId
+        ) {
+          get().abortLocalGenerationForAuth();
+        }
+        // 非封禁类 401（含游客试跑耗尽 GUEST_TRIAL_EXCEEDED / AUTH_REQUIRED）暂存本次 prompt 便于登录后续跑
+        if (err.code !== 'USER_BANNED' && trimmed) {
+          const pinnedSkills = get().selectedSkillSlugs;
+          savePendingAction({
+            type: 'generate',
+            prompt: trimmed,
+            frontendStack,
+            backendStack,
+            mode: get().agentMode,
+            ...(pinnedSkills.length > 0 ? { skillSlugs: [...pinnedSkills] } : {}),
+            ...(derivedTitle ? { title: derivedTitle } : {}),
+          });
+        }
+        useAuthStore.getState().handleAuthError(err);
+        return;
+      }
       const msg = err instanceof Error ? err.message : '创建会话失败';
       toast.error('无法创建新会话', msg);
     }
@@ -1304,7 +2565,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       const isCurrent = get().currentSession?.id === sessionId;
       if (isCurrent && get().isGenerating) {
-        get().stopGeneration(true);
+        get().stopGeneration(true, { cancelServer: true });
       }
       await api.deleteSession(sessionId);
       if (get().currentSession?.id === sessionId) {
@@ -1495,6 +2756,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveMaxSteps: 0,
       liveActiveSkills: pinnedSkills,
       liveRunId: null,
+      activeRunId: null,
       liveRunMode: requestMode,
       pendingApproval: null,
       submittingApprovalId: null,
@@ -1504,12 +2766,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : { draftAttachments: [], attachmentNotice: null }),
     }));
 
-    let createdVersionId: string | null = null;
-    let assistantMsgId = tempAssistantId;
-    let receivedTerminalEvent = false;
-    let receivedRunStarted = false;
-
-    const runMeta = {
+    const runMeta: RunStreamMeta = {
       runId: `run-local-${now}`,
       mode: requestMode as AgentMode,
       providerId: get().activeProviderId || 'demo',
@@ -1519,684 +2776,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       toolCallCount: 0,
       inputTokens: 0,
       outputTokens: 0,
+      cachedInputTokens: 0,
+      isByok: Boolean(useAuthStore.getState().quota?.isByokActive),
+      durationMs: null,
       startedAt: now,
     };
 
-    const isStillActiveRun = () =>
-      !abortController.signal.aborted &&
-      get().currentSession?.id === current.id &&
-      get().abortController === abortController;
-
-    const buildFinalizedRun = (
-      state: WorkspaceState,
-      status: GenerationRunStatus,
-      finalVersionId: string | null,
-      errorCode: string | null = null,
-      errorMessage: string | null = null,
-    ): GenerationRun | null => {
-      const steps = state.liveTraceSteps.map((step) => ({
-        ...step,
-        durationMs: Math.max(0, step.durationMs),
-      }));
-      if (steps.length === 0 && runMeta.mode !== 'agent' && runMeta.activeSkills.length === 0) {
-        return null;
-      }
-      const finishedAt = Date.now();
-      return {
-        id: state.liveRunId || runMeta.runId,
-        sessionId: current.id,
-        messageId: assistantMsgId,
-        baseVersionId,
-        resultVersionId: finalVersionId,
-        mode: state.liveRunMode || runMeta.mode,
-        providerId: runMeta.providerId,
-        modelName: runMeta.modelName,
-        activeSkills: state.liveActiveSkills.length > 0 ? state.liveActiveSkills : runMeta.activeSkills,
-        status,
-        stepCount: Math.max(runMeta.stepCount, state.liveStepIndex, steps.length > 0 ? 1 : 0),
-        toolCallCount: Math.max(
-          runMeta.toolCallCount,
-          steps.filter((s) => s.kind === 'tool_call').length,
-        ),
-        inputTokens: runMeta.inputTokens,
-        outputTokens: runMeta.outputTokens,
-        durationMs: Math.max(0, finishedAt - runMeta.startedAt),
-        errorCode,
-        errorMessage,
-        createdAt: runMeta.startedAt,
-        finishedAt,
-        steps,
-      };
-    };
-
-    const handleEvent = (evt: GenerateSSEEvent) => {
-      if (!isStillActiveRun()) return;
-      switch (evt.event) {
-        case 'run_started': {
-          receivedRunStarted = true;
-          const nextId = evt.data.messageId;
-          if (evt.data.runId) runMeta.runId = evt.data.runId;
-          if (evt.data.mode) runMeta.mode = evt.data.mode;
-          if (evt.data.providerId) runMeta.providerId = evt.data.providerId;
-          if (evt.data.model) runMeta.modelName = evt.data.model;
-          if (evt.data.activeSkills) runMeta.activeSkills = [...evt.data.activeSkills];
-
-          set((state) => {
-            const nextReasoningMap = { ...state.reasoningByMessage };
-            if (nextReasoningMap[assistantMsgId]) {
-              nextReasoningMap[nextId] = nextReasoningMap[assistantMsgId];
-              delete nextReasoningMap[assistantMsgId];
-            }
-            const nextRunsMap = { ...state.runsByMessageId };
-            if (nextRunsMap[assistantMsgId]) {
-              nextRunsMap[nextId] = { ...nextRunsMap[assistantMsgId], messageId: nextId };
-              delete nextRunsMap[assistantMsgId];
-            }
-            return {
-              streamingMessageId: nextId,
-              reasoningByMessage: nextReasoningMap,
-              runsByMessageId: nextRunsMap,
-              liveRunId: evt.data.runId ?? state.liveRunId,
-              liveRunMode: evt.data.mode ?? state.liveRunMode,
-              liveActiveSkills: evt.data.activeSkills ?? state.liveActiveSkills,
-              messages: state.messages.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, id: nextId, runId: evt.data.runId ?? m.runId }
-                  : m,
-              ),
-            };
-          });
-          assistantMsgId = nextId;
-          // 后端在 run_started 前已完成首轮自动命名，静默同步侧栏与顶栏标题
-          void api
-            .listSessions()
-            .then((res) => {
-              const sorted = [...res.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
-              set((state) => {
-                const updatedCurrent = sorted.find((s) => s.id === state.currentSession?.id);
-                return {
-                  sessions: sorted,
-                  currentSession:
-                    state.currentSession && updatedCurrent
-                      ? {
-                          ...state.currentSession,
-                          title: updatedCurrent.title,
-                          updatedAt: updatedCurrent.updatedAt,
-                        }
-                      : state.currentSession,
-                };
-              });
-            })
-            .catch(() => {});
-          break;
-        }
-        case 'step_start': {
-          const { runId, stepIndex, maxSteps } = evt.data;
-          if (runId) runMeta.runId = runId;
-          runMeta.stepCount = Math.max(runMeta.stepCount, stepIndex);
-          set((state) => ({
-            liveRunId: runId || state.liveRunId,
-            liveStepIndex: stepIndex,
-            liveMaxSteps: maxSteps,
-          }));
-          break;
-        }
-        case 'tool_call': {
-          const { runId, stepIndex, callId, toolName, toolSource, argsPreview } = evt.data;
-          if (runId) runMeta.runId = runId;
-          const kind: GenerationStep['kind'] =
-            toolName === 'verify_build'
-              ? 'verify'
-              : FALLBACK_TOOL_NAMES.has(toolName)
-                ? 'fallback'
-                : 'tool_call';
-
-          let isNewCall = true;
-          set((state) => {
-            const existingIdx = callId
-              ? state.liveTraceSteps.findIndex((s) => s.callId === callId)
-              : -1;
-
-            const nextRunning = callId
-              ? { ...state.liveRunningCallIds, [callId]: true }
-              : state.liveRunningCallIds;
-
-            if (existingIdx !== -1) {
-              isNewCall = false;
-              const prev = state.liveTraceSteps[existingIdx];
-              const steps = [...state.liveTraceSteps];
-              steps[existingIdx] = {
-                ...prev,
-                kind,
-                toolName,
-                toolSource,
-                argsPreview: argsPreview ?? prev.argsPreview,
-              };
-              return {
-                liveRunId: runId || state.liveRunId,
-                liveTraceSteps: steps,
-                liveRunningCallIds: nextRunning,
-              };
-            }
-
-            const newStep: GenerationStep = {
-              id: `live-step-${callId || `${stepIndex}-${state.liveTraceSteps.length}`}`,
-              runId: runId || state.liveRunId || runMeta.runId,
-              stepIndex,
-              callId: callId || null,
-              kind,
-              toolName,
-              toolSource,
-              argsPreview: argsPreview ?? {},
-              resultSummary: '',
-              isError: false,
-              durationMs: 0,
-              createdAt: Date.now(),
-            };
-            return {
-              liveRunId: runId || state.liveRunId,
-              liveTraceSteps: [...state.liveTraceSteps, newStep],
-              liveRunningCallIds: nextRunning,
-            };
-          });
-          if (isNewCall) {
-            runMeta.toolCallCount += 1;
+    const processor = createRunStreamProcessor({
+      sessionId: current.id,
+      initialAssistantMsgId: tempAssistantId,
+      baseVersionId,
+      abortController,
+      runMeta,
+      set,
+      get,
+      syncSessionTitleOnStart: true,
+      ...(trimmed
+        ? {
+            pendingAuthGenerate: {
+              prompt: trimmed,
+              frontendStack: current.frontendStack,
+              backendStack: current.backendStack,
+              mode: requestMode,
+              ...(pinnedSkills.length > 0 ? { skillSlugs: [...pinnedSkills] } : {}),
+              sessionId: current.id,
+              baseVersionId,
+            },
           }
-          break;
-        }
-        case 'tool_result': {
-          const { runId, stepIndex, callId, toolName, ok, summary, durationMs } = evt.data;
-          set((state) => {
-            const steps = [...state.liveTraceSteps];
-            let matchedIdx = -1;
-            if (callId) {
-              for (let i = steps.length - 1; i >= 0; i--) {
-                if (steps[i].callId === callId) {
-                  matchedIdx = i;
-                  break;
-                }
-              }
-            }
-
-            let loadedSkillSlug: string | null = null;
-
-            if (matchedIdx !== -1) {
-              const target = steps[matchedIdx];
-              const preserveVerifySummary =
-                target.kind === 'verify' && Boolean(target.resultSummary);
-              steps[matchedIdx] = {
-                ...target,
-                isError: !ok,
-                durationMs: Math.max(0, durationMs),
-                resultSummary: preserveVerifySummary ? target.resultSummary : summary,
-              };
-              if (toolName === 'load_skill' && ok) {
-                loadedSkillSlug = extractSkillSlugFromArgs(target.argsPreview);
-              }
-            } else {
-              const kind: GenerationStep['kind'] =
-                toolName === 'verify_build'
-                  ? 'verify'
-                  : FALLBACK_TOOL_NAMES.has(toolName)
-                    ? 'fallback'
-                    : 'tool_call';
-              steps.push({
-                id: `live-result-${callId || `${stepIndex}-${steps.length}`}`,
-                runId: runId || state.liveRunId || runMeta.runId,
-                stepIndex,
-                callId: callId || null,
-                kind,
-                toolName,
-                toolSource: 'builtin',
-                argsPreview: {},
-                resultSummary: summary,
-                isError: !ok,
-                durationMs: Math.max(0, durationMs),
-                createdAt: Date.now(),
-              });
-            }
-
-            const nextRunning = { ...state.liveRunningCallIds };
-            if (callId) {
-              delete nextRunning[callId];
-            }
-
-            let nextActiveSkills = state.liveActiveSkills;
-            if (loadedSkillSlug && !nextActiveSkills.includes(loadedSkillSlug)) {
-              nextActiveSkills = [...nextActiveSkills, loadedSkillSlug];
-              if (!runMeta.activeSkills.includes(loadedSkillSlug)) {
-                runMeta.activeSkills.push(loadedSkillSlug);
-              }
-            }
-
-            return {
-              liveTraceSteps: steps,
-              liveRunningCallIds: nextRunning,
-              liveActiveSkills: nextActiveSkills,
-            };
-          });
-          break;
-        }
-        case 'approval_required': {
-          const approval = evt.data;
-          if (approval.runId) runMeta.runId = approval.runId;
-          const approvalCallKey = `approval:${approval.approvalId}`;
-          set((state) => {
-            const newStep: GenerationStep = {
-              id: `live-approval-${approval.approvalId}`,
-              runId: approval.runId || state.liveRunId || runMeta.runId,
-              stepIndex: approval.stepIndex,
-              callId: approvalCallKey,
-              kind: 'approval',
-              toolName: approval.toolName,
-              toolSource: approval.toolSource,
-              argsPreview: {
-                approvalId: approval.approvalId,
-                title: approval.title,
-                summary: approval.summary,
-                riskLevel: approval.riskLevel,
-                ...(approval.argsPreview ?? {}),
-              },
-              resultSummary: `等待确认：${approval.title || approval.summary || approval.toolName}`,
-              isError: false,
-              durationMs: 0,
-              createdAt: Date.now(),
-            };
-            return {
-              liveRunId: approval.runId || state.liveRunId,
-              pendingApproval: approval,
-              submittingApprovalId: null,
-              liveTraceSteps: [...state.liveTraceSteps, newStep],
-              liveRunningCallIds: {
-                ...state.liveRunningCallIds,
-                [approvalCallKey]: true,
-              },
-            };
-          });
-          break;
-        }
-        case 'approval_resolved': {
-          const { approvalId, decision, reason } = evt.data;
-          const approvalCallKey = `approval:${approvalId}`;
-          const decisionText = formatApprovalDecisionSummary(decision, reason);
-          const isRejected =
-            decision === 'reject' || decision === 'timeout' || decision === 'aborted';
-          set((state) => {
-            const steps = [...state.liveTraceSteps];
-            let matchedIdx = -1;
-            for (let i = steps.length - 1; i >= 0; i--) {
-              const s = steps[i];
-              if (
-                s.kind === 'approval' &&
-                (s.callId === approvalCallKey ||
-                  s.id === `live-approval-${approvalId}` ||
-                  s.argsPreview?.approvalId === approvalId)
-              ) {
-                matchedIdx = i;
-                break;
-              }
-            }
-            if (matchedIdx !== -1) {
-              const target = steps[matchedIdx];
-              steps[matchedIdx] = {
-                ...target,
-                argsPreview: {
-                  ...target.argsPreview,
-                  decision,
-                  ...(reason ? { reason } : {}),
-                },
-                resultSummary: decisionText,
-                isError: isRejected,
-                durationMs:
-                  target.durationMs > 0
-                    ? target.durationMs
-                    : Math.max(0, Date.now() - target.createdAt),
-              };
-            }
-            const nextRunning = { ...state.liveRunningCallIds };
-            delete nextRunning[approvalCallKey];
-            return {
-              pendingApproval:
-                state.pendingApproval?.approvalId === approvalId ? null : state.pendingApproval,
-              submittingApprovalId:
-                state.submittingApprovalId === approvalId ? null : state.submittingApprovalId,
-              liveTraceSteps: steps,
-              liveRunningCallIds: nextRunning,
-            };
-          });
-          break;
-        }
-        case 'verify_result': {
-          const { runId, stepIndex, ok, errorCount, errors, warnings } = evt.data;
-          const summary = formatVerifySummary({ ok, errorCount, errors, warnings });
-          const verifyPayload: Record<string, unknown> = {
-            ok,
-            errorCount,
-            ...(errors && errors.length > 0 ? { errors } : {}),
-            ...(warnings && warnings.length > 0 ? { warnings } : {}),
-          };
-
-          set((state) => {
-            const steps = [...state.liveTraceSteps];
-            // 优先匹配同一 stepIndex 内尚未补充详情的 verify_build 节点，避免重复展示两条校验行
-            let matchedIdx = -1;
-            for (let i = steps.length - 1; i >= 0; i--) {
-              const s = steps[i];
-              if (
-                s.kind === 'verify' &&
-                s.stepIndex === stepIndex &&
-                !('errorCount' in s.argsPreview)
-              ) {
-                matchedIdx = i;
-                break;
-              }
-            }
-
-            if (matchedIdx !== -1) {
-              const existing = steps[matchedIdx];
-              steps[matchedIdx] = {
-                ...existing,
-                kind: 'verify',
-                argsPreview: { ...existing.argsPreview, ...verifyPayload },
-                resultSummary: summary,
-                isError: !ok,
-              };
-            } else {
-              steps.push({
-                id: `live-verify-${stepIndex}-${steps.length}`,
-                runId: runId || state.liveRunId || runMeta.runId,
-                stepIndex,
-                callId: null,
-                kind: 'verify',
-                toolName: 'verify_build',
-                toolSource: 'builtin',
-                argsPreview: verifyPayload,
-                resultSummary: summary,
-                isError: !ok,
-                durationMs: 0,
-                createdAt: Date.now(),
-              });
-            }
-
-            return { liveTraceSteps: steps };
-          });
-          break;
-        }
-        case 'step_end': {
-          const usage = evt.data.usage;
-          if (usage?.inputTokens) runMeta.inputTokens += usage.inputTokens;
-          if (usage?.outputTokens) runMeta.outputTokens += usage.outputTokens;
-          break;
-        }
-        case 'reasoning_delta': {
-          const delta = evt.data.delta;
-          set((state) => {
-            const nextReasoning = state.streamingReasoning + delta;
-            return {
-              streamingReasoning: nextReasoning,
-              reasoningByMessage: {
-                ...state.reasoningByMessage,
-                [assistantMsgId]: nextReasoning,
-              },
-            };
-          });
-          break;
-        }
-        case 'text_delta': {
-          const delta = evt.data.delta;
-          set((state) => {
-            const nextText = state.streamingText + delta;
-            return {
-              streamingText: nextText,
-              messages: state.messages.map((m) =>
-                m.id === assistantMsgId ? { ...m, content: nextText } : m,
-              ),
-            };
-          });
-          break;
-        }
-        case 'file_start': {
-          const { path, action } = evt.data;
-          set((state) => {
-            const exists = state.streamingFileOrder.includes(path);
-            return {
-              streamingActiveFilePath: path,
-              streamingFileOrder: exists
-                ? state.streamingFileOrder
-                : [...state.streamingFileOrder, path],
-              streamingFiles: {
-                ...state.streamingFiles,
-                [path]: {
-                  path,
-                  action,
-                  content: '',
-                  lineCount: 0,
-                  completed: false,
-                },
-              },
-              selectedFilePath: state.rightTab === 'code' ? path : state.selectedFilePath,
-            };
-          });
-          break;
-        }
-        case 'file_delta': {
-          const { path, delta } = evt.data;
-          set((state) => {
-            const prev = state.streamingFiles[path] ?? {
-              path,
-              action: 'upsert' as const,
-              content: '',
-              lineCount: 0,
-              completed: false,
-            };
-            const nextContent = prev.content + delta;
-            return {
-              streamingFiles: {
-                ...state.streamingFiles,
-                [path]: {
-                  ...prev,
-                  content: nextContent,
-                  lineCount: countLines(nextContent),
-                },
-              },
-            };
-          });
-          break;
-        }
-        case 'file_end': {
-          const { path } = evt.data;
-          set((state) => {
-            const prev = state.streamingFiles[path];
-            if (!prev) return {};
-            return {
-              streamingFiles: {
-                ...state.streamingFiles,
-                [path]: {
-                  ...prev,
-                  completed: true,
-                },
-              },
-            };
-          });
-          break;
-        }
-        case 'version_created': {
-          const { version, files } = evt.data;
-          createdVersionId = version.id;
-          set((state) => {
-            const updatedSession: Session | null = state.currentSession
-              ? {
-                  ...state.currentSession,
-                  activeVersionId: version.id,
-                  latestVersionNumber: Math.max(
-                    state.currentSession.latestVersionNumber,
-                    version.versionNumber,
-                  ),
-                  updatedAt: version.createdAt,
-                }
-              : null;
-
-            // 计算本轮最终文件变更摘要（对比基准快照），兼容快速流式与 Agent 工具写改两种模式
-            const baseMap = state.streamingBaseFiles;
-            const newMap = new Map(files.map((f) => [f.path, f.content]));
-            const hasStreamedFiles = state.streamingFileOrder.length > 0;
-            const orderedPaths = hasStreamedFiles
-              ? state.streamingFileOrder
-              : Array.from(new Set([...files.map((f) => f.path), ...Object.keys(baseMap)]));
-            const changeSummaries: FileDiffSummary[] = [];
-            for (const p of orderedPaths) {
-              const streamEntry = state.streamingFiles[p];
-              const oldContent = baseMap[p];
-              const newContent = newMap.get(p);
-              if (streamEntry?.action === 'delete' || newContent === undefined) {
-                if (oldContent === undefined) continue;
-                const stats = computeLineStats(oldContent, '', 'delete');
-                changeSummaries.push({
-                  path: p,
-                  action: 'delete',
-                  added: 0,
-                  removed: stats.removed,
-                  isNew: false,
-                  completed: true,
-                });
-              } else {
-                if (!hasStreamedFiles && oldContent !== undefined && oldContent === newContent) {
-                  continue;
-                }
-                const stats = computeLineStats(oldContent, newContent, 'upsert');
-                changeSummaries.push({
-                  path: p,
-                  action: 'upsert',
-                  added: stats.added,
-                  removed: stats.removed,
-                  isNew: stats.isNew,
-                  completed: true,
-                });
-              }
-            }
-
-            return {
-              currentSession: updatedSession,
-              versions: upsertVersion(state.versions, version),
-              activeVersionId: version.id,
-              viewingVersionId: version.id,
-              versionFilesCache: {
-                ...state.versionFilesCache,
-                [version.id]: files,
-              },
-              fileChangesByMessage: {
-                ...state.fileChangesByMessage,
-                [assistantMsgId]: changeSummaries,
-              },
-              selectedFilePath: pickInitialFilePath(files, version.entryFile),
-              previewError: null,
-              messages: state.messages.map((m) =>
-                m.id === assistantMsgId ? { ...m, resultVersionId: version.id } : m,
-              ),
-              sessions: updatedSession
-                ? upsertSessionSummary(
-                    state.sessions,
-                    toSessionSummary(updatedSession, version.versionNumber),
-                  )
-                : state.sessions,
-            };
-          });
-          break;
-        }
-        case 'done': {
-          receivedTerminalEvent = true;
-          if (evt.data.runId) runMeta.runId = evt.data.runId;
-          if (evt.data.usage?.inputTokens) {
-            runMeta.inputTokens = Math.max(runMeta.inputTokens, evt.data.usage.inputTokens);
-          }
-          if (evt.data.usage?.outputTokens) {
-            runMeta.outputTokens = Math.max(runMeta.outputTokens, evt.data.usage.outputTokens);
-          }
-          const finalVersionId = evt.data.versionId ?? createdVersionId;
-          set((state) => {
-            const finalizedRun = buildFinalizedRun(state, 'completed', finalVersionId);
-            return {
-              isGenerating: false,
-              abortController: null,
-              streamingMessageId: null,
-              streamingActiveFilePath: null,
-              liveTraceSteps: [],
-              liveRunningCallIds: {},
-              liveStepIndex: 0,
-              liveMaxSteps: 0,
-              liveActiveSkills: [],
-              liveRunId: null,
-              pendingApproval: null,
-              submittingApprovalId: null,
-              runsByMessageId: finalizedRun
-                ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
-                : state.runsByMessageId,
-              messages: state.messages.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      status: 'completed',
-                      resultVersionId: finalVersionId ?? m.resultVersionId,
-                      runId: evt.data.runId ?? finalizedRun?.id ?? m.runId,
-                      tokenUsage: evt.data.usage,
-                    }
-                  : m,
-              ),
-            };
-          });
-          break;
-        }
-        case 'error': {
-          receivedTerminalEvent = true;
-          const errMsg = evt.data.message || '模型生成过程中发生错误';
-          set((state) => {
-            const finalizedRun = buildFinalizedRun(
-              state,
-              'error',
-              createdVersionId,
-              evt.data.code,
-              errMsg,
-            );
-            return {
-              isGenerating: false,
-              abortController: null,
-              streamingMessageId: null,
-              streamingActiveFilePath: null,
-              liveTraceSteps: [],
-              liveRunningCallIds: {},
-              liveStepIndex: 0,
-              liveMaxSteps: 0,
-              liveActiveSkills: [],
-              liveRunId: null,
-              pendingApproval: null,
-              submittingApprovalId: null,
-              runsByMessageId: finalizedRun
-                ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
-                : state.runsByMessageId,
-              messages: state.messages.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, status: 'error', errorMessage: errMsg }
-                  : m,
-              ),
-            };
-          });
-          if (evt.data.code === 'AUTH_REQUIRED' || evt.data.code === 'USER_BANNED') {
-            useAuthStore
-              .getState()
-              .handleAuthError(
-                new ApiClientError(
-                  errMsg,
-                  evt.data.code === 'USER_BANNED' ? 403 : 401,
-                  evt.data.code,
-                ),
-              );
-          } else {
-            toast.error('生成失败', errMsg);
-          }
-          break;
-        }
-      }
-    };
+        : {}),
+    });
 
     try {
       await streamGenerate(
@@ -2213,14 +2821,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
           errorContext: options?.errorContext,
         },
-        handleEvent,
+        processor.handleEvent,
         abortController.signal,
       );
 
+      const finalMsgId = processor.getAssistantMsgId();
+      const createdVerId = processor.getCreatedVersionId();
+
       // 若服务端流正常结束但未显式发 done/error，仅针对本次活跃运行兜底收敛状态
-      if (!receivedTerminalEvent && isStillActiveRun()) {
+      if (!processor.hasReceivedTerminal() && processor.isStillActiveRun()) {
         set((state) => {
-          const finalizedRun = buildFinalizedRun(state, 'completed', createdVersionId);
+          const finalizedRun = processor.buildFinalizedRun(state, 'completed', createdVerId);
           return {
             isGenerating: false,
             abortController: null,
@@ -2232,22 +2843,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             liveMaxSteps: 0,
             liveActiveSkills: [],
             liveRunId: null,
+            activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
             runsByMessageId: finalizedRun
-              ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
+              ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
               : state.runsByMessageId,
             messages: state.messages.map((m) =>
-              m.id === assistantMsgId
+              m.id === finalMsgId
                 ? {
                     ...m,
                     status: 'completed',
-                    resultVersionId: createdVersionId ?? m.resultVersionId,
+                    resultVersionId: createdVerId ?? m.resultVersionId,
                   }
                 : m,
             ),
           };
         });
+        const authState = useAuthStore.getState();
+        if (authState.authenticated) {
+          void authState.refreshQuota();
+        } else {
+          void authState.fetchMe();
+        }
       }
 
       // 静默同步最新会话元信息（例如后端自动生成的会话标题）
@@ -2276,11 +2894,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     } catch (err) {
       const stillOwnsRun =
         get().currentSession?.id === current.id && get().abortController === abortController;
+      const finalMsgId = processor.getAssistantMsgId();
+      const createdVerId = processor.getCreatedVersionId();
 
       if (abortController.signal.aborted) {
         if (stillOwnsRun) {
           set((state) => {
-            const finalizedRun = buildFinalizedRun(state, 'aborted', createdVersionId);
+            const finalizedRun = processor.buildFinalizedRun(state, 'aborted', createdVerId);
             return {
               isGenerating: false,
               abortController: null,
@@ -2292,13 +2912,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               liveMaxSteps: 0,
               liveActiveSkills: [],
               liveRunId: null,
+              activeRunId: null,
               pendingApproval: null,
               submittingApprovalId: null,
               runsByMessageId: finalizedRun
-                ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
+                ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
                 : state.runsByMessageId,
               messages: state.messages.map((m) =>
-                m.id === assistantMsgId ? { ...m, status: 'aborted' } : m,
+                m.id === finalMsgId ? { ...m, status: 'aborted' } : m,
               ),
             };
           });
@@ -2308,10 +2929,83 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       if (!stillOwnsRun) return;
 
-      if (useAuthStore.getState().handleAuthError(err)) {
+      if (isAuthBlockingError(err)) {
+        const receivedRunStarted = processor.hasReceivedRunStarted();
+        const errMsg = err.message || '请先登录后继续创作';
+        // 交由 handleAuthError 弹窗前，必须先将生成态彻底收敛干净并恢复草稿附件，避免关闭弹窗后输入框卡死
+        set((state) => {
+          const shouldRestoreDrafts =
+            !receivedRunStarted &&
+            !options?.ignoreDraftAttachments &&
+            attachedDrafts.length > 0;
+          const nextDraftAttachments = shouldRestoreDrafts
+            ? [
+                ...attachedDrafts.filter(
+                  (item) => !state.draftAttachments.some((cur) => cur.id === item.id),
+                ),
+                ...state.draftAttachments,
+              ]
+            : state.draftAttachments;
+
+          // 未落库的乐观消息直接移除；若服务端已进入 run_started 落库，则收敛终态避免气泡永久停留在生成中
+          const nextMessages = receivedRunStarted
+            ? state.messages.map((m) =>
+                m.id === finalMsgId
+                  ? { ...m, status: 'error' as const, errorMessage: errMsg }
+                  : m,
+              )
+            : state.messages.filter(
+                (m) => m.id !== tempUserId && m.id !== tempAssistantId && m.id !== finalMsgId,
+              );
+
+          return {
+            isGenerating: false,
+            abortController: null,
+            streamingMessageId: null,
+            streamingStartedAt: null,
+            streamingReasoning: '',
+            streamingText: '',
+            streamingFiles: {},
+            streamingFileOrder: [],
+            streamingActiveFilePath: null,
+            streamingBaseVersionId: null,
+            liveTraceSteps: [],
+            liveRunningCallIds: {},
+            liveStepIndex: 0,
+            liveMaxSteps: 0,
+            liveActiveSkills: [],
+            liveRunId: null,
+            activeRunId: null,
+            pendingApproval: null,
+            submittingApprovalId: null,
+            draftAttachments: nextDraftAttachments,
+            selectedSkillSlugs:
+              !receivedRunStarted && shouldClearTurnSkills && state.selectedSkillSlugs.length === 0
+                ? pinnedSkills
+                : state.selectedSkillSlugs,
+            messages: nextMessages,
+          };
+        });
+
+        // 非账号封禁的 401（含 GUEST_TRIAL_EXCEEDED / AUTH_REQUIRED）暂存本次 prompt 便于登录后续跑
+        if (err.code !== 'USER_BANNED' && trimmed) {
+          savePendingAction({
+            type: 'generate',
+            prompt: trimmed,
+            frontendStack: current.frontendStack,
+            backendStack: current.backendStack,
+            mode: requestMode,
+            ...(pinnedSkills.length > 0 ? { skillSlugs: [...pinnedSkills] } : {}),
+            sessionId: current.id,
+            baseVersionId,
+          });
+        }
+
+        useAuthStore.getState().handleAuthError(err);
         return;
       }
 
+      const errCode = err instanceof ApiClientError ? err.code : 'REQUEST_ERROR';
       const msg =
         err instanceof ApiClientError
           ? err.message
@@ -2320,16 +3014,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             : '连接生成接口失败';
 
       set((state) => {
-        const finalizedRun = buildFinalizedRun(
+        const finalizedRun = processor.buildFinalizedRun(
           state,
           'error',
-          createdVersionId,
-          'REQUEST_ERROR',
+          createdVerId,
+          errCode,
           msg,
         );
         // 若前置请求失败且后端尚未进入 run_started 绑定附件，则自动恢复已上传草稿，避免 429 等报错丢失素材
         const shouldRestoreDrafts =
-          !receivedRunStarted &&
+          !processor.hasReceivedRunStarted() &&
           !options?.ignoreDraftAttachments &&
           attachedDrafts.length > 0;
         const nextDraftAttachments = shouldRestoreDrafts
@@ -2351,22 +3045,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveMaxSteps: 0,
           liveActiveSkills: [],
           liveRunId: null,
+          activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
           draftAttachments: nextDraftAttachments,
           runsByMessageId: finalizedRun
-            ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
+            ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
             : state.runsByMessageId,
           messages: state.messages.map((m) =>
-            m.id === assistantMsgId ? { ...m, status: 'error', errorMessage: msg } : m,
+            m.id === finalMsgId ? { ...m, status: 'error', errorMessage: msg } : m,
           ),
         };
       });
-      toast.error('生成请求失败', msg);
+
+      if (
+        !handleQuotaOrTrialError(errCode, msg, () => get().openByokSettings())
+      ) {
+        toast.error('生成请求失败', msg);
+      }
     }
   },
 
-  stopGeneration: (silent = false) => {
+  stopGeneration: (silent = false, options?: { cancelServer?: boolean }) => {
     const {
       abortController,
       streamingMessageId,
@@ -2374,12 +3074,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveTraceSteps,
       liveRunMode,
       liveRunId,
+      activeRunId,
       liveActiveSkills,
       liveStepIndex,
       streamingStartedAt,
       streamingBaseVersionId,
       activeProviderId,
     } = get();
+
+    const shouldCancelServer = options?.cancelServer ?? !silent;
+    const serverRunId = activeRunId || liveRunId;
+    if (shouldCancelServer && isServerRunId(serverRunId)) {
+      // 显式通知服务端取消后台生成任务，避免断流后模型仍在后台消耗额度
+      void api.cancelRun(serverRunId).catch(() => {});
+    }
 
     if (abortController) {
       abortController.abort();
@@ -2395,7 +3103,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         const now = Date.now();
         const started = streamingStartedAt ?? now;
         const abortedRun: GenerationRun = {
-          id: liveRunId || `run-aborted-${now}`,
+          id: serverRunId || `run-aborted-${now}`,
           sessionId: currentSession.id,
           messageId: streamingMessageId,
           baseVersionId: streamingBaseVersionId,
@@ -2430,6 +3138,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveMaxSteps: 0,
         liveActiveSkills: [],
         liveRunId: null,
+        activeRunId: null,
         pendingApproval: null,
         submittingApprovalId: null,
         runsByMessageId: nextRuns,

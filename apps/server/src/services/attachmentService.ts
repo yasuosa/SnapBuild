@@ -32,6 +32,7 @@ import {
   resolveStoredProjectPath,
   toProjectRelativePosixPath,
 } from '../utils/paths.js';
+import { siteConfigService } from './siteConfigService.js';
 
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_IMAGES_PER_MESSAGE = 4;
@@ -476,9 +477,10 @@ export function uploadAttachmentsBatch(
     // 忽略后台清理异常，不阻断正常上传
   }
 
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
   let validSessionId: string | null = null;
   if (params.sessionId && params.sessionId.trim()) {
-    const session = getSession(db, params.sessionId.trim(), params.ownerId);
+    const session = getSession(db, params.sessionId.trim(), params.ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '指定的会话不存在或无权访问');
     }
@@ -671,8 +673,12 @@ export function uploadAttachmentsBatch(
   return skipped.length > 0 ? { attachments, skipped } : { attachments };
 }
 
-function isAttachmentOwnedBy(recordOwnerId: string | null, ownerId: string): boolean {
-  if (isUserOwnerId(ownerId)) {
+function isAttachmentOwnedBy(
+  recordOwnerId: string | null,
+  ownerId: string,
+  strictOwnerMatch = false,
+): boolean {
+  if (strictOwnerMatch || isUserOwnerId(ownerId)) {
     return recordOwnerId === ownerId;
   }
   return recordOwnerId === null || recordOwnerId === ownerId;
@@ -687,7 +693,8 @@ export function readImageAttachmentContent(
   if (!rec) {
     throw new AppError(404, 'ATTACHMENT_NOT_FOUND', '附件不存在');
   }
-  if (!isAttachmentOwnedBy(rec.ownerId, ownerId)) {
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  if (!isAttachmentOwnedBy(rec.ownerId, ownerId, strictOwner)) {
     throw new AppError(403, 'ATTACHMENT_FORBIDDEN', '无权访问他人的附件内容');
   }
   if (rec.kind !== 'image' || !rec.storagePath) {
@@ -724,7 +731,8 @@ export function deleteUnboundAttachment(
   if (!rec) {
     throw new AppError(404, 'ATTACHMENT_NOT_FOUND', '附件不存在');
   }
-  if (!isAttachmentOwnedBy(rec.ownerId, ownerId)) {
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  if (!isAttachmentOwnedBy(rec.ownerId, ownerId, strictOwner)) {
     throw new AppError(403, 'ATTACHMENT_FORBIDDEN', '无权删除他人的附件');
   }
   if (rec.messageId !== null) {
@@ -778,8 +786,9 @@ export function resolveAndValidateGenerationAttachments(
   const textFiles: LLMAttachmentTextFile[] = [];
   let totalTextBytes = 0;
 
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
   for (const rec of records) {
-    if (ownerId && !isAttachmentOwnedBy(rec.ownerId, ownerId)) {
+    if (ownerId && !isAttachmentOwnedBy(rec.ownerId, ownerId, strictOwner)) {
       throw new AppError(403, 'ATTACHMENT_FORBIDDEN', '包含无权使用的他人附件');
     }
     if (sessionId && rec.sessionId !== null && rec.sessionId !== sessionId) {

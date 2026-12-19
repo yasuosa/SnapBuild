@@ -2,6 +2,8 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type {
+  ActiveRunStatusResponse,
+  CancelRunResponse,
   CreateSessionResponse,
   RestoreVersionResponse,
   RunStepsResponse,
@@ -32,10 +34,11 @@ import {
   updateSession,
 } from '../db/repositories.js';
 import { providerRegistry } from '../llm/registry.js';
-import { getEffectiveOwnerId } from '../security/userAuth.js';
-import { getClientIp } from '../security/clientIp.js';
+import { getCurrentUser, getEffectiveOwnerId } from '../security/userAuth.js';
+import { getClientIp, hashIp } from '../security/clientIp.js';
 import { MAX_FILES_PER_VERSION } from '../security/pathSanitizer.js';
 import { sessionLock } from '../security/sessionLock.js';
+import { activeRunRegistry } from '../services/activeRunRegistry.js';
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   VIRTUAL_ASSET_URL_RE,
@@ -47,6 +50,7 @@ import {
   executeGenerationStream,
   prepareGeneration,
 } from '../services/generationService.js';
+import { releaseReservedRunQuota } from '../services/quotaService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { MAX_EXPLICIT_SKILLS } from '../services/skillService.js';
 import { createZipArchive } from '../services/zipExport.js';
@@ -144,13 +148,122 @@ async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise
   return schema.parse(raw);
 }
 
+/**
+ * 订阅指定后台 Run 的事件总线并推送带 id:<seq> 的 SSE 帧；
+ * 客户端断连时仅调用 unsubscribe 释放本次 HTTP 订阅，严禁 abort 后台生成任务。
+ */
+function streamRunEventsOverSSE(
+  c: Context,
+  runId: string,
+  ownerId: string,
+  afterSeq: number,
+) {
+  return streamSSE(c, async (stream) => {
+    let closed = false;
+    let unsubscribe: () => void = () => {};
+    // 串行写流队列，避免 15 秒心跳写与事件帧交错破坏 SSE 帧边界
+    let writeChain: Promise<void> = Promise.resolve();
+
+    let resolveDone: (() => void) | null = null;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const closeSubscription = () => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      unsubscribe();
+      resolveDone?.();
+    };
+
+    const enqueueWrite = (fn: () => Promise<void>): void => {
+      writeChain = writeChain
+        .then(async () => {
+          if (closed) {
+            return;
+          }
+          await fn();
+        })
+        .catch(() => {
+          closeSubscription();
+        });
+    };
+
+    const onClientDisconnect = () => {
+      closeSubscription();
+    };
+    if (c.req.raw.signal.aborted) {
+      closeSubscription();
+      return;
+    }
+    c.req.raw.signal.addEventListener('abort', onClientDisconnect, { once: true });
+    stream.onAbort(onClientDisconnect);
+
+    const keepaliveTimer = setInterval(() => {
+      if (!closed) {
+        enqueueWrite(async () => {
+          await stream.write(': keepalive\n\n');
+        });
+      }
+    }, 15_000);
+
+    try {
+      const sub = activeRunRegistry.subscribe(
+        runId,
+        ownerId,
+        afterSeq,
+        ({ seq, event }) => {
+          if (closed) {
+            return;
+          }
+          enqueueWrite(async () => {
+            await stream.writeSSE({
+              id: String(seq),
+              event: event.event,
+              data: JSON.stringify(event.data),
+            });
+          });
+          if (event.event === 'done' || event.event === 'error') {
+            void writeChain.finally(() => {
+              closeSubscription();
+            });
+          }
+        },
+        () => {
+          // 后台任务已标记终态时排空已入队事件后关闭本次 HTTP 流
+          void writeChain.finally(() => {
+            closeSubscription();
+          });
+        },
+      );
+      unsubscribe = sub.unsubscribe;
+
+      if (sub.alreadyFinished) {
+        await writeChain;
+        closeSubscription();
+      } else {
+        await donePromise;
+        await writeChain;
+      }
+    } finally {
+      clearInterval(keepaliveTimer);
+      closed = true;
+      unsubscribe();
+      c.req.raw.signal.removeEventListener('abort', onClientDisconnect);
+    }
+  });
+}
+
 export function createSessionRoutes(): Hono {
   const router = new Hono();
 
   router.get('/sessions', (c) => {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
-    const sessions = listSessions(db, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const sessions = listSessions(db, ownerId, strictOwner);
     const body: SessionListResponse = { sessions };
     return c.json(body);
   });
@@ -180,7 +293,8 @@ export function createSessionRoutes(): Hono {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
     const sessionId = c.req.param('id');
-    const session = getSession(db, sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -210,7 +324,8 @@ export function createSessionRoutes(): Hono {
 
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
-    const updated = updateSession(db, c.req.param('id'), input, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const updated = updateSession(db, c.req.param('id'), input, ownerId, strictOwner);
     if (!updated) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -223,23 +338,92 @@ export function createSessionRoutes(): Hono {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
     const sessionId = c.req.param('id');
-    const existing = getSession(db, sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const existing = getSession(db, sessionId, ownerId, strictOwner);
     if (!existing) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
     const attachmentPaths = getSessionAttachmentStoragePaths(db, sessionId);
+    activeRunRegistry.cancelActiveRunForSession(sessionId, 'session_deleted');
     sessionLock.abort(sessionId, 'session_deleted');
     approvalCoordinator.clearSessionTrust(sessionId);
-    deleteSession(db, sessionId, ownerId);
+    deleteSession(db, sessionId, ownerId, strictOwner);
     removeDiskAttachmentFiles(attachmentPaths);
     return c.json({ ok: true });
+  });
+
+  router.get('/sessions/:id/active-run', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const activeRun = activeRunRegistry.getActiveRunForSession(sessionId, ownerId);
+    const body: ActiveRunStatusResponse = { activeRun };
+    return c.json(body);
+  });
+
+  router.get('/runs/:runId/stream', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const runId = c.req.param('runId');
+
+    const managed = activeRunRegistry.getRun(runId);
+    if (!managed) {
+      throw new AppError(404, 'RUN_NOT_FOUND', '后台运行任务不存在或已过期');
+    }
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const ownedSession = getSession(db, managed.sessionId, ownerId, strictOwner);
+    if (!ownedSession || managed.ownerId !== ownerId) {
+      throw new AppError(403, 'RUN_FORBIDDEN', '无权访问其他用户的运行任务');
+    }
+
+    const rawAfterSeq = c.req.query('afterSeq') ?? c.req.header('last-event-id') ?? '0';
+    const parsedAfterSeq = Number.parseInt(rawAfterSeq.trim(), 10);
+    const afterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq > 0 ? parsedAfterSeq : 0;
+
+    return streamRunEventsOverSSE(c, runId, ownerId, afterSeq);
+  });
+
+  router.post('/runs/:runId/cancel', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const runId = c.req.param('runId');
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+
+    const managed = activeRunRegistry.getRun(runId);
+    if (managed) {
+      const ownedSession = getSession(db, managed.sessionId, ownerId, strictOwner);
+      if (!ownedSession || managed.ownerId !== ownerId) {
+        throw new AppError(403, 'RUN_FORBIDDEN', '无权取消其他用户的运行任务');
+      }
+      const cancelled = activeRunRegistry.cancelRun(runId, ownerId);
+      const body: CancelRunResponse = { ok: true, runId, cancelled };
+      return c.json(body);
+    }
+
+    const run = getGenerationRun(db, runId);
+    if (!run) {
+      throw new AppError(404, 'RUN_NOT_FOUND', '生成运行记录不存在');
+    }
+    const ownedSession = getSession(db, run.sessionId, ownerId, strictOwner);
+    if (!ownedSession) {
+      throw new AppError(403, 'RUN_FORBIDDEN', '无权取消其他用户的运行任务');
+    }
+
+    const body: CancelRunResponse = { ok: true, runId, cancelled: false };
+    return c.json(body);
   });
 
   router.get('/sessions/:id/runs', (c) => {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
     const sessionId = c.req.param('id');
-    const session = getSession(db, sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -256,7 +440,8 @@ export function createSessionRoutes(): Hono {
     if (!run) {
       throw new AppError(404, 'RUN_NOT_FOUND', '生成运行记录不存在');
     }
-    const session = getSession(db, run.sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, run.sessionId, ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'RUN_NOT_FOUND', '生成运行记录不存在');
     }
@@ -277,7 +462,8 @@ export function createSessionRoutes(): Hono {
       throw new AppError(404, 'APPROVAL_NOT_FOUND', '审批请求不存在或关联任务已结束');
     }
 
-    const ownedSession = getSession(db, run.sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const ownedSession = getSession(db, run.sessionId, ownerId, strictOwner);
     if (!ownedSession) {
       throw new AppError(403, 'APPROVAL_FORBIDDEN', '无权审批其他用户的生成任务');
     }
@@ -306,77 +492,68 @@ export function createSessionRoutes(): Hono {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);
 
-    // 限流、预检与加锁必须在开启 SSE 响应前完成，确保 400/403/404/409/429 返回标准 JSON 错误
-    siteConfigService.checkGenerateRateLimit(getClientIp(c), db);
+    // 限流、BYOK 解析、配额预扣与加锁必须在开启 SSE 响应前完成，确保 400/403/404/409/429 返回标准 JSON 错误
+    const clientIp = getClientIp(c);
+    const clientIpHash = hashIp(clientIp);
+    siteConfigService.checkGenerateRateLimit(clientIp, db, ownerId);
 
     const normalizedInput = {
       ...rawInput,
       prompt: rawInput.prompt || DEFAULT_ATTACHMENT_ONLY_PROMPT,
     };
 
-    const prepared = prepareGeneration(db, sessionId, normalizedInput, ownerId);
-
-    const onRequestAbort = () => {
-      if (!prepared.abortController.signal.aborted) {
-        prepared.abortController.abort('client_disconnected');
-      }
-    };
-    c.req.raw.signal.addEventListener('abort', onRequestAbort, { once: true });
+    const prepared = prepareGeneration(
+      db,
+      sessionId,
+      normalizedInput,
+      ownerId,
+      getCurrentUser(c),
+      clientIpHash,
+    );
 
     try {
-      return streamSSE(c, async (stream) => {
-        stream.onAbort(() => {
-          if (!prepared.abortController.signal.aborted) {
-            prepared.abortController.abort('client_disconnected');
-          }
-        });
-
-        let streamClosed = false;
-        // 串行写流队列，避免 15 秒心跳写与 writeSSE 交错破坏 SSE 帧边界
-        let writeChain: Promise<void> = Promise.resolve();
-        const enqueueWrite = (fn: () => Promise<void>): Promise<void> => {
-          const next = writeChain.then(async () => {
-            if (streamClosed || prepared.abortController.signal.aborted) {
-              return;
-            }
-            await fn();
-          });
-          writeChain = next.catch(() => {});
-          return next;
-        };
-
-        const keepaliveTimer = setInterval(() => {
-          if (!streamClosed && !prepared.abortController.signal.aborted) {
-            void enqueueWrite(async () => {
-              await stream.write(': keepalive\n\n');
-            }).catch(() => {});
-          }
-        }, 15_000);
-
-        try {
-          await executeGenerationStream(db, prepared, async (event) => {
-            if (streamClosed || prepared.abortController.signal.aborted) {
-              return;
-            }
-            await enqueueWrite(() =>
-              stream.writeSSE({
-                event: event.event,
-                data: JSON.stringify(event.data),
-              }),
-            );
-          });
-        } finally {
-          clearInterval(keepaliveTimer);
-          streamClosed = true;
-          await writeChain;
-          c.req.raw.signal.removeEventListener('abort', onRequestAbort);
-        }
+      activeRunRegistry.registerRun({
+        runId: prepared.runId,
+        sessionId: prepared.session.id,
+        ownerId: prepared.ownerId,
+        messageId: '',
+        mode: prepared.mode,
+        providerId: prepared.providerId,
+        model: prepared.model,
+        isByok: prepared.isByok,
+        abortController: prepared.abortController,
       });
     } catch (err) {
-      c.req.raw.signal.removeEventListener('abort', onRequestAbort);
+      try {
+        releaseReservedRunQuota(db, prepared.ownerId, prepared.isByok, {
+          ymd: prepared.quotaYmd,
+          clientIpHash: prepared.clientIpHash,
+        });
+      } catch {
+        // 忽略回滚配额异常
+      }
       sessionLock.release(sessionId, prepared.abortController);
       throw err;
     }
+
+    // 后台异步启动生成任务，与当前 HTTP 连接生命周期彻底解耦；终极 catch 防止未捕获拒绝导致进程崩溃
+    void executeGenerationStream(db, prepared, (event) => {
+      activeRunRegistry.publish(prepared.runId, event);
+    }).catch((err) => {
+      const message = err instanceof Error ? err.message : '后台生成任务发生未预期错误';
+      activeRunRegistry.publish(prepared.runId, {
+        event: 'error',
+        data: {
+          code: 'BACKGROUND_RUN_FAILED',
+          message,
+          recoverable: true,
+        },
+      });
+      activeRunRegistry.markFinished(prepared.runId, 'error');
+      sessionLock.release(sessionId, prepared.abortController);
+    });
+
+    return streamRunEventsOverSSE(c, prepared.runId, prepared.ownerId, 0);
   });
 
   router.get('/sessions/:id/versions/:versionId', (c) => {
@@ -385,7 +562,8 @@ export function createSessionRoutes(): Hono {
     const sessionId = c.req.param('id');
     const versionId = c.req.param('versionId');
 
-    const session = getSession(db, sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
@@ -408,7 +586,8 @@ export function createSessionRoutes(): Hono {
       throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待生成结束后再恢复版本');
     }
 
-    const restored = restoreVersionAtomic(db, sessionId, versionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const restored = restoreVersionAtomic(db, sessionId, versionId, ownerId, strictOwner);
     const body: RestoreVersionResponse = restored;
     return c.json(body, 201);
   });
@@ -423,7 +602,8 @@ export function createSessionRoutes(): Hono {
       throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待生成结束后再保存版本');
     }
 
-    const saved = saveManualVersionAtomic(db, sessionId, input, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const saved = saveManualVersionAtomic(db, sessionId, input, ownerId, strictOwner);
     const body: SaveManualVersionResponse = saved;
     return c.json(body, 201);
   });
@@ -434,7 +614,8 @@ export function createSessionRoutes(): Hono {
     const sessionId = c.req.param('id');
     const versionId = c.req.param('versionId');
 
-    const session = getSession(db, sessionId, ownerId);
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
     if (!session) {
       throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
     }

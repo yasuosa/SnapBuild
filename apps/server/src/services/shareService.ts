@@ -237,8 +237,12 @@ function assertShareAccessibleForPublic(share: ShareRecord | null): ShareRecord 
   return share;
 }
 
-function assertShareOwner(share: ShareRecord, ownerId: string): void {
-  if (isUserOwnerId(ownerId)) {
+function assertShareOwner(
+  share: ShareRecord,
+  ownerId: string,
+  strictOwnerMatch = false,
+): void {
+  if (strictOwnerMatch || isUserOwnerId(ownerId)) {
     if (share.ownerId !== ownerId) {
       throw new AppError(403, 'SHARE_FORBIDDEN', '无权修改或删除他人的分享链接');
     }
@@ -341,11 +345,12 @@ export function createShareForVersion(
     input: CreateShareRequest;
   },
 ): SharedArtifact {
-  if (!siteConfigService.getConfig(db).allowPublicShares) {
+  const siteConfig = siteConfigService.getConfig(db);
+  if (!siteConfig.allowPublicShares) {
     throw new AppError(403, 'PUBLIC_SHARES_DISABLED', '站点管理员已暂停新建公开分享链接');
   }
 
-  const session = getSession(db, params.sessionId, params.ownerId);
+  const session = getSession(db, params.sessionId, params.ownerId, siteConfig.requireLogin);
   if (!session) {
     throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
   }
@@ -405,11 +410,12 @@ export function listSessionShares(
   sessionId: string,
   ownerId: string,
 ): SharedArtifact[] {
-  const session = getSession(db, sessionId, ownerId);
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  const session = getSession(db, sessionId, ownerId, strictOwner);
   if (!session) {
     throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
   }
-  return listSharesBySession(db, sessionId, ownerId);
+  return listSharesBySession(db, sessionId, ownerId, strictOwner);
 }
 
 export function updateShareByOwner(
@@ -424,7 +430,8 @@ export function updateShareByOwner(
   if (!existing) {
     throw new AppError(404, 'SHARE_NOT_FOUND', '分享链接不存在或已删除');
   }
-  assertShareOwner(existing, params.ownerId);
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  assertShareOwner(existing, params.ownerId, strictOwner);
 
   const patch: Parameters<typeof updateShareRecord>[2] = {};
 
@@ -520,7 +527,8 @@ export function deleteShareByOwner(
   if (!existing) {
     throw new AppError(404, 'SHARE_NOT_FOUND', '分享链接不存在或已删除');
   }
-  assertShareOwner(existing, ownerId);
+  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  assertShareOwner(existing, ownerId, strictOwner);
   softDeleteShare(db, existing.id);
 }
 

@@ -35,12 +35,37 @@ export interface GenerationRun {
   toolCallCount: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  isByok?: boolean;
   durationMs: number;
   errorCode: string | null;
   errorMessage: string | null;
   createdAt: number;
   finishedAt: number | null;
   steps?: GenerationStep[];
+}
+
+export interface ActiveRunSnapshot {
+  runId: string;
+  sessionId: string;
+  messageId: string;
+  mode: AgentMode;
+  providerId: string;
+  model: string;
+  status: GenerationRunStatus;
+  lastSeq: number;
+  startedAt: number;
+  isByok?: boolean;
+}
+
+export interface ActiveRunStatusResponse {
+  activeRun: ActiveRunSnapshot | null;
+}
+
+export interface CancelRunResponse {
+  ok: true;
+  runId: string;
+  cancelled: boolean;
 }
 
 export interface SubmitApprovalRequest {

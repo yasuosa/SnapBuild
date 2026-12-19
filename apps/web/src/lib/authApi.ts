@@ -23,6 +23,7 @@ import type {
   UpdateProfileRequest,
   UpdateProfileResponse,
   UploadAvatarResponse,
+  UserQuotaSummary,
   VerifyEmailRequest,
   VerifyEmailResponse,
 } from '@snapbuild/shared';
@@ -69,6 +70,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function getAuthMe(): Promise<AuthMeResponse> {
   return requestJson<AuthMeResponse>('/api/auth/me');
+}
+
+export async function getQuota(): Promise<UserQuotaSummary> {
+  const raw = await requestJson<UserQuotaSummary | { quota: UserQuotaSummary }>('/api/auth/quota');
+  if (raw && typeof raw === 'object' && 'quota' in raw && raw.quota) {
+    return raw.quota;
+  }
+  return raw as UserQuotaSummary;
 }
 
 export function register(body: RegisterRequest): Promise<RegisterResponse> {
@@ -210,6 +219,7 @@ export function claimLegacyAssets(
 
 export const authApi = {
   getAuthMe,
+  getQuota,
   register,
   login,
   logout,

@@ -17,6 +17,41 @@ import type {
 
 const INLINE_ATTACHMENT_MAX_FILES = 6;
 const INLINE_ATTACHMENT_MAX_CHARS = 24_000;
+const DYNAMIC_EXPLICIT_SKILLS_HEADING = '## 已显式挂载的领域技能（本轮必须遵守）';
+const PROMPT_CACHE_BOUNDARY_MARKER = '<!-- SNAPBUILD_CACHE_BOUNDARY -->';
+
+/**
+ * 将系统提示词拆分为稳定的静态前缀与按轮变化的动态后缀（如显式挂载技能段），
+ * 便于 Claude 等厂商在静态前缀末尾精准标注 cache_control 断点，避免每轮切换技能击穿前缀缓存。
+ */
+export function splitPromptForCache(systemPrompt: string): {
+  staticPrefix: string;
+  dynamicSuffix: string;
+} {
+  if (!systemPrompt) {
+    return { staticPrefix: '', dynamicSuffix: '' };
+  }
+
+  const markerIdx = systemPrompt.indexOf(PROMPT_CACHE_BOUNDARY_MARKER);
+  if (markerIdx !== -1) {
+    const staticPrefix = systemPrompt.slice(0, markerIdx).trimEnd();
+    const dynamicSuffix = systemPrompt
+      .slice(markerIdx + PROMPT_CACHE_BOUNDARY_MARKER.length)
+      .trimStart();
+    return { staticPrefix, dynamicSuffix };
+  }
+
+  const dynamicSectionNeedle = `\n\n${DYNAMIC_EXPLICIT_SKILLS_HEADING}`;
+  const dynamicIdx = systemPrompt.indexOf(dynamicSectionNeedle);
+  if (dynamicIdx > 0) {
+    return {
+      staticPrefix: systemPrompt.slice(0, dynamicIdx).trimEnd(),
+      dynamicSuffix: systemPrompt.slice(dynamicIdx + 2).trimStart(),
+    };
+  }
+
+  return { staticPrefix: systemPrompt, dynamicSuffix: '' };
+}
 
 function buildAttachmentPromptSections(
   images: LLMAttachmentImage[] | undefined,
@@ -229,8 +264,9 @@ ${getBackendGuidelines(backendStack, frontendStack)}
   ];
 
   if (explicitSkills && explicitSkills.length > 0) {
-    sections.push('', '## 已显式挂载的领域技能（本轮必须遵守）');
-    for (const skill of explicitSkills) {
+    const sortedExplicitSkills = [...explicitSkills].sort((a, b) => a.slug.localeCompare(b.slug));
+    sections.push('', DYNAMIC_EXPLICIT_SKILLS_HEADING);
+    for (const skill of sortedExplicitSkills) {
       sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}`);
     }
   }
@@ -362,19 +398,11 @@ export function buildAgentSystemPrompt(
   const beOpt = getBackendStackOption(backendStack);
   const entryFile = getDefaultEntryFile(frontendStack, backendStack);
 
-  const allSkills = [...options.explicitSkills, ...options.catalogSkills];
-  const anyBundleFiles = allSkills.some((s) => (s.files?.length ?? 0) > 0);
-  const anyScripts = allSkills.some((s) => Boolean(s.hasScripts) || Boolean(s.files?.some((f) => f.kind === 'script')));
-
+  // 系统提示词静态前缀必须 100% 确定性：不因本轮是否附带附件或显式技能变化而改写规则，
+  // 并将稳定的「可用技能目录」「外部工具列表」按字典序排在动态「已显式挂载技能」之前以最大化命中 Prompt Cache
   const workflowLines: string[] = [
-    options.hasTextAttachments
-      ? '1. **先了解上下文与附件再动手**：若当前工作区已有基准文件，先用 `list_files`/`read_file`/`search_files` 检查源码；本会话上传的文本/代码附件可调用 `read_attachment` 分段读取或 `import_attachment` 一键导入工作区；上传的图片素材必须直接使用提示词给出的 `/__snap_asset__/...` 地址嵌入 `<img src="..." />`，严禁手绘 SVG 替代。'
-      : '1. **先了解上下文再动手**：若当前工作区已有基准文件，先使用 `list_files`、`read_file` 或 `search_files` 检查相关文件结构与实现，不要盲目覆盖；若本会话附带图片素材，直接使用提示词给出的 `/__snap_asset__/...` 地址嵌入 `<img src="..." />`。',
-    anyBundleFiles
-      ? `2. **按需加载技能包与附属资源**：若下方「可用技能目录」中有契合本轮任务的技能，可先调用 \`load_skill\` 读取全文；若技能附带 \`references/\`、\`assets/\` 或 \`scripts/\` 文件，可调用 \`read_skill_resource\` 查阅参考文档${
-          anyScripts ? '，或调用 `run_skill_script` 运行技能脚本（执行脚本将触发人工审批确认；若用户拒绝则优雅采用安全默认方案继续完成）' : ''
-        }。`
-      : '2. **按需加载技能规范**：若下方「可用技能目录」中有契合本轮任务的技能，可先调用 `load_skill` 读取完整最佳实践规范。',
+    '1. **先了解上下文与附件再动手**：若当前工作区已有基准文件，先使用 `list_files`、`read_file` 或 `search_files` 检查相关文件结构与实现，不要盲目覆盖；若本会话上传了文本/代码附件，可调用 `read_attachment` 分段读取或 `import_attachment` 一键导入工作区；若附带图片素材，必须直接使用提示词给出的 `/__snap_asset__/...` 地址嵌入 `<img src="..." />`，严禁手绘 SVG 替代。',
+    '2. **按需加载技能包与附属资源**：若下方「可用技能目录」中有契合本轮任务的技能，可先调用 `load_skill` 读取全文；若技能附带 `references/`、`assets/` 或 `scripts/` 文件，可调用 `read_skill_resource` 查阅参考文档，或调用 `run_skill_script` 运行技能脚本（执行脚本将触发人工审批确认；若用户拒绝则优雅采用安全默认方案继续完成）。',
     '3. **优先精确局部修改**：新建或大幅重构文件使用 `write_file`；对已有文件做局部改动时优先使用 `patch_file`（`search` 片段必须与原文件内容精确一致且唯一命中一次）。严禁在文件内容中包裹 Markdown 代码围栏。',
     '4. **必须预检通过再交付**：完成所有文件修改后，必须调用 `verify_build` 执行服务端编译预检；如果预检报错，请立刻定位并修复全部问题后重新调用 `verify_build`，直到 `ok: true` 通过为止。',
     '5. **简洁中文收尾**：当 `verify_build` 通过后，停止调用任何工具，直接用 2~4 句清晰、务实的中文向用户总结本次新建或改动要点（不要在最终总结中粘贴大段源码或 `<snap_artifact>` 标签）。',
@@ -397,25 +425,14 @@ export function buildAgentSystemPrompt(
     ...workflowLines,
   ];
 
-  if (options.explicitSkills.length > 0) {
-    sections.push('', '## 已显式挂载的领域技能（本轮必须遵守）');
-    for (const skill of options.explicitSkills) {
-      const files = skill.files ?? [];
-      const filesHint =
-        files.length > 0
-          ? `\n\n**附带资源与脚本文件**：\n${files
-              .map((f) => `- \`${f.path}\` (${f.kind})`)
-              .join('\n')}`
-          : '';
-      sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}${filesHint}`);
-    }
-  }
-
-  if (options.catalogSkills.length > 0) {
+  const sortedCatalogSkills = [...options.catalogSkills].sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
+  if (sortedCatalogSkills.length > 0) {
     sections.push(
       '',
       '## 可用技能目录（按需调用 `load_skill({ slug })` 获取全文）',
-      ...options.catalogSkills.map((skill) => {
+      ...sortedCatalogSkills.map((skill) => {
         const files = skill.files ?? [];
         const badges: string[] = [];
         if (skill.hasScripts || files.some((f) => f.kind === 'script')) {
@@ -430,14 +447,34 @@ export function buildAgentSystemPrompt(
     );
   }
 
-  if (options.externalTools && options.externalTools.length > 0) {
+  const sortedExternalTools = options.externalTools
+    ? [...options.externalTools].sort((a, b) => a.name.localeCompare(b.name))
+    : [];
+  if (sortedExternalTools.length > 0) {
     sections.push(
       '',
       '## 已接入的外部扩展工具（MCP / 插件市场）',
-      ...options.externalTools.map(
+      ...sortedExternalTools.map(
         (tool) => `- \`${tool.name}\` [${tool.source.toUpperCase()}]：${tool.description}`,
       ),
     );
+  }
+
+  const sortedExplicitSkills = [...options.explicitSkills].sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
+  if (sortedExplicitSkills.length > 0) {
+    sections.push('', DYNAMIC_EXPLICIT_SKILLS_HEADING);
+    for (const skill of sortedExplicitSkills) {
+      const files = [...(skill.files ?? [])].sort((a, b) => a.path.localeCompare(b.path));
+      const filesHint =
+        files.length > 0
+          ? `\n\n**附带资源与脚本文件**：\n${files
+              .map((f) => `- \`${f.path}\` (${f.kind})`)
+              .join('\n')}`
+          : '';
+      sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}${filesHint}`);
+    }
   }
 
   return sections.join('\n');

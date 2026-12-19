@@ -11,6 +11,7 @@ import { mcpManager } from './mcp/mcpManager.js';
 import { pluginWorkerRunner } from './plugins/pluginWorkerRunner.js';
 import { cleanupExpiredOrphanAttachments } from './services/attachmentService.js';
 import { restoreInstalledPlugins } from './services/marketplaceService.js';
+import { opsScheduler } from './services/opsScheduler.js';
 import { syncBuiltinSkills } from './services/skillService.js';
 import { stopVerifyBuildService } from './services/verifyBuild.js';
 import { loadEnvLocal, resolveProjectRoot } from './utils/paths.js';
@@ -27,6 +28,7 @@ async function bootstrap(): Promise<void> {
   const skillSync = syncBuiltinSkills(db);
   await providerRegistry.init(db);
   const pluginRestore = await restoreInstalledPlugins(db);
+  opsScheduler.start(db);
 
   const app = createApp();
   const host = process.env.HOST?.trim() || '127.0.0.1';
@@ -52,6 +54,7 @@ async function bootstrap(): Promise<void> {
     }
     shuttingDown = true;
     console.log(`[server] 收到 ${signal}，正在优雅关闭服务...`);
+    opsScheduler.stop();
     server.close(() => {
       void Promise.allSettled([
         mcpManager.shutdownAll(),

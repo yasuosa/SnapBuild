@@ -1,10 +1,12 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type {
+  PublicShowcaseResponse,
   ShareDetailResponse,
   ShareListResponse,
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
+import { listPublicShowcaseShares } from '../db/repositories.js';
 import {
   buildSetCookieString,
   isHttpsRequest,
@@ -150,6 +152,15 @@ export function createShareRoutes(): Hono {
   });
 
   // ==================== 公开访客接口 ====================
+
+  router.get('/public/showcase', (c) => {
+    const rawLimit = Number(c.req.query('limit') ?? 6);
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(24, Math.floor(rawLimit)) : 6;
+    const db = getDb();
+    const body: PublicShowcaseResponse = listPublicShowcaseShares(db, limit);
+    return c.json(body);
+  });
 
   router.get('/public/shares/:slug', (c) => {
     const slug = c.req.param('slug').trim().toLowerCase();

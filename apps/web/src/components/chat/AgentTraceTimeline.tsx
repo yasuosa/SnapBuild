@@ -40,6 +40,10 @@ interface AgentTraceTimelineProps {
   elapsedSec?: number;
   runDurationMs?: number;
   runStatus?: GenerationRunStatus;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  isByok?: boolean;
   versionNumber?: number;
   isNoCodeCompleted?: boolean;
   defaultCollapsed?: boolean;
@@ -73,6 +77,13 @@ function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '';
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '';
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+  return String(Math.round(tokens));
 }
 
 function getStringArg(args: Record<string, unknown>, keys: string[]): string | null {
@@ -161,6 +172,10 @@ export function AgentTraceTimeline({
   elapsedSec = 0,
   runDurationMs,
   runStatus,
+  inputTokens = 0,
+  outputTokens = 0,
+  cachedInputTokens = 0,
+  isByok = false,
   versionNumber,
   isNoCodeCompleted = false,
   defaultCollapsed,
@@ -319,6 +334,50 @@ export function AgentTraceTimeline({
       durationText: formatDuration(totalMs),
     };
   }, [steps, runStatus, versionNumber, runDurationMs]);
+
+  // 紧凑耗时 / Token / 缓存命中 / BYOK 性能微标与明细 tooltip
+  const metricsInfo = useMemo(() => {
+    const safeIn = Math.max(0, inputTokens || 0);
+    const safeOut = Math.max(0, outputTokens || 0);
+    const safeCached = Math.max(0, cachedInputTokens || 0);
+    const totalTokens = safeIn + safeOut;
+    const tokenText = totalTokens > 0 ? `${formatCompactTokens(totalTokens)} tok` : '';
+    const primaryLabel = [summaryInfo.durationText, tokenText].filter(Boolean).join(' · ');
+
+    const cacheRate =
+      safeIn > 0 && safeCached > 0
+        ? Math.min(100, Math.round((safeCached / safeIn) * 100))
+        : 0;
+    const cacheBadgeText =
+      safeCached > 0
+        ? cacheRate > 0
+          ? `缓存 ${cacheRate}%`
+          : `缓存 ${formatCompactTokens(safeCached)}`
+        : '';
+
+    const lines: string[] = [];
+    if (safeIn > 0 || safeOut > 0) {
+      lines.push(`输入：${safeIn.toLocaleString()} tok`);
+      lines.push(`输出：${safeOut.toLocaleString()} tok`);
+    }
+    if (safeCached > 0) {
+      lines.push(
+        `缓存命中：${safeCached.toLocaleString()} tok${cacheRate > 0 ? ` (${cacheRate}%)` : ''}`,
+      );
+    }
+    if (summaryInfo.durationText) {
+      lines.push(`耗时：${summaryInfo.durationText}`);
+    }
+    if (isByok) {
+      lines.push('密钥来源：个人自带 Key (BYOK)');
+    }
+
+    return {
+      primaryLabel,
+      cacheBadgeText,
+      tooltip: lines.join('\n'),
+    };
+  }, [inputTokens, outputTokens, cachedInputTokens, isByok, summaryInfo.durationText]);
 
   const renderStepRow = (step: GenerationStep, nested = false) => {
     const running = isStepRunning(step);
@@ -786,15 +845,34 @@ export function AgentTraceTimeline({
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             {activeSkills.length > 0 && (
-              <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+              <span className="hidden lg:inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                 ✦ {activeSkills.length} Skill
               </span>
             )}
-            {summaryInfo.durationText && (
-              <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
-                {summaryInfo.durationText}
+            {isByok && (
+              <span
+                title="本次生成使用个人自带 Key，不消耗站点额度"
+                className="inline-flex items-center rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono text-[9.5px] font-medium leading-none text-[var(--status-success)]"
+              >
+                BYOK
+              </span>
+            )}
+            {metricsInfo.primaryLabel && (
+              <span
+                title={metricsInfo.tooltip || undefined}
+                className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]"
+              >
+                {metricsInfo.primaryLabel}
+              </span>
+            )}
+            {metricsInfo.cacheBadgeText && (
+              <span
+                title={metricsInfo.tooltip || undefined}
+                className="inline-flex items-center rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--status-success)]"
+              >
+                {metricsInfo.cacheBadgeText}
               </span>
             )}
             <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -832,15 +910,34 @@ export function AgentTraceTimeline({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {isStreaming && elapsedSec > 0 && (
             <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
               {elapsedSec}s
             </span>
           )}
-          {!isStreaming && summaryInfo.durationText && (
-            <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
-              {summaryInfo.durationText}
+          {!isStreaming && isByok && (
+            <span
+              title="本次生成使用个人自带 Key，不消耗站点额度"
+              className="inline-flex items-center rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono text-[9.5px] font-medium leading-none text-[var(--status-success)]"
+            >
+              BYOK
+            </span>
+          )}
+          {!isStreaming && metricsInfo.primaryLabel && (
+            <span
+              title={metricsInfo.tooltip || undefined}
+              className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]"
+            >
+              {metricsInfo.primaryLabel}
+            </span>
+          )}
+          {!isStreaming && metricsInfo.cacheBadgeText && (
+            <span
+              title={metricsInfo.tooltip || undefined}
+              className="inline-flex items-center rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--status-success)]"
+            >
+              {metricsInfo.cacheBadgeText}
             </span>
           )}
           {!isStreaming && steps.length > 0 && (

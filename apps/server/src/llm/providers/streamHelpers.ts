@@ -43,43 +43,52 @@ export function isLocalhostUrl(urlStr: string): boolean {
   }
 }
 
-export async function formatHttpErrorMessage(res: Response, providerLabel: string): Promise<string> {
+export function formatHttpErrorFromText(
+  status: number,
+  rawText: string,
+  providerLabel: string,
+): string {
   let detail = '';
-  try {
-    const rawText = await res.text();
-    if (rawText) {
-      try {
-        const parsed = JSON.parse(rawText) as {
-          error?: { message?: string } | string;
-          message?: string;
-        };
-        if (typeof parsed.error === 'string') {
-          detail = parsed.error;
-        } else if (parsed.error?.message) {
-          detail = parsed.error.message;
-        } else if (parsed.message) {
-          detail = parsed.message;
-        } else {
-          detail = rawText.slice(0, 240);
-        }
-      } catch {
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: { message?: string } | string;
+        message?: string;
+      };
+      if (typeof parsed.error === 'string') {
+        detail = parsed.error;
+      } else if (parsed.error?.message) {
+        detail = parsed.error.message;
+      } else if (parsed.message) {
+        detail = parsed.message;
+      } else {
         detail = rawText.slice(0, 240);
       }
+    } catch {
+      detail = rawText.slice(0, 240);
     }
+  }
+
+  if (status === 401 || status === 403) {
+    return `${providerLabel} 鉴权失败（HTTP ${status}），请检查 API Key 是否有效${detail ? `：${detail}` : ''}`;
+  }
+  if (status === 404) {
+    return `${providerLabel} 接口或模型不存在（HTTP 404），请检查 Base URL 与模型名称${detail ? `：${detail}` : ''}`;
+  }
+  if (status === 429) {
+    return `${providerLabel} 触发限流或配额不足（HTTP 429）${detail ? `：${detail}` : ''}`;
+  }
+  return `${providerLabel} 请求失败（HTTP ${status}）${detail ? `：${detail}` : ''}`;
+}
+
+export async function formatHttpErrorMessage(res: Response, providerLabel: string): Promise<string> {
+  let rawText = '';
+  try {
+    rawText = await res.text();
   } catch {
     // 忽略读取响应体失败
   }
-
-  if (res.status === 401 || res.status === 403) {
-    return `${providerLabel} 鉴权失败（HTTP ${res.status}），请检查 API Key 是否有效${detail ? `：${detail}` : ''}`;
-  }
-  if (res.status === 404) {
-    return `${providerLabel} 接口或模型不存在（HTTP 404），请检查 Base URL 与模型名称${detail ? `：${detail}` : ''}`;
-  }
-  if (res.status === 429) {
-    return `${providerLabel} 触发限流或配额不足（HTTP 429）${detail ? `：${detail}` : ''}`;
-  }
-  return `${providerLabel} 请求失败（HTTP ${res.status}）${detail ? `：${detail}` : ''}`;
+  return formatHttpErrorFromText(res.status, rawText, providerLabel);
 }
 
 /**
@@ -142,8 +151,10 @@ export async function fetchWithStreamTimeouts(
   };
 
   try {
+    // 强制禁用自动重定向，防止恶意自定义端点通过 302/307 跳转到云元数据或内网回环地址
     const response = await fetch(url, {
       ...init,
+      redirect: 'error',
       signal: controller.signal,
     });
     clearTimeout(firstByteTimer);

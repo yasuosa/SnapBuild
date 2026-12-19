@@ -1,4 +1,5 @@
 import type {
+  ActiveRunStatusResponse,
   AdminAuditLogItem,
   AdminAuthIntegrationsResponse,
   AdminAuthStatusResponse,
@@ -21,6 +22,7 @@ import type {
   AdminUpdateUserResponse,
   AdminUserItem,
   ApiErrorResponse,
+  CancelRunResponse,
   CreateMcpServerRequest,
   CreateSessionRequest,
   CreateSessionResponse,
@@ -43,6 +45,7 @@ import type {
   PluginKind,
   ProviderSettingsListResponse,
   PublicShareDetail,
+  PublicShowcaseResponse,
   PublicSiteConfigResponse,
   RegistrySyncResponse,
   ReportShareRequest,
@@ -73,9 +76,11 @@ import type {
   UpdateSessionResponse,
   UpdateShareRequest,
   UpdateSkillRequest,
+  UpdateUserByokRequest,
   UploadAttachmentsResponse,
   UploadCodePluginRequest,
   UpsertSkillFileRequest,
+  UserByokSettingsResponse,
   UserRole,
   UserStatus,
   VersionDetailResponse,
@@ -240,6 +245,18 @@ export const api = {
     return requestJson<SessionRunsResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/runs`,
     );
+  },
+
+  getSessionActiveRun(sessionId: string): Promise<ActiveRunStatusResponse> {
+    return requestJson<ActiveRunStatusResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/active-run`,
+    );
+  },
+
+  cancelRun(runId: string): Promise<CancelRunResponse> {
+    return requestJson<CancelRunResponse>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+    });
   },
 
   getRunSteps(runId: string): Promise<RunStepsResponse> {
@@ -502,7 +519,12 @@ export const api = {
     });
   },
 
-  // 公开分享预览（访客侧）
+  // 公开分享预览与精选展廊（访客侧）
+  getPublicShowcase(limit = 6): Promise<PublicShowcaseResponse> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return requestJson<PublicShowcaseResponse>(`/api/public/showcase?${params.toString()}`);
+  },
+
   getPublicShare(slug: string, password?: string): Promise<PublicShareDetail> {
     const headers: Record<string, string> = {};
     if (password) {
@@ -577,6 +599,57 @@ export const api = {
         body: JSON.stringify(body ?? {}),
       },
     );
+  },
+
+  // M4.1: 个人自带密钥 (BYOK) 配置
+  getMyByokSettings(): Promise<UserByokSettingsResponse> {
+    return requestJson<UserByokSettingsResponse>('/api/settings/my-providers');
+  },
+
+  updateMyByokProvider(
+    providerId: string,
+    body: UpdateUserByokRequest,
+  ): Promise<UserByokSettingsResponse> {
+    return requestJson<UserByokSettingsResponse>(
+      `/api/settings/my-providers/${encodeURIComponent(providerId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  deleteMyByokProvider(providerId: string): Promise<UserByokSettingsResponse> {
+    return requestJson<UserByokSettingsResponse>(
+      `/api/settings/my-providers/${encodeURIComponent(providerId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  testMyByokProvider(
+    providerId: string,
+    body?: {
+      config?: Record<string, string | number | boolean>;
+      secrets?: Record<string, string>;
+      clearSecrets?: string[];
+    },
+  ): Promise<TestProviderResponse> {
+    return requestJson<TestProviderResponse>(
+      `/api/settings/my-providers/${encodeURIComponent(providerId)}/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+    );
+  },
+
+  toggleMyByok(usePersonalKey: boolean): Promise<UserByokSettingsResponse> {
+    return requestJson<UserByokSettingsResponse>('/api/settings/my-byok/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ usePersonalKey }),
+    });
   },
 
   // M2.3: 多模态附件与站点公开配置
@@ -832,6 +905,15 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
+
+  streamRunReconnect(
+    runId: string,
+    afterSeq: number,
+    onEvent: (event: GenerateSSEEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return streamRunReconnect(runId, afterSeq, onEvent, signal);
+  },
 };
 
 const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
@@ -853,13 +935,22 @@ const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'error',
 ]);
 
+// 断线自动续传指数退避序列：800ms -> 1.5s -> 3s（最多重试 4 次）
+const SSE_RECONNECT_BACKOFF_MS = [800, 1500, 3000, 3000] as const;
+
+interface ParsedSSEFrame {
+  event: GenerateSSEEvent;
+  seq: number | null;
+}
+
 function isKnownSSEEvent(name: string): name is GenerateSSEEvent['event'] {
   return KNOWN_SSE_EVENTS.has(name as GenerateSSEEvent['event']);
 }
 
-function parseSSEBlock(block: string): GenerateSSEEvent | null {
+function parseSSEBlock(block: string): ParsedSSEFrame | null {
   const lines = block.split('\n');
   let eventName = '';
+  let seq: number | null = null;
   const dataLines: string[] = [];
 
   for (const rawLine of lines) {
@@ -871,6 +962,11 @@ function parseSSEBlock(block: string): GenerateSSEEvent | null {
 
     if (field === 'event') {
       eventName = value.trim();
+    } else if (field === 'id') {
+      const parsed = Number.parseInt(value.trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        seq = parsed;
+      }
     } else if (field === 'data') {
       dataLines.push(value);
     }
@@ -884,10 +980,16 @@ function parseSSEBlock(block: string): GenerateSSEEvent | null {
     const parsed = JSON.parse(rawData) as Record<string, unknown>;
     if (eventName && eventName !== 'message') {
       if (!isKnownSSEEvent(eventName)) return null;
-      return { event: eventName, data: parsed } as GenerateSSEEvent;
+      return {
+        event: { event: eventName, data: parsed } as GenerateSSEEvent,
+        seq,
+      };
     }
     if (typeof parsed.event === 'string' && 'data' in parsed && isKnownSSEEvent(parsed.event)) {
-      return parsed as unknown as GenerateSSEEvent;
+      return {
+        event: parsed as unknown as GenerateSSEEvent,
+        seq,
+      };
     }
   } catch {
     return null;
@@ -896,8 +998,198 @@ function parseSSEBlock(block: string): GenerateSSEEvent | null {
   return null;
 }
 
+function waitAbortable(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function consumeSSEResponse(
+  res: Response,
+  onFrame: (frame: ParsedSSEFrame) => void,
+): Promise<void> {
+  if (!res.body) {
+    throw new ApiClientError('服务端未返回流式响应体', 500, 'EMPTY_STREAM');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const flushFrames = (finalFlush: boolean) => {
+    const normalized = buffer.replace(/\r\n/g, '\n');
+    const parts = normalized.split('\n\n');
+    if (finalFlush) {
+      buffer = '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSSEBlock(trimmed);
+        if (parsed) onFrame(parsed);
+      }
+    } else {
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSSEBlock(trimmed);
+        if (parsed) onFrame(parsed);
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        flushFrames(true);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      flushFrames(false);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface SSEReconnectTracker {
+  runId: string | null;
+  lastSeq: number;
+  receivedTerminal: boolean;
+  dispatch: (frame: ParsedSSEFrame) => void;
+}
+
+function createSSETracker(
+  initialRunId: string | null,
+  initialSeq: number,
+  onEvent: (event: GenerateSSEEvent) => void,
+): SSEReconnectTracker {
+  const tracker: SSEReconnectTracker = {
+    runId: initialRunId,
+    lastSeq: Math.max(0, initialSeq),
+    receivedTerminal: false,
+    dispatch(frame) {
+      // 按 SSE 帧 id 序号去重，防止重连缓冲重放边界产生重复文本或重复步骤
+      if (frame.seq !== null) {
+        if (frame.seq <= tracker.lastSeq) {
+          return;
+        }
+        tracker.lastSeq = frame.seq;
+      }
+
+      const evt = frame.event;
+      if (evt.event === 'run_started' && evt.data.runId) {
+        tracker.runId = evt.data.runId;
+      } else if (
+        (evt.event === 'step_start' ||
+          evt.event === 'tool_call' ||
+          evt.event === 'tool_result' ||
+          evt.event === 'approval_required' ||
+          evt.event === 'approval_resolved' ||
+          evt.event === 'verify_result' ||
+          evt.event === 'step_end') &&
+        evt.data.runId
+      ) {
+        tracker.runId = evt.data.runId;
+      } else if (evt.event === 'done' || evt.event === 'error') {
+        tracker.receivedTerminal = true;
+      }
+
+      onEvent(evt);
+    },
+  };
+  return tracker;
+}
+
+async function fetchRunStreamOnce(
+  runId: string,
+  afterSeq: number,
+  tracker: SSEReconnectTracker,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch(
+    `/api/runs/${encodeURIComponent(runId)}/stream?afterSeq=${encodeURIComponent(String(Math.max(0, afterSeq)))}`,
+    {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        Accept: 'text/event-stream',
+      },
+      signal,
+    },
+  );
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  await consumeSSEResponse(res, tracker.dispatch);
+}
+
+async function reconnectRunStreamWithBackoff(
+  tracker: SSEReconnectTracker,
+  signal: AbortSignal,
+  initialError?: unknown,
+): Promise<void> {
+  let lastError: unknown = initialError;
+
+  for (let attempt = 0; attempt < SSE_RECONNECT_BACKOFF_MS.length; attempt++) {
+    if (tracker.receivedTerminal || signal.aborted || !tracker.runId) {
+      return;
+    }
+
+    await waitAbortable(SSE_RECONNECT_BACKOFF_MS[attempt], signal);
+    if (tracker.receivedTerminal || signal.aborted || !tracker.runId) {
+      return;
+    }
+
+    try {
+      await fetchRunStreamOnce(tracker.runId, tracker.lastSeq, tracker, signal);
+      if (tracker.receivedTerminal || signal.aborted) {
+        return;
+      }
+      // 重连后流提前 EOF 但未收到终态事件，继续尝试下一次退避重连
+      lastError = new ApiClientError('生成事件流中断，续传尚未收到结束信号', 503, 'STREAM_INTERRUPTED');
+    } catch (err) {
+      if (signal.aborted) {
+        throw err;
+      }
+      if (
+        err instanceof ApiClientError &&
+        (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 410)
+      ) {
+        throw err;
+      }
+      lastError = err;
+    }
+  }
+
+  if (!tracker.receivedTerminal && !signal.aborted && lastError) {
+    throw lastError;
+  }
+}
+
 /**
- * 消费 POST /api/sessions/:id/generate 的 SSE 事件流，支持跨 chunk 边界缓冲与 AbortController 即时中止。
+ * 消费 POST /api/sessions/:id/generate 的 SSE 事件流，支持跨 chunk 边界缓冲、AbortController 即时中止，
+ * 以及收到 runId 后网络异常中断时的指数退避自动续传（800ms -> 1.5s -> 3s，最多 4 次）。
  */
 export async function streamGenerate(
   sessionId: string,
@@ -920,52 +1212,56 @@ export async function streamGenerate(
     throw await parseErrorResponse(res);
   }
 
-  if (!res.body) {
-    throw new ApiClientError('服务端未返回流式响应体', 500, 'EMPTY_STREAM');
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
-
-  const flushFrames = (finalFlush: boolean) => {
-    const normalized = buffer.replace(/\r\n/g, '\n');
-    const parts = normalized.split('\n\n');
-    if (finalFlush) {
-      buffer = '';
-      for (const block of parts) {
-        const trimmed = block.trim();
-        if (!trimmed) continue;
-        const evt = parseSSEBlock(trimmed);
-        if (evt) onEvent(evt);
-      }
-    } else {
-      buffer = parts.pop() ?? '';
-      for (const block of parts) {
-        const trimmed = block.trim();
-        if (!trimmed) continue;
-        const evt = parseSSEBlock(trimmed);
-        if (evt) onEvent(evt);
-      }
-    }
-  };
+  const tracker = createSSETracker(null, 0, onEvent);
 
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        flushFrames(true);
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-      flushFrames(false);
+    await consumeSSEResponse(res, tracker.dispatch);
+  } catch (err) {
+    if (signal.aborted || tracker.receivedTerminal) {
+      throw err;
     }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
+    if (!tracker.runId) {
+      throw err;
     }
+    await reconnectRunStreamWithBackoff(tracker, signal, err);
+    return;
+  }
+
+  // 流提前正常 EOF 但未收到 done / error 且已持有 runId 时，同样尝试无缝续传
+  if (!tracker.receivedTerminal && !signal.aborted && tracker.runId) {
+    await reconnectRunStreamWithBackoff(tracker, signal);
+  }
+}
+
+/**
+ * 接回正在后台运行的生成任务事件流（用于页面刷新或会话重进后恢复实时轨迹与代码流），
+ * 中途断流时同样自动触发指数退避续传。
+ */
+export async function streamRunReconnect(
+  runId: string,
+  afterSeq: number,
+  onEvent: (event: GenerateSSEEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const tracker = createSSETracker(runId, afterSeq, onEvent);
+
+  try {
+    await fetchRunStreamOnce(runId, tracker.lastSeq, tracker, signal);
+  } catch (err) {
+    if (signal.aborted || tracker.receivedTerminal) {
+      throw err;
+    }
+    if (
+      err instanceof ApiClientError &&
+      (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 410)
+    ) {
+      throw err;
+    }
+    await reconnectRunStreamWithBackoff(tracker, signal, err);
+    return;
+  }
+
+  if (!tracker.receivedTerminal && !signal.aborted) {
+    await reconnectRunStreamWithBackoff(tracker, signal);
   }
 }

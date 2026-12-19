@@ -14,6 +14,7 @@ import {
   TrendingUp,
   UserCircle2,
   Users,
+  Zap,
 } from 'lucide-react';
 import type { AdminDailyTrendPoint, AdminOverviewResponse } from '@snapbuild/shared';
 import { api, ApiClientError } from '../../lib/api';
@@ -334,6 +335,16 @@ export function AdminOverviewPanel({
   const totalUsers = totals.totalUsers ?? 0;
   const activeUsers = totals.activeUsers ?? 0;
   const bannedUsers = totals.bannedUsers ?? 0;
+  const tokensToday = totals.tokensToday ?? 0;
+  const cachedTokensToday = totals.cachedTokensToday ?? 0;
+  const cacheHitRate =
+    tokensToday > 0 && cachedTokensToday > 0
+      ? Math.min(100, (cachedTokensToday / tokensToday) * 100)
+      : 0;
+  const cacheHitRateLabel =
+    cacheHitRate === 0 || cacheHitRate === 100
+      ? `${cacheHitRate.toFixed(0)}%`
+      : `${cacheHitRate.toFixed(1)}%`;
   const avatarsBytes = storage.avatarsBytes ?? 0;
   const sumStorageBytes =
     storage.dbBytes + storage.attachmentsBytes + storage.backupsBytes + avatarsBytes;
@@ -365,8 +376,8 @@ export function AdminOverviewPanel({
         </button>
       </div>
 
-      {/* 5 列核心 KPI 卡片 */}
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+      {/* 6 列核心 KPI 卡片（3 × 2 匀称网格） */}
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
         {/* 卡片 1：注册用户与状态（点击直达用户管理） */}
         <button
           type="button"
@@ -456,7 +467,59 @@ export function AdminOverviewPanel({
           </div>
         </div>
 
-        {/* 卡片 4：分享、举报与访问 */}
+        {/* 卡片 4：今日 Token 消耗与 Prompt Caching 缓存命中 */}
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+            <span>今日 Token 与缓存</span>
+            <Zap className="h-4 w-4 text-[var(--status-success)]" />
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+            <div
+              className="flex items-baseline gap-1.5"
+              title={`今日总计消耗 ${tokensToday.toLocaleString()} Tokens`}
+            >
+              <span className="font-mono tabular-nums text-[24px] font-semibold text-[var(--text-primary)]">
+                {formatNumberCompact(tokensToday)}
+              </span>
+              <span className="text-[12px] text-[var(--text-muted)]">Tok</span>
+            </div>
+            {cachedTokensToday > 0 ? (
+              <span
+                title={`Prompt Caching 今日命中 ${cachedTokensToday.toLocaleString()} Tokens，命中率 ${cacheHitRateLabel}`}
+                className="rounded-full border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2 py-0.5 font-mono tabular-nums text-[10.5px] font-medium text-[var(--status-success)]"
+              >
+                命中 {cacheHitRateLabel}
+              </span>
+            ) : (
+              <span
+                title="今日暂无 Prompt Caching 缓存命中记录"
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]"
+              >
+                命中 0%
+              </span>
+            )}
+          </div>
+          <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11.5px] text-[var(--text-muted)]">
+            <span
+              className="font-mono tabular-nums"
+              title={`今日 Prompt Caching 命中 ${cachedTokensToday.toLocaleString()} Tokens`}
+            >
+              缓存命中{' '}
+              <strong className="font-medium text-[var(--text-secondary)]">
+                {formatNumberCompact(cachedTokensToday)}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('audit')}
+              className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent-focus)] cursor-pointer"
+            >
+              明细 →
+            </button>
+          </div>
+        </div>
+
+        {/* 卡片 5：分享、举报与访问 */}
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
           <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
             <span>公开分享与审核</span>
@@ -489,7 +552,7 @@ export function AdminOverviewPanel({
           </div>
         </div>
 
-        {/* 卡片 5：扩展生态与附件 */}
+        {/* 卡片 6：扩展生态与附件 */}
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
           <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
             <span>能力生态与附件</span>
@@ -679,6 +742,45 @@ export function AdminOverviewPanel({
               {siteConfig.generateRateLimitPerMin === 0
                 ? '不限'
                 : `${siteConfig.generateRateLimitPerMin} 次/分`}
+            </strong>
+          </span>
+          <span>
+            默认日额度：
+            <strong className="font-mono tabular-nums font-medium text-[var(--text-primary)]">
+              {(siteConfig.defaultDailyRunLimit ?? 0) === 0
+                ? '不限次'
+                : `${siteConfig.defaultDailyRunLimit} 次/日`}
+              {(siteConfig.defaultDailyTokenLimit ?? 0) > 0
+                ? ` · ${formatNumberCompact(siteConfig.defaultDailyTokenLimit)} Tok`
+                : ''}
+            </strong>
+          </span>
+          <span>
+            个人 BYOK：
+            <strong
+              className={cn(
+                'font-medium',
+                siteConfig.allowUserByok
+                  ? 'text-[var(--status-success)]'
+                  : 'text-[var(--text-muted)]',
+              )}
+            >
+              {siteConfig.allowUserByok ? '允许' : '关闭'}
+            </strong>
+          </span>
+          <span>
+            定时热备：
+            <strong
+              className={cn(
+                'font-mono tabular-nums font-medium',
+                siteConfig.autoBackupEnabled
+                  ? 'text-[var(--status-success)]'
+                  : 'text-[var(--text-muted)]',
+              )}
+            >
+              {siteConfig.autoBackupEnabled
+                ? `每 ${siteConfig.autoBackupIntervalHours}h`
+                : '关闭'}
             </strong>
           </span>
         </div>

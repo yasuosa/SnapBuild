@@ -205,9 +205,19 @@ export function issueAdminSessionCookie(db: DatabaseSync, c: Context): AdminSess
     expiresAt,
   });
 
+  // 清理旧版本遗留的 /api/admin 路径 Cookie，避免同名双 Cookie 覆盖新会话
+  const clearLegacyStr = buildSetCookieString(ADMIN_SESSION_COOKIE_NAME, '', {
+    maxAge: 0,
+    path: '/api/admin',
+    httpOnly: true,
+    sameSite: 'Strict',
+    secure: isHttpsRequest(c),
+  });
+  c.header('Set-Cookie', clearLegacyStr, { append: true });
+
   const cookieStr = buildSetCookieString(ADMIN_SESSION_COOKIE_NAME, rawToken, {
     maxAge: ADMIN_SESSION_MAX_AGE_SECONDS,
-    path: '/api/admin',
+    path: '/api',
     httpOnly: true,
     sameSite: 'Strict',
     secure: isHttpsRequest(c),
@@ -218,14 +228,17 @@ export function issueAdminSessionCookie(db: DatabaseSync, c: Context): AdminSess
 }
 
 export function clearAdminSessionCookie(c: Context): void {
-  const cookieStr = buildSetCookieString(ADMIN_SESSION_COOKIE_NAME, '', {
-    maxAge: 0,
-    path: '/api/admin',
-    httpOnly: true,
-    sameSite: 'Strict',
-    secure: isHttpsRequest(c),
-  });
-  c.header('Set-Cookie', cookieStr, { append: true });
+  const secure = isHttpsRequest(c);
+  for (const cookiePath of ['/api', '/api/admin']) {
+    const cookieStr = buildSetCookieString(ADMIN_SESSION_COOKIE_NAME, '', {
+      maxAge: 0,
+      path: cookiePath,
+      httpOnly: true,
+      sameSite: 'Strict',
+      secure,
+    });
+    c.header('Set-Cookie', cookieStr, { append: true });
+  }
 }
 
 export function resolveActiveAdminSession(db: DatabaseSync, c: Context): AdminSessionRecord | null {

@@ -3,9 +3,11 @@ import { z } from 'zod';
 import type {
   CustomTemplateListResponse,
   InstalledPluginDetailResponse,
+  InstalledPluginItem,
   InstalledPluginListResponse,
   MarketplaceCatalogResponse,
   PluginKind,
+  PluginManifest,
   RegistrySyncResponse,
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
@@ -22,6 +24,7 @@ import {
   updateInstalledPlugin,
   uploadCustomCodePlugin,
 } from '../services/marketplaceService.js';
+import { isAdminRequest, requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
 import { AppError } from '../utils/httpError.js';
 
 const configValueSchema = z.union([z.string(), z.number(), z.boolean()]);
@@ -75,27 +78,76 @@ async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise
 
 const VALID_KINDS = new Set<PluginKind>(['provider', 'tool', 'mcp', 'skill', 'template']);
 
+function sanitizeManifestForNonAdmin(manifest: PluginManifest): PluginManifest {
+  const { codeUrl, mcpPreset, ...rest } = manifest;
+  return {
+    ...rest,
+    ...(codeUrl ? { requiresCodeExecution: true } : {}),
+    ...(mcpPreset
+      ? {
+          mcpPreset: {
+            slug: mcpPreset.slug,
+            transport: mcpPreset.transport,
+            approvalPolicy: mcpPreset.approvalPolicy,
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * 对非管理员请求脱敏已安装插件敏感信息：清空 maskedSecrets、config、manifest.codeUrl
+ * 及任何运行时附加的 codeUrl/lastError 字段，防止泄露内部端点或密钥掩码。
+ */
+function sanitizeInstalledPluginForNonAdmin(p: InstalledPluginItem): InstalledPluginItem {
+  const sanitized: InstalledPluginItem & { codeUrl?: null; lastError?: null } = {
+    ...p,
+    manifest: sanitizeManifestForNonAdmin(p.manifest),
+    config: {},
+    maskedSecrets: {},
+    ...('codeUrl' in p ? { codeUrl: null } : {}),
+    ...('lastError' in p ? { lastError: null } : {}),
+  };
+  return sanitized;
+}
+
 export function createMarketplaceRoutes(): Hono {
   const router = new Hono();
 
   router.get('/marketplace/catalog', (c) => {
     const db = getDb();
+    const isAdmin = isAdminRequest(c);
     const rawKind = (c.req.query('kind') ?? '').trim() as PluginKind;
     const kind = VALID_KINDS.has(rawKind) ? rawKind : undefined;
     const q = (c.req.query('q') ?? '').trim() || undefined;
-    const body: MarketplaceCatalogResponse = getMarketplaceCatalog(db, { kind, q });
+    const catalog = getMarketplaceCatalog(db, { kind, q });
+    const body: MarketplaceCatalogResponse = isAdmin
+      ? catalog
+      : {
+          items: catalog.items.map((item) => ({
+            ...item,
+            manifest: sanitizeManifestForNonAdmin(item.manifest),
+            installedPlugin: item.installedPlugin
+              ? sanitizeInstalledPluginForNonAdmin(item.installedPlugin)
+              : null,
+          })),
+          registries: [],
+        };
     return c.json(body);
   });
 
   router.get('/marketplace/installed', (c) => {
     const db = getDb();
+    const isAdmin = isAdminRequest(c);
+    const rawPlugins = listInstalledPlugins(db);
+    const plugins = isAdmin ? rawPlugins : rawPlugins.map(sanitizeInstalledPluginForNonAdmin);
     const body: InstalledPluginListResponse = {
-      plugins: listInstalledPlugins(db),
+      plugins,
     };
     return c.json(body);
   });
 
-  router.post('/marketplace/install', async (c) => {
+  router.post('/marketplace/install', requireAdminRoleMiddleware, async (c) => {
     const input = await parseBody(c, installPluginSchema);
     const db = getDb();
     const plugin = await installMarketplacePlugin(db, input);
@@ -103,7 +155,7 @@ export function createMarketplaceRoutes(): Hono {
     return c.json(body, 201);
   });
 
-  router.post('/marketplace/upload-code', async (c) => {
+  router.post('/marketplace/upload-code', requireAdminRoleMiddleware, async (c) => {
     const input = await parseBody(c, uploadCodePluginSchema);
     if (input.confirmCodeExecution !== true) {
       throw new AppError(
@@ -121,7 +173,7 @@ export function createMarketplaceRoutes(): Hono {
     return c.json(body, 201);
   });
 
-  router.patch('/marketplace/installed/:pluginId', async (c) => {
+  router.patch('/marketplace/installed/:pluginId', requireAdminRoleMiddleware, async (c) => {
     const pluginId = c.req.param('pluginId');
     const input = await parseBody(c, updateInstalledPluginSchema);
     const db = getDb();
@@ -130,21 +182,21 @@ export function createMarketplaceRoutes(): Hono {
     return c.json(body);
   });
 
-  router.delete('/marketplace/installed/:pluginId', async (c) => {
+  router.delete('/marketplace/installed/:pluginId', requireAdminRoleMiddleware, async (c) => {
     const pluginId = c.req.param('pluginId');
     const db = getDb();
     await uninstallMarketplacePlugin(db, pluginId);
     return c.json({ ok: true });
   });
 
-  router.post('/marketplace/registries', async (c) => {
+  router.post('/marketplace/registries', requireAdminRoleMiddleware, async (c) => {
     const input = await parseBody(c, addRegistrySchema);
     const db = getDb();
     const registry = await addMarketplaceRegistry(db, input);
     return c.json({ registry }, 201);
   });
 
-  router.post('/marketplace/registries/:id/sync', async (c) => {
+  router.post('/marketplace/registries/:id/sync', requireAdminRoleMiddleware, async (c) => {
     const registryId = c.req.param('id');
     const db = getDb();
     const result: RegistrySyncResponse = await syncMarketplaceRegistry(
@@ -155,7 +207,7 @@ export function createMarketplaceRoutes(): Hono {
     return c.json(result);
   });
 
-  router.delete('/marketplace/registries/:id', (c) => {
+  router.delete('/marketplace/registries/:id', requireAdminRoleMiddleware, (c) => {
     const registryId = c.req.param('id');
     const db = getDb();
     deleteMarketplaceRegistry(db, registryId);

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Gauge,
   KeyRound,
   Loader2,
   LogOut,
@@ -22,7 +23,7 @@ import { api, ApiClientError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { formatRelativeTime } from '../../lib/time';
 import { toast } from '../../stores/useToastStore';
-import { formatDateTime, formatShortDateTime } from './adminFormat';
+import { formatDateTime, formatNumberCompact, formatShortDateTime } from './adminFormat';
 
 interface AdminUsersPanelProps {
   onUnauthorized: () => void;
@@ -41,6 +42,118 @@ const ROLE_OPTIONS: Array<{ id: '' | UserRole; label: string }> = [
 ];
 
 const PAGE_SIZE = 15;
+const MAX_DAILY_RUN_OVERRIDE = 10_000;
+const MAX_DAILY_TOKEN_OVERRIDE = 100_000_000;
+
+const RUN_OVERRIDE_PRESETS: Array<{ label: string; value: string }> = [
+  { label: '继承默认', value: '' },
+  { label: '无限 (0)', value: '0' },
+  { label: '50 次', value: '50' },
+  { label: '200 次', value: '200' },
+];
+
+const TOKEN_OVERRIDE_PRESETS: Array<{ label: string; value: string }> = [
+  { label: '继承默认', value: '' },
+  { label: '无限 (0)', value: '0' },
+  { label: '500k', value: '500000' },
+  { label: '2M', value: '2000000' },
+  { label: '10M', value: '10000000' },
+];
+
+function parseQuotaOverrideInput(
+  raw: string,
+  max: number,
+  label: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: true, value: null };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${label}须留空（继承全站默认）或填写 0 ~ ${max.toLocaleString()} 的整数`,
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 0 || num > max) {
+    return {
+      ok: false,
+      error: `${label}超出有效范围，请填写 0 ~ ${max.toLocaleString()} 的整数`,
+    };
+  }
+  return { ok: true, value: num };
+}
+
+function describeOverrideValue(
+  raw: string,
+  unit: 'runs' | 'tokens',
+): { label: string; tone: 'default' | 'unlimited' | 'custom' | 'invalid' } {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { label: '继承全站默认', tone: 'default' };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { label: '格式无效', tone: 'invalid' };
+  }
+  const num = Number(trimmed);
+  const max = unit === 'runs' ? MAX_DAILY_RUN_OVERRIDE : MAX_DAILY_TOKEN_OVERRIDE;
+  if (!Number.isSafeInteger(num) || num < 0 || num > max) {
+    return { label: '超出范围', tone: 'invalid' };
+  }
+  if (num === 0) {
+    return { label: '无限制', tone: 'unlimited' };
+  }
+  return {
+    label:
+      unit === 'runs'
+        ? `每日 ${num.toLocaleString()} 次`
+        : `每日 ${formatNumberCompact(num)} Tokens`,
+    tone: 'custom',
+  };
+}
+
+function formatOverrideSummary(user: AdminUserItem): {
+  hasOverride: boolean;
+  shortLabel: string;
+  tooltip: string;
+} {
+  const hasRun =
+    user.dailyRunLimitOverride !== undefined && user.dailyRunLimitOverride !== null;
+  const hasToken =
+    user.dailyTokenLimitOverride !== undefined && user.dailyTokenLimitOverride !== null;
+  if (!hasRun && !hasToken) {
+    return { hasOverride: false, shortLabel: '', tooltip: '继承全站默认日额度' };
+  }
+
+  const shortParts: string[] = [];
+  const tipParts: string[] = [];
+
+  if (hasRun) {
+    const val = user.dailyRunLimitOverride!;
+    shortParts.push(val === 0 ? '次:无限' : `次:${formatNumberCompact(val)}`);
+    tipParts.push(
+      val === 0
+        ? '每日生成次数：无限制（独立覆盖）'
+        : `每日生成次数上限：${val.toLocaleString()} 次（独立覆盖）`,
+    );
+  }
+  if (hasToken) {
+    const val = user.dailyTokenLimitOverride!;
+    shortParts.push(val === 0 ? 'Tok:无限' : `Tok:${formatNumberCompact(val)}`);
+    tipParts.push(
+      val === 0
+        ? '每日 Token 上限：无限制（独立覆盖）'
+        : `每日 Token 上限：${val.toLocaleString()}（独立覆盖）`,
+    );
+  }
+
+  return {
+    hasOverride: true,
+    shortLabel: shortParts.join(' · '),
+    tooltip: tipParts.join('\n'),
+  };
+}
 
 const AVATAR_TONES = [
   'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/25',
@@ -182,6 +295,12 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
     nextRole: UserRole;
   } | null>(null);
 
+  // 独立额度覆盖弹窗状态
+  const [quotaTarget, setQuotaTarget] = useState<AdminUserItem | null>(null);
+  const [quotaRunInput, setQuotaRunInput] = useState('');
+  const [quotaTokenInput, setQuotaTokenInput] = useState('');
+  const [quotaError, setQuotaError] = useState<string | null>(null);
+
   // 仅当去空白后的查询词确实变化时才防抖更新并回退第 1 页，避免首屏重复请求
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -194,10 +313,12 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
   }, [searchInput, debouncedQuery]);
 
   useEffect(() => {
-    if (!banTarget && !roleTarget) return;
+    if (!banTarget && !roleTarget && !quotaTarget) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || mutatingId) return;
-      if (roleTarget) {
+      if (quotaTarget) {
+        setQuotaTarget(null);
+      } else if (roleTarget) {
         setRoleTarget(null);
       } else if (banTarget) {
         setBanTarget(null);
@@ -205,7 +326,7 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [banTarget, roleTarget, mutatingId]);
+  }, [banTarget, roleTarget, quotaTarget, mutatingId]);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -334,6 +455,74 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
     }
   };
 
+  const openQuotaModal = (user: AdminUserItem) => {
+    setQuotaTarget(user);
+    setQuotaRunInput(
+      user.dailyRunLimitOverride === null || user.dailyRunLimitOverride === undefined
+        ? ''
+        : String(user.dailyRunLimitOverride),
+    );
+    setQuotaTokenInput(
+      user.dailyTokenLimitOverride === null || user.dailyTokenLimitOverride === undefined
+        ? ''
+        : String(user.dailyTokenLimitOverride),
+    );
+    setQuotaError(null);
+  };
+
+  const handleSaveQuota = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quotaTarget || mutatingId) return;
+
+    const parsedRun = parseQuotaOverrideInput(
+      quotaRunInput,
+      MAX_DAILY_RUN_OVERRIDE,
+      '每日生成次数上限',
+    );
+    if (!parsedRun.ok) {
+      setQuotaError(parsedRun.error);
+      return;
+    }
+
+    const parsedToken = parseQuotaOverrideInput(
+      quotaTokenInput,
+      MAX_DAILY_TOKEN_OVERRIDE,
+      '每日 Token 上限',
+    );
+    if (!parsedToken.ok) {
+      setQuotaError(parsedToken.error);
+      return;
+    }
+
+    setQuotaError(null);
+    setMutatingId(quotaTarget.id);
+    try {
+      const res = await api.updateAdminUser(quotaTarget.id, {
+        dailyRunLimitOverride: parsedRun.value,
+        dailyTokenLimitOverride: parsedToken.value,
+      });
+      setItems((prev) => prev.map((it) => (it.id === quotaTarget.id ? res.user : it)));
+      setQuotaTarget(null);
+      toast.success(
+        `已更新 ${res.user.displayName} 的独立额度策略`,
+        parsedRun.value === null && parsedToken.value === null
+          ? '已恢复继承全站默认日额度'
+          : '独立额度配置已保存并立即生效',
+      );
+      await loadUsers();
+    } catch (err) {
+      if (isAdminUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      const message = err instanceof Error ? err.message : '保存用户独立额度失败';
+      setQuotaError(message);
+      toast.error('更新用户额度失败', message);
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
@@ -343,7 +532,7 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
         <div>
           <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">用户与账号管理</h2>
           <p className="text-[12px] text-[var(--text-muted)]">
-            共 <span className="font-mono tabular-nums">{total}</span> 位注册用户，支持封禁处置、强制下线全部设备与角色权限调整
+            共 <span className="font-mono tabular-nums">{total}</span> 位注册用户，支持今日用量审计、独立额度覆盖、封禁处置、强制下线与角色调整
           </p>
         </div>
 
@@ -436,6 +625,7 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
                 <th className="px-3 py-2.5">角色</th>
                 <th className="px-3 py-2.5">状态</th>
                 <th className="px-3 py-2.5">资产与在线设备</th>
+                <th className="px-3 py-2.5">今日用量与额度</th>
                 <th className="px-3 py-2.5">最近登录 / 注册</th>
                 <th className="px-4 py-2.5 text-right">管理操作</th>
               </tr>
@@ -443,7 +633,7 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {loading && items.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--text-muted)]">
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--text-muted)]">
                     <span className="inline-flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin" />
                       <span>正在加载注册用户…</span>
@@ -452,7 +642,7 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--text-muted)]">
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--text-muted)]">
                     当前筛选条件下暂无匹配用户
                   </td>
                 </tr>
@@ -461,6 +651,15 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
                   const busy = mutatingId === user.id;
                   const nextRole: UserRole = user.role === 'admin' ? 'user' : 'admin';
                   const canKick = user.activeDevicesCount > 0 || user.status === 'active';
+                  const todayRuns = user.todayRuns ?? 0;
+                  const todayByokRuns = user.todayByokRuns ?? 0;
+                  const todayTokens = user.todayTokens ?? 0;
+                  const todayCachedTokens = user.todayCachedTokens ?? 0;
+                  const cacheHitPct =
+                    todayTokens > 0 && todayCachedTokens > 0
+                      ? Math.min(100, Math.round((todayCachedTokens / todayTokens) * 1000) / 10)
+                      : 0;
+                  const overrideMeta = formatOverrideSummary(user);
 
                   return (
                     <tr
@@ -560,6 +759,71 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
                         </div>
                       </td>
 
+                      {/* 今日用量与独立额度覆盖列 */}
+                      <td className="px-3 py-3 align-top whitespace-nowrap">
+                        <div className="space-y-1 font-mono tabular-nums text-[11.5px]">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={
+                                todayRuns > 0
+                                  ? 'font-medium text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }
+                            >
+                              {todayRuns} 次
+                            </span>
+                            {todayByokRuns > 0 && (
+                              <span
+                                title={`其中 ${todayByokRuns} 次使用用户个人 BYOK Key，不扣站点日额度`}
+                                className="inline-flex items-center gap-0.5 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-[var(--accent-focus)]"
+                              >
+                                <KeyRound className="h-2.5 w-2.5" />
+                                <span>BYOK {todayByokRuns}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className="flex items-center gap-1.5 text-[11px]"
+                            title={
+                              todayCachedTokens > 0
+                                ? `今日消耗 ${todayTokens.toLocaleString()} Tokens，其中缓存命中 ${todayCachedTokens.toLocaleString()} Tokens（命中率 ${cacheHitPct}%）`
+                                : `今日消耗 ${todayTokens.toLocaleString()} Tokens`
+                            }
+                          >
+                            <span
+                              className={
+                                todayTokens > 0
+                                  ? 'text-[var(--text-secondary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }
+                            >
+                              {formatNumberCompact(todayTokens)} Tok
+                            </span>
+                            {todayCachedTokens > 0 && (
+                              <span className="inline-flex items-center rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--status-success)]">
+                                缓存 {cacheHitPct}%
+                              </span>
+                            )}
+                          </div>
+
+                          {overrideMeta.hasOverride && (
+                            <div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => openQuotaModal(user)}
+                                title={`${overrideMeta.tooltip}\n点击调整独立额度`}
+                                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-focus)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)] hover:opacity-85 disabled:opacity-50 cursor-pointer"
+                              >
+                                <Gauge className="h-2.5 w-2.5 shrink-0" />
+                                <span>独立额度 · {overrideMeta.shortLabel}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+
                       {/* 最近登录与注册时间列 */}
                       <td className="px-3 py-3 align-top whitespace-nowrap text-[11.5px]">
                         <div
@@ -582,7 +846,26 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
 
                       {/* 操作列 */}
                       <td className="px-4 py-3 text-right align-top whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => openQuotaModal(user)}
+                            title={
+                              overrideMeta.hasOverride
+                                ? `已配置独立额度覆盖：${overrideMeta.shortLabel}`
+                                : '配置该用户的每日生成次数与 Token 独立额度覆盖'
+                            }
+                            className={cn(
+                              'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors disabled:opacity-50 cursor-pointer',
+                              overrideMeta.hasOverride
+                                ? 'border-[var(--accent-focus)]/40 bg-[var(--accent-soft)] text-[var(--accent-focus)] hover:opacity-90'
+                                : 'border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+                            )}
+                          >
+                            <Gauge className="h-3 w-3" />
+                            <span>额度设置</span>
+                          </button>
                           {user.status === 'active' ? (
                             <button
                               type="button"
@@ -837,6 +1120,230 @@ export function AdminUsersPanel({ onUnauthorized }: AdminUsersPanelProps) {
           </div>
         </div>
       )}
+
+      {/* 独立额度覆盖设置弹窗 */}
+      {quotaTarget && (() => {
+        const runPreview = describeOverrideValue(quotaRunInput, 'runs');
+        const tokenPreview = describeOverrideValue(quotaTokenInput, 'tokens');
+        const targetTodayRuns = quotaTarget.todayRuns ?? 0;
+        const targetTodayByokRuns = quotaTarget.todayByokRuns ?? 0;
+        const targetTodayTokens = quotaTarget.todayTokens ?? 0;
+        const targetTodayCached = quotaTarget.todayCachedTokens ?? 0;
+        const targetCachePct =
+          targetTodayTokens > 0 && targetTodayCached > 0
+            ? Math.min(100, Math.round((targetTodayCached / targetTodayTokens) * 1000) / 10)
+            : 0;
+        const hasInvalidInput = runPreview.tone === 'invalid' || tokenPreview.tone === 'invalid';
+
+        return (
+          <div
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !mutatingId) setQuotaTarget(null);
+            }}
+          >
+            <form
+              onSubmit={(e) => void handleSaveQuota(e)}
+              className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
+                <div className="flex items-center gap-2 text-[var(--text-primary)]">
+                  <Gauge className="h-4 w-4 text-[var(--accent-focus)]" />
+                  <span className="text-[13.5px] font-semibold">用户独立额度设置</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(mutatingId)}
+                  onClick={() => setQuotaTarget(null)}
+                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="space-y-4 p-4">
+                {/* 用户摘要与今日实际用量参考 */}
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-[var(--text-primary)]">
+                      {quotaTarget.displayName}
+                    </span>
+                    {quotaTarget.email && (
+                      <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                        {quotaTarget.email}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
+                    <span>
+                      今日生成：{targetTodayRuns} 次
+                      {targetTodayByokRuns > 0 ? `（含 BYOK ${targetTodayByokRuns} 次）` : ''}
+                    </span>
+                    <span>
+                      今日 Token：{formatNumberCompact(targetTodayTokens)}
+                      {targetTodayCached > 0 ? `（缓存 ${targetCachePct}%）` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 每日生成次数上限覆盖 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="admin-quota-run-limit"
+                      className="text-[12px] font-medium text-[var(--text-secondary)]"
+                    >
+                      每日生成次数覆盖（dailyRunLimitOverride）
+                    </label>
+                    <span
+                      className={cn(
+                        'rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+                        runPreview.tone === 'invalid'
+                          ? 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                          : runPreview.tone === 'unlimited'
+                            ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                            : runPreview.tone === 'custom'
+                              ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]',
+                      )}
+                    >
+                      {runPreview.label}
+                    </span>
+                  </div>
+
+                  <input
+                    id="admin-quota-run-limit"
+                    type="text"
+                    inputMode="numeric"
+                    autoFocus
+                    value={quotaRunInput}
+                    onChange={(e) => {
+                      setQuotaRunInput(e.target.value);
+                      if (quotaError) setQuotaError(null);
+                    }}
+                    placeholder="留空继承全站默认，填 0 表示无限…"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono tabular-nums text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    {RUN_OVERRIDE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setQuotaRunInput(preset.value);
+                          if (quotaError) setQuotaError(null);
+                        }}
+                        className={cn(
+                          'h-6.5 rounded border px-2 font-mono text-[10.5px] transition-colors cursor-pointer',
+                          quotaRunInput.trim() === preset.value
+                            ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 每日 Token 上限覆盖 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="admin-quota-token-limit"
+                      className="text-[12px] font-medium text-[var(--text-secondary)]"
+                    >
+                      每日 Token 上限覆盖（dailyTokenLimitOverride）
+                    </label>
+                    <span
+                      className={cn(
+                        'rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none',
+                        tokenPreview.tone === 'invalid'
+                          ? 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                          : tokenPreview.tone === 'unlimited'
+                            ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                            : tokenPreview.tone === 'custom'
+                              ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]',
+                      )}
+                    >
+                      {tokenPreview.label}
+                    </span>
+                  </div>
+
+                  <input
+                    id="admin-quota-token-limit"
+                    type="text"
+                    inputMode="numeric"
+                    value={quotaTokenInput}
+                    onChange={(e) => {
+                      setQuotaTokenInput(e.target.value);
+                      if (quotaError) setQuotaError(null);
+                    }}
+                    placeholder="留空继承全站默认，填 0 表示无限…"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono tabular-nums text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    {TOKEN_OVERRIDE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setQuotaTokenInput(preset.value);
+                          if (quotaError) setQuotaError(null);
+                        }}
+                        className={cn(
+                          'h-6.5 rounded border px-2 font-mono text-[10.5px] transition-colors cursor-pointer',
+                          quotaTokenInput.trim() === preset.value
+                            ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  留空表示跟随「站点与备份」中的全站默认额度；填 <code className="font-mono">0</code>{' '}
+                  表示对该用户放开上限。用户使用个人 BYOK Key 时始终不扣站内日额度。
+                </p>
+
+                {quotaError && (
+                  <div className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{quotaError}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-3">
+                <button
+                  type="button"
+                  disabled={Boolean(mutatingId)}
+                  onClick={() => setQuotaTarget(null)}
+                  className="h-8 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={Boolean(mutatingId) || hasInvalidInput}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-3.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {mutatingId === quotaTarget.id && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  <span>保存额度设置</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 }

@@ -22,6 +22,13 @@ export interface SiteOpsConfig {
   requireLogin: boolean;
   allowUserRegistration: boolean;
   requireEmailVerification: boolean;
+  defaultDailyRunLimit: number;
+  defaultDailyTokenLimit: number;
+  allowUserByok: boolean;
+  allowGuestTrialRuns: number;
+  autoBackupEnabled: boolean;
+  autoBackupIntervalHours: number;
+  autoBackupRetentionCount: number;
 }
 
 export interface PublicSiteConfigResponse {
@@ -30,6 +37,8 @@ export interface PublicSiteConfigResponse {
   requireLogin: boolean;
   allowUserRegistration: boolean;
   requireEmailVerification: boolean;
+  allowUserByok: boolean;
+  allowGuestTrialRuns: number;
 }
 
 export interface AdminAuthStatusResponse {
@@ -64,6 +73,8 @@ export interface AdminOverviewResponse {
     totalUsers: number;
     activeUsers: number;
     bannedUsers: number;
+    tokensToday?: number;
+    cachedTokensToday?: number;
   };
   storage: {
     dbBytes: number;
@@ -159,6 +170,8 @@ export interface AdminRunItem {
   toolCallCount: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  isByok?: boolean;
   durationMs: number;
   errorCode: string | null;
   errorMessage: string | null;
@@ -229,6 +242,12 @@ export interface AdminUserItem {
   sharesCount: number;
   activeDevicesCount: number;
   lastLoginAt: number | null;
+  dailyRunLimitOverride?: number | null;
+  dailyTokenLimitOverride?: number | null;
+  todayRuns?: number;
+  todayByokRuns?: number;
+  todayTokens?: number;
+  todayCachedTokens?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -238,6 +257,8 @@ export interface AdminUpdateUserRequest {
   banReason?: string | null;
   role?: UserRole;
   emailVerified?: boolean;
+  dailyRunLimitOverride?: number | null;
+  dailyTokenLimitOverride?: number | null;
 }
 
 export interface AdminUpdateUserResponse {
