@@ -275,13 +275,14 @@ export function ArtifactWorkbench() {
                 aria-label="视觉点选修改 (Alt+I)"
                 aria-pressed={inspectMode}
                 className={cn(
-                  'flex h-7 w-7 items-center justify-center rounded-md border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                  'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
                   inspectMode
                     ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                 )}
               >
                 <Crosshair className="h-3.5 w-3.5" />
+                <span>点选</span>
               </button>
 
               <button

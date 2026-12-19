@@ -1,4 +1,4 @@
-import type { AgentMode, GenerationRunStatus } from './agent.js';
+import type { AgentMode, AgentStopReason, GenerationRunStatus } from './agent.js';
 import type { MailDeliveryMode, OAuthProviderId, UserRole, UserStatus } from './auth.js';
 import type { PluginKind, PluginSourceType } from './marketplace.js';
 import type { McpServerStatus, McpTransportType } from './mcp.js';
@@ -23,6 +23,9 @@ export interface SiteOpsConfig {
   allowPublicShares: boolean;
   allowStdioMcp: boolean;
   maxAgentSteps: number;
+  maxAutoContinuations: number;
+  maxTotalAgentSteps: number;
+  maxAgentDurationSec: number;
   generateRateLimitPerMin: number;
   requireLogin: boolean;
   allowUserRegistration: boolean;
@@ -186,6 +189,9 @@ export interface AdminRunItem {
   cachedInputTokens?: number;
   isByok?: boolean;
   durationMs: number;
+  stopReason?: AgentStopReason;
+  continuationCount?: number;
+  parentRunId?: string | null;
   errorCode: string | null;
   errorMessage: string | null;
   createdAt: number;

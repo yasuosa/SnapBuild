@@ -54,6 +54,9 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   allowPublicShares: true,
   allowStdioMcp: true,
   maxAgentSteps: 10,
+  maxAutoContinuations: 1,
+  maxTotalAgentSteps: 24,
+  maxAgentDurationSec: 420,
   generateRateLimitPerMin: 0,
   requireLogin: true,
   allowUserRegistration: true,
@@ -66,6 +69,15 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   autoBackupIntervalHours: 24,
   autoBackupRetentionCount: 7,
 };
+
+const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
+
+const AGENT_DURATION_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '3分', value: 180 },
+  { label: '5分', value: 300 },
+  { label: '7分', value: 420 },
+  { label: '10分', value: 600 },
+];
 
 const DAILY_RUN_LIMIT_PRESETS: Array<{ label: string; value: number }> = [
   { label: '不限', value: 0 },
@@ -183,9 +195,28 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
       ...(raw?.announcement ?? {}),
     },
   };
+  const maxAgentSteps = clampInt(merged.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps);
   return {
     ...merged,
-    maxAgentSteps: clampInt(merged.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
+    maxAgentSteps,
+    maxAutoContinuations: clampInt(
+      merged.maxAutoContinuations,
+      0,
+      3,
+      DEFAULT_CONFIG.maxAutoContinuations,
+    ),
+    maxTotalAgentSteps: clampInt(
+      merged.maxTotalAgentSteps,
+      maxAgentSteps,
+      40,
+      Math.max(maxAgentSteps, DEFAULT_CONFIG.maxTotalAgentSteps),
+    ),
+    maxAgentDurationSec: clampInt(
+      merged.maxAgentDurationSec,
+      120,
+      600,
+      DEFAULT_CONFIG.maxAgentDurationSec,
+    ),
     generateRateLimitPerMin: clampInt(
       merged.generateRateLimitPerMin,
       0,
@@ -235,6 +266,9 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.allowPublicShares === b.allowPublicShares &&
     a.allowStdioMcp === b.allowStdioMcp &&
     a.maxAgentSteps === b.maxAgentSteps &&
+    a.maxAutoContinuations === b.maxAutoContinuations &&
+    a.maxTotalAgentSteps === b.maxTotalAgentSteps &&
+    a.maxAgentDurationSec === b.maxAgentDurationSec &&
     a.generateRateLimitPerMin === b.generateRateLimitPerMin &&
     a.requireLogin === b.requireLogin &&
     a.allowUserRegistration === b.allowUserRegistration &&
@@ -603,13 +637,69 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSettings) return;
+
+    const rawMaxAgentSteps = Math.round(Number(draft.maxAgentSteps));
+    if (!Number.isFinite(rawMaxAgentSteps) || rawMaxAgentSteps < 4 || rawMaxAgentSteps > 20) {
+      toast.error('单阶段最大步数无效', 'Agent 单阶段最大工具步数有效范围为 4 ~ 20 步');
+      return;
+    }
+    const rawMaxAutoContinuations = Math.round(Number(draft.maxAutoContinuations));
+    if (
+      !Number.isFinite(rawMaxAutoContinuations) ||
+      rawMaxAutoContinuations < 0 ||
+      rawMaxAutoContinuations > 3
+    ) {
+      toast.error('自动续跑次数无效', '自动续跑最大次数有效范围为 0 ~ 3 次');
+      return;
+    }
+    const rawMaxTotalSteps = Math.round(Number(draft.maxTotalAgentSteps));
+    if (
+      !Number.isFinite(rawMaxTotalSteps) ||
+      rawMaxTotalSteps < rawMaxAgentSteps ||
+      rawMaxTotalSteps > 40
+    ) {
+      toast.error(
+        '总步数硬帽无效',
+        `单次任务总步数硬帽需在 ${rawMaxAgentSteps} ~ 40 步之间（不可小于单阶段步数）`,
+      );
+      return;
+    }
+    const rawMaxDurationSec = Math.round(Number(draft.maxAgentDurationSec));
+    if (
+      !Number.isFinite(rawMaxDurationSec) ||
+      rawMaxDurationSec < 120 ||
+      rawMaxDurationSec > 600
+    ) {
+      toast.error('单次任务耗时硬帽无效', '单次任务总耗时硬帽有效范围为 120 ~ 600 秒');
+      return;
+    }
+
+    const clampedMaxAgentSteps = clampInt(rawMaxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps);
     const payload: SiteOpsConfig = {
       ...draft,
       announcement: {
         ...draft.announcement,
         text: draft.announcement.text.trim(),
       },
-      maxAgentSteps: clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
+      maxAgentSteps: clampedMaxAgentSteps,
+      maxAutoContinuations: clampInt(
+        rawMaxAutoContinuations,
+        0,
+        3,
+        DEFAULT_CONFIG.maxAutoContinuations,
+      ),
+      maxTotalAgentSteps: clampInt(
+        rawMaxTotalSteps,
+        clampedMaxAgentSteps,
+        40,
+        Math.max(clampedMaxAgentSteps, DEFAULT_CONFIG.maxTotalAgentSteps),
+      ),
+      maxAgentDurationSec: clampInt(
+        rawMaxDurationSec,
+        120,
+        600,
+        DEFAULT_CONFIG.maxAgentDurationSec,
+      ),
       generateRateLimitPerMin: clampInt(
         draft.generateRateLimitPerMin,
         0,
@@ -1081,91 +1171,284 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
               </div>
             </div>
 
-            {/* 4. 配额与限流阈值 */}
-            <div className="grid grid-cols-1 gap-5 p-5 md:grid-cols-2">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-[13px] font-medium text-[var(--text-primary)]">
-                    Agent 单次最大工具步数
-                  </label>
-                  <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
-                    {draft.maxAgentSteps} 步
-                  </span>
+            {/* 4. Agent 执行上限、自动续跑与限流阈值 */}
+            <div className="space-y-4 p-5">
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+                {/* 单阶段最大工具步数 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[13px] font-medium text-[var(--text-primary)]">
+                      Agent 单阶段最大工具步数
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
+                      {draft.maxAgentSteps} 步
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={4}
+                      max={20}
+                      step={1}
+                      value={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
+                      onChange={(e) => {
+                        const nextSteps = Number(e.target.value);
+                        setDraft((prev) => ({
+                          ...prev,
+                          maxAgentSteps: nextSteps,
+                          maxTotalAgentSteps: Math.max(prev.maxTotalAgentSteps, nextSteps),
+                        }));
+                      }}
+                      className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={4}
+                      max={20}
+                      value={draft.maxAgentSteps}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          const nextSteps = Math.round(val);
+                          setDraft((prev) => ({
+                            ...prev,
+                            maxAgentSteps: nextSteps,
+                            maxTotalAgentSteps:
+                              nextSteps >= 4 && nextSteps <= 20
+                                ? Math.max(prev.maxTotalAgentSteps, nextSteps)
+                                : prev.maxTotalAgentSteps,
+                          }));
+                        }
+                      }}
+                      className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    有效范围 4 ~ 20 步，控制 Agent 每个执行阶段内循环调用工具与构建自愈的步数上限。
+                  </p>
                 </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min={4}
-                    max={20}
-                    step={1}
-                    value={draft.maxAgentSteps}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, maxAgentSteps: Number(e.target.value) }))
-                    }
-                    className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
-                  />
-                  <input
-                    type="number"
-                    min={4}
-                    max={20}
-                    value={draft.maxAgentSteps}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) {
-                        setDraft((prev) => ({ ...prev, maxAgentSteps: val }));
+
+                {/* 每分钟生成请求限流 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[13px] font-medium text-[var(--text-primary)]">
+                      每分钟生成请求限流
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
+                      {draft.generateRateLimitPerMin === 0
+                        ? '不限流'
+                        : `${draft.generateRateLimitPerMin} 次/分`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={0}
+                      max={120}
+                      step={1}
+                      value={draft.generateRateLimitPerMin}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          generateRateLimitPerMin: Number(e.target.value),
+                        }))
                       }
-                    }}
-                    className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
-                  />
+                      className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={draft.generateRateLimitPerMin}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({ ...prev, generateRateLimitPerMin: val }));
+                        }
+                      }}
+                      className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    有效范围 0 ~ 120（0 表示关闭限流），用于防止公网部署时接口被高频刷爆。
+                  </p>
                 </div>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  有效范围 4 ~ 20 步，控制 Agent 循环调用工具与构建自愈的上限。
-                </p>
               </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-[13px] font-medium text-[var(--text-primary)]">
-                    每分钟生成请求限流
-                  </label>
-                  <span className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[12px] font-semibold text-[var(--text-primary)]">
-                    {draft.generateRateLimitPerMin === 0
-                      ? '不限流'
-                      : `${draft.generateRateLimitPerMin} 次/分`}
-                  </span>
+              {/* 长任务有界自动续跑三项热配置旋钮 */}
+              <div className="grid grid-cols-1 gap-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4 md:grid-cols-3">
+                {/* 自动续跑次数上限 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      自动续跑次数上限
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {draft.maxAutoContinuations === 0
+                        ? '已关闭'
+                        : `最多 ${draft.maxAutoContinuations} 次`}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
+                    {AUTO_CONTINUATION_OPTIONS.map((count) => {
+                      const active = draft.maxAutoContinuations === count;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          onClick={() =>
+                            setDraft((prev) => ({ ...prev, maxAutoContinuations: count }))
+                          }
+                          className={cn(
+                            'h-7 rounded-md font-mono text-[11.5px] font-medium transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          {count === 0 ? '关闭' : `${count}次`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    有效范围 0 ~ 3 次（默认 1，0 即关闭自动续跑），触顶且仍有未完成任务或报错时自动接力收尾。
+                  </p>
                 </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min={0}
-                    max={120}
-                    step={1}
-                    value={draft.generateRateLimitPerMin}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        generateRateLimitPerMin: Number(e.target.value),
-                      }))
-                    }
-                    className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    max={120}
-                    value={draft.generateRateLimitPerMin}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) {
-                        setDraft((prev) => ({ ...prev, generateRateLimitPerMin: val }));
+
+                {/* 单次任务总步数硬帽 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-max-total-agent-steps"
+                      className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      单次任务总步数硬帽
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {draft.maxTotalAgentSteps} 步
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="range"
+                      min={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
+                      max={40}
+                      step={1}
+                      value={clampInt(
+                        draft.maxTotalAgentSteps,
+                        clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
+                        40,
+                        DEFAULT_CONFIG.maxTotalAgentSteps,
+                      )}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          maxTotalAgentSteps: Number(e.target.value),
+                        }))
                       }
-                    }}
-                    className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
-                  />
+                      className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                    />
+                    <input
+                      id="site-max-total-agent-steps"
+                      type="number"
+                      min={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
+                      max={40}
+                      value={draft.maxTotalAgentSteps}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({ ...prev, maxTotalAgentSteps: Math.round(val) }));
+                        }
+                      }}
+                      className="h-8 w-16 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    有效范围 {clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)} ~ 40 步（默认 24），跨自动续跑阶段的累计工具调用硬上限。
+                  </p>
                 </div>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  有效范围 0 ~ 120（0 表示关闭限流），用于防止公网部署时接口被高频刷爆。
-                </p>
+
+                {/* 单次任务总耗时硬帽 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-max-agent-duration-sec"
+                      className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      单次任务总耗时硬帽
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {draft.maxAgentDurationSec}s
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="range"
+                      min={120}
+                      max={600}
+                      step={10}
+                      value={clampInt(
+                        draft.maxAgentDurationSec,
+                        120,
+                        600,
+                        DEFAULT_CONFIG.maxAgentDurationSec,
+                      )}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          maxAgentDurationSec: Number(e.target.value),
+                        }))
+                      }
+                      className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                    />
+                    <input
+                      id="site-max-agent-duration-sec"
+                      type="number"
+                      min={120}
+                      max={600}
+                      step={10}
+                      value={draft.maxAgentDurationSec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({ ...prev, maxAgentDurationSec: Math.round(val) }));
+                        }
+                      }}
+                      className="h-8 w-18 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      120 ~ 600 秒（默认 420）
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {AGENT_DURATION_PRESETS.map((preset) => {
+                        const active = draft.maxAgentDurationSec === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                maxAgentDurationSec: preset.value,
+                              }))
+                            }
+                            className={cn(
+                              'h-5.5 rounded border px-1.5 font-mono text-[10px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 

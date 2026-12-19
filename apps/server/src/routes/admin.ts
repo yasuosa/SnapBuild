@@ -47,17 +47,22 @@ import {
 } from '../services/adminService.js';
 import { opsScheduler } from '../services/opsScheduler.js';
 import {
+  MAX_AGENT_DURATION_SEC,
   MAX_AGENT_STEPS_LIMIT,
   MAX_ANNOUNCEMENT_TEXT_LEN,
   MAX_AUTO_BACKUP_INTERVAL_HOURS,
   MAX_AUTO_BACKUP_RETENTION_COUNT,
+  MAX_AUTO_CONTINUATIONS,
   MAX_DAILY_RUN_LIMIT,
   MAX_DAILY_TOKEN_LIMIT,
   MAX_GENERATE_RATE_LIMIT_PER_MIN,
   MAX_GUEST_TRIAL_RUNS,
+  MAX_TOTAL_AGENT_STEPS_LIMIT,
+  MIN_AGENT_DURATION_SEC,
   MIN_AGENT_STEPS,
   MIN_AUTO_BACKUP_INTERVAL_HOURS,
   MIN_AUTO_BACKUP_RETENTION_COUNT,
+  MIN_AUTO_CONTINUATIONS,
 } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -112,6 +117,24 @@ const siteOpsPatchSchema = z.object({
     .int('Agent 最大步数必须为整数')
     .min(MIN_AGENT_STEPS, `Agent 最大步数不能小于 ${MIN_AGENT_STEPS}`)
     .max(MAX_AGENT_STEPS_LIMIT, `Agent 最大步数不能超过 ${MAX_AGENT_STEPS_LIMIT}`)
+    .optional(),
+  maxAutoContinuations: z
+    .number()
+    .int('单次任务自动续跑次数必须为整数')
+    .min(MIN_AUTO_CONTINUATIONS, `自动续跑次数不能小于 ${MIN_AUTO_CONTINUATIONS}`)
+    .max(MAX_AUTO_CONTINUATIONS, `自动续跑次数不能超过 ${MAX_AUTO_CONTINUATIONS}`)
+    .optional(),
+  maxTotalAgentSteps: z
+    .number()
+    .int('Agent 总步数上限必须为整数')
+    .min(MIN_AGENT_STEPS, `Agent 总步数上限不能小于 ${MIN_AGENT_STEPS}`)
+    .max(MAX_TOTAL_AGENT_STEPS_LIMIT, `Agent 总步数上限不能超过 ${MAX_TOTAL_AGENT_STEPS_LIMIT}`)
+    .optional(),
+  maxAgentDurationSec: z
+    .number()
+    .int('Agent 最长运行秒数必须为整数')
+    .min(MIN_AGENT_DURATION_SEC, `Agent 最长运行秒数不能小于 ${MIN_AGENT_DURATION_SEC}`)
+    .max(MAX_AGENT_DURATION_SEC, `Agent 最长运行秒数不能超过 ${MAX_AGENT_DURATION_SEC}`)
     .optional(),
   generateRateLimitPerMin: z
     .number()

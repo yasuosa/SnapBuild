@@ -9,10 +9,12 @@ import {
   ClipboardList,
   Clock,
   ExternalLink,
+  FastForward,
   FileCode2,
   FolderSearch,
   ListChecks,
   Loader2,
+  Pause,
   Plug,
   Puzzle,
   RefreshCw,
@@ -25,6 +27,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentMode,
+  AgentStopReason,
   AgentTaskItem,
   ApprovalDecision,
   GenerationRunStatus,
@@ -32,6 +35,7 @@ import type {
   SkillItem,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
+import type { LiveContinuationInfo } from '../../stores/useWorkspaceStore';
 
 interface AgentTraceTimelineProps {
   isStreaming: boolean;
@@ -45,6 +49,9 @@ interface AgentTraceTimelineProps {
   elapsedSec?: number;
   runDurationMs?: number;
   runStatus?: GenerationRunStatus;
+  stopReason?: AgentStopReason;
+  liveContinuation?: LiveContinuationInfo | null;
+  liveContinuationEvents?: LiveContinuationInfo[];
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
@@ -56,11 +63,13 @@ interface AgentTraceTimelineProps {
   runMode?: AgentMode;
   onSelectFile?: (path: string, preferDiff?: boolean) => void;
   onRetryGenerateCode?: () => void;
+  onPauseAndSave?: () => void;
 }
 
 type RenderNode =
   | { type: 'single'; step: GenerationStep }
-  | { type: 'readonly_group'; id: string; steps: GenerationStep[] };
+  | { type: 'readonly_group'; id: string; steps: GenerationStep[] }
+  | { type: 'continuation_divider'; info: LiveContinuationInfo };
 
 const READ_ONLY_TOOLS = new Set(['list_files', 'read_file', 'search_files', 'read_attachment']);
 const WRITE_TOOLS = new Set(['write_file', 'patch_file', 'delete_file', 'import_attachment']);
@@ -179,6 +188,9 @@ export function AgentTraceTimeline({
   elapsedSec = 0,
   runDurationMs,
   runStatus,
+  stopReason,
+  liveContinuation,
+  liveContinuationEvents,
   inputTokens = 0,
   outputTokens = 0,
   cachedInputTokens = 0,
@@ -190,6 +202,7 @@ export function AgentTraceTimeline({
   runMode,
   onSelectFile,
   onRetryGenerateCode,
+  onPauseAndSave,
 }: AgentTraceTimelineProps) {
   const shouldDefaultCollapse =
     defaultCollapsed !== undefined ? defaultCollapsed : !isStreaming && steps.length > 4;
@@ -262,10 +275,17 @@ export function AgentTraceTimeline({
     return Boolean(step.callId && runningCallIds?.[step.callId]);
   };
 
-  // 将连续 3 步及以上已完成的无错只读探索自动聚合降噪
+  // 将连续 3 步及以上已完成的无错只读探索自动聚合降噪，并按步号穿插自动续跑阶段分隔条
   const renderNodes = useMemo<RenderNode[]>(() => {
     const result: RenderNode[] = [];
     let buffer: GenerationStep[] = [];
+    const sortedContinuations =
+      liveContinuationEvents && liveContinuationEvents.length > 0
+        ? [...liveContinuationEvents].sort((a, b) => a.continuationIndex - b.continuationIndex)
+        : liveContinuation
+          ? [liveContinuation]
+          : [];
+    let nextContIdx = 0;
 
     const flushBuffer = () => {
       if (buffer.length >= 3) {
@@ -282,7 +302,22 @@ export function AgentTraceTimeline({
       buffer = [];
     };
 
+    const emitDueContinuations = (stepNum: number) => {
+      while (
+        nextContIdx < sortedContinuations.length &&
+        stepNum >= sortedContinuations[nextContIdx].nextStepIndex
+      ) {
+        flushBuffer();
+        result.push({
+          type: 'continuation_divider',
+          info: sortedContinuations[nextContIdx],
+        });
+        nextContIdx += 1;
+      }
+    };
+
     for (const step of steps) {
+      emitDueContinuations(step.stepIndex);
       const running = isStreaming && Boolean(step.callId && runningCallIds?.[step.callId]);
       const canGroup =
         step.kind === 'tool_call' &&
@@ -299,8 +334,15 @@ export function AgentTraceTimeline({
       }
     }
     flushBuffer();
+    while (nextContIdx < sortedContinuations.length) {
+      result.push({
+        type: 'continuation_divider',
+        info: sortedContinuations[nextContIdx],
+      });
+      nextContIdx += 1;
+    }
     return result;
-  }, [steps, isStreaming, runningCallIds]);
+  }, [steps, isStreaming, runningCallIds, liveContinuation, liveContinuationEvents]);
 
   const toggleStepDetail = (stepId: string) => {
     setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
@@ -321,7 +363,40 @@ export function AgentTraceTimeline({
     let verifyLabel = '';
     let tone: 'success' | 'warning' | 'danger' | 'neutral' = 'neutral';
 
-    if (runStatus === 'error') {
+    if (stopReason && stopReason !== 'completed') {
+      switch (stopReason) {
+        case 'max_steps':
+        case 'max_duration':
+          if (lastVerify?.isError) {
+            verifyLabel = '阶段暂停 · 编译待修复';
+            tone = 'danger';
+          } else {
+            verifyLabel = '阶段已完成 · 待续做';
+            tone = 'warning';
+          }
+          break;
+        case 'verify_failed':
+          verifyLabel = '阶段暂停 · 编译待修复';
+          tone = 'danger';
+          break;
+        case 'stuck_loop':
+          verifyLabel = '检测到重复报错 · 已止损';
+          tone = 'warning';
+          break;
+        case 'quota_exhausted':
+          verifyLabel = '今日额度不足 · 已保存进度';
+          tone = 'warning';
+          break;
+        case 'aborted':
+          verifyLabel = '已中止';
+          tone = 'warning';
+          break;
+        case 'error':
+          verifyLabel = '执行异常';
+          tone = 'danger';
+          break;
+      }
+    } else if (runStatus === 'error') {
       verifyLabel = '执行异常';
       tone = 'danger';
     } else if (runStatus === 'aborted') {
@@ -355,7 +430,7 @@ export function AgentTraceTimeline({
       tone,
       durationText: formatDuration(totalMs),
     };
-  }, [steps, runStatus, versionNumber, runDurationMs]);
+  }, [steps, runStatus, stopReason, versionNumber, runDurationMs]);
 
   // 紧凑耗时 / Token / 缓存命中 / BYOK 性能微标与明细 tooltip
   const metricsInfo = useMemo(() => {
@@ -891,7 +966,20 @@ export function AgentTraceTimeline({
               {isPlanMode ? '规划模式' : 'Agent 模式'} · 完成{' '}
               <span className="font-mono tabular-nums">{summaryInfo.toolCount}</span> 步
               {isPlanMode ? '分析' : '工具调用'}
-              {summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''}
+              {summaryInfo.verifyLabel && (
+                <span
+                  className={cn(
+                    stopReason && stopReason !== 'completed'
+                      ? summaryInfo.tone === 'danger'
+                        ? 'text-[var(--status-danger)]'
+                        : 'text-[var(--status-warning)]'
+                      : '',
+                  )}
+                >
+                  {' '}
+                  · {summaryInfo.verifyLabel}
+                </span>
+              )}
             </span>
           </div>
 
@@ -967,11 +1055,13 @@ export function AgentTraceTimeline({
 
           <span className="truncate font-medium text-[var(--text-primary)]">
             {isStreaming
-              ? stepIndex > 0 && maxSteps > 0
-                ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
-                : isPlanMode
-                  ? '正在只读分析项目并制定执行计划…'
-                  : 'Agent 正在规划与调用工具…'
+              ? liveContinuation
+                ? `第 ${liveContinuation.continuationIndex + 1} 阶段自动续跑中 · 第 ${Math.max(stepIndex, liveContinuation.nextStepIndex)}/${liveContinuation.maxTotalSteps || maxSteps} 轮`
+                : stepIndex > 0 && maxSteps > 0
+                  ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
+                  : isPlanMode
+                    ? '正在只读分析项目并制定执行计划…'
+                    : 'Agent 正在规划与调用工具…'
               : `${isPlanMode ? '规划轨迹' : 'Agent 轨迹'} · ${summaryInfo.toolCount} 步${isPlanMode ? '分析' : '调用'}${
                   summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''
                 }`}
@@ -979,6 +1069,17 @@ export function AgentTraceTimeline({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {isStreaming && liveContinuation && onPauseAndSave && (
+            <button
+              type="button"
+              onClick={onPauseAndSave}
+              title="暂停自动续跑并保留当前阶段进度"
+              className="inline-flex h-5.5 items-center gap-1 rounded border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/70 px-1.5 text-[10.5px] font-medium text-[var(--status-warning)] hover:bg-[var(--status-warning-soft)] transition-colors cursor-pointer"
+            >
+              <Pause className="h-2.5 w-2.5" />
+              <span>暂停并保存</span>
+            </button>
+          )}
           {isStreaming && elapsedSec > 0 && (
             <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
               {elapsedSec}s
@@ -1166,6 +1267,26 @@ export function AgentTraceTimeline({
 
           {/* 工具调用与预检节点 */}
           {renderNodes.map((node) => {
+            if (node.type === 'continuation_divider') {
+              const { info } = node;
+              const tokenText =
+                info.usedTokens > 0 ? `（已耗 ${formatCompactTokens(info.usedTokens)} tok）` : '';
+              const dividerLabel =
+                info.totalTaskCount > 0
+                  ? `第 ${info.continuationIndex} 阶段已完成 ${info.completedTaskCount}/${info.totalTaskCount} 项任务，正在自动续跑收尾${tokenText}`
+                  : info.reason === 'verify_failed'
+                    ? `第 ${info.continuationIndex} 阶段检测到 ${info.verifyErrorCount || 1} 处编译错误，正在自动续跑修复${tokenText}`
+                    : `第 ${info.continuationIndex} 阶段已完成，正在自动续跑收尾${tokenText}`;
+              return (
+                <div
+                  key={`continuation-${info.continuationIndex}`}
+                  className="my-1.5 flex items-center gap-2 rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)]/55 px-2.5 py-1.5 text-[11px] text-[var(--status-warning)]"
+                >
+                  <FastForward className="h-3 w-3 shrink-0" />
+                  <span className="min-w-0 flex-1 break-words font-medium">{dividerLabel}</span>
+                </div>
+              );
+            }
             if (node.type === 'single') {
               return renderStepRow(node.step, false);
             }

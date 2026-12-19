@@ -11,6 +11,11 @@ import {
   type AdminShareItem,
   type AdminUserItem,
   type AgentMode,
+  type AgentRunCheckpoint,
+  type AgentRunCheckpointSummary,
+  type AgentStopReason,
+  type AgentTaskItem,
+  type AgentTaskStatus,
   type AgentToolSource,
   type AttachmentKind,
   type AuthUser,
@@ -346,11 +351,243 @@ function mapProviderConfigRow(row: Row): ProviderConfigRow {
   };
 }
 
+export const MAX_CONTINUATION_DEPTH = 5;
+export const MAX_CHECKPOINT_JSON_BYTES = 16 * 1024;
+
+const VALID_STOP_REASONS = new Set<AgentStopReason>([
+  'completed',
+  'max_steps',
+  'max_duration',
+  'stuck_loop',
+  'verify_failed',
+  'quota_exhausted',
+  'aborted',
+  'error',
+]);
+
+function normalizeTaskList(raw: unknown, maxItems = 20, maxTitleLen = 120): AgentTaskItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: AgentTaskItem[] = [];
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 48) : '';
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, maxTitleLen) : '';
+    const rawStatus = String(obj.status ?? 'pending');
+    const status: AgentTaskStatus =
+      rawStatus === 'completed' || rawStatus === 'in_progress' ? rawStatus : 'pending';
+    if (!id || !title) continue;
+    out.push({ id, title, status });
+  }
+  return out;
+}
+
+function parseCheckpointJson(raw: unknown): AgentRunCheckpoint | null {
+  const parsed = parseJsonSafe<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== 1) {
+    return null;
+  }
+  const originalPrompt = typeof obj.originalPrompt === 'string' ? obj.originalPrompt.trim() : '';
+  const baseVersionId = obj.baseVersionId == null ? null : String(obj.baseVersionId);
+  const completedTasks = normalizeTaskList(obj.completedTasks, 20, 120);
+  const remainingTasks = normalizeTaskList(obj.remainingTasks, 20, 120);
+  const lastVerifyOk = typeof obj.lastVerifyOk === 'boolean' ? obj.lastVerifyOk : null;
+  const lastVerifyErrors = Array.isArray(obj.lastVerifyErrors)
+    ? obj.lastVerifyErrors
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 300))
+        .slice(0, 8)
+    : [];
+  const changedFiles = Array.isArray(obj.changedFiles)
+    ? obj.changedFiles
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 260))
+        .slice(0, 40)
+    : [];
+  const rawDepth = Number(obj.continuationDepth ?? 0);
+  const continuationDepth =
+    Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 0;
+  const stuckHint =
+    typeof obj.stuckHint === 'string' && obj.stuckHint.trim()
+      ? obj.stuckHint.trim().slice(0, 300)
+      : undefined;
+
+  return {
+    version: 1,
+    originalPrompt,
+    baseVersionId,
+    completedTasks,
+    remainingTasks,
+    lastVerifyOk,
+    lastVerifyErrors,
+    changedFiles,
+    continuationDepth,
+    ...(stuckHint ? { stuckHint } : {}),
+  };
+}
+
+export function toCheckpointSummary(
+  cp: AgentRunCheckpoint | null,
+): AgentRunCheckpointSummary | null {
+  if (!cp) {
+    return null;
+  }
+  return {
+    completedTaskCount: cp.completedTasks.length,
+    totalTaskCount: cp.completedTasks.length + cp.remainingTasks.length,
+    remainingTasks: cp.remainingTasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+    })),
+    lastVerifyOk: cp.lastVerifyOk,
+    lastVerifyErrors: [...cp.lastVerifyErrors],
+    changedFilesCount: cp.changedFiles.length,
+    continuationDepth: cp.continuationDepth,
+    ...(cp.stuckHint ? { stuckHint: cp.stuckHint } : {}),
+  };
+}
+
+/**
+ * 将结构化断点裁剪并序列化为严格 <= 16KB（UTF-8 字节）的合法 JSON 字符串。
+ */
+export function serializeCheckpointBounded(
+  cp: AgentRunCheckpoint,
+  maxBytes = MAX_CHECKPOINT_JSON_BYTES,
+): string {
+  const clone: AgentRunCheckpoint = {
+    version: 1,
+    originalPrompt: cp.originalPrompt.trim().slice(0, 1500),
+    baseVersionId: cp.baseVersionId ?? null,
+    completedTasks: normalizeTaskList(cp.completedTasks, 20, 120),
+    remainingTasks: normalizeTaskList(cp.remainingTasks, 20, 120),
+    lastVerifyOk: typeof cp.lastVerifyOk === 'boolean' ? cp.lastVerifyOk : null,
+    lastVerifyErrors: cp.lastVerifyErrors
+      .map((e) => String(e).trim().slice(0, 300))
+      .filter(Boolean)
+      .slice(0, 8),
+    changedFiles: cp.changedFiles
+      .map((f) => String(f).trim().slice(0, 260))
+      .filter(Boolean)
+      .slice(0, 40),
+    continuationDepth:
+      Number.isFinite(cp.continuationDepth) && cp.continuationDepth >= 0
+        ? Math.floor(cp.continuationDepth)
+        : 0,
+    ...(cp.stuckHint && cp.stuckHint.trim()
+      ? { stuckHint: cp.stuckHint.trim().slice(0, 300) }
+      : {}),
+  };
+
+  let serialized = JSON.stringify(clone);
+  if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) {
+    return serialized;
+  }
+
+  // 分级瘦身，优先保住 remainingTasks 与核心报错信息
+  const shrinkSteps: Array<() => void> = [
+    () => {
+      clone.lastVerifyErrors = clone.lastVerifyErrors.slice(0, 5).map((e) => e.slice(0, 160));
+    },
+    () => {
+      clone.originalPrompt = clone.originalPrompt.slice(0, 600);
+    },
+    () => {
+      clone.changedFiles = clone.changedFiles.slice(0, 20);
+    },
+    () => {
+      clone.completedTasks = clone.completedTasks
+        .slice(0, 12)
+        .map((t) => ({ ...t, title: t.title.slice(0, 60) }));
+      clone.remainingTasks = clone.remainingTasks
+        .slice(0, 12)
+        .map((t) => ({ ...t, title: t.title.slice(0, 60) }));
+    },
+    () => {
+      clone.originalPrompt = clone.originalPrompt.slice(0, 200);
+      if (clone.stuckHint) {
+        clone.stuckHint = clone.stuckHint.slice(0, 120);
+      }
+      clone.lastVerifyErrors = clone.lastVerifyErrors.slice(0, 3).map((e) => e.slice(0, 100));
+      clone.changedFiles = clone.changedFiles.slice(0, 10);
+    },
+    () => {
+      clone.originalPrompt = clone.originalPrompt.slice(0, 80);
+      clone.completedTasks = [];
+      clone.changedFiles = [];
+      clone.remainingTasks = clone.remainingTasks
+        .slice(0, 5)
+        .map((t) => ({ ...t, title: t.title.slice(0, 40) }));
+      clone.lastVerifyErrors = clone.lastVerifyErrors.slice(0, 2).map((e) => e.slice(0, 80));
+      if (clone.stuckHint) {
+        clone.stuckHint = clone.stuckHint.slice(0, 80);
+      }
+    },
+  ];
+
+  for (const step of shrinkSteps) {
+    step();
+    serialized = JSON.stringify(clone);
+    if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) {
+      return serialized;
+    }
+  }
+
+  return JSON.stringify({
+    version: 1,
+    originalPrompt: '',
+    baseVersionId: clone.baseVersionId,
+    completedTasks: [],
+    remainingTasks: [],
+    lastVerifyOk: clone.lastVerifyOk,
+    lastVerifyErrors: [],
+    changedFiles: [],
+    continuationDepth: clone.continuationDepth,
+  } satisfies AgentRunCheckpoint);
+}
+
+function resolveStopReason(
+  rawStopReason: unknown,
+  status: GenerationRunStatus,
+): AgentStopReason | undefined {
+  if (typeof rawStopReason === 'string' && VALID_STOP_REASONS.has(rawStopReason as AgentStopReason)) {
+    return rawStopReason as AgentStopReason;
+  }
+  if (status === 'running') {
+    return undefined;
+  }
+  if (status === 'aborted') {
+    return 'aborted';
+  }
+  if (status === 'error') {
+    return 'error';
+  }
+  return 'completed';
+}
+
 function mapGenerationRunRow(row: Row): GenerationRun {
   const parsedSkills = parseJsonSafe<unknown>(row.active_skills_json, []);
   const activeSkills = Array.isArray(parsedSkills)
     ? parsedSkills.filter((item): item is string => typeof item === 'string')
     : [];
+  const status = String(row.status) as GenerationRunStatus;
+  const stopReason = resolveStopReason(row.stop_reason, status);
+  const continuationCount = Math.max(0, Number(row.continuation_count ?? 0) || 0);
+  const parentRunId = row.parent_run_id == null ? null : String(row.parent_run_id);
+  const checkpoint = parseCheckpointJson(row.checkpoint_json);
+  const checkpointSummary = toCheckpointSummary(checkpoint);
+  const canContinue =
+    status !== 'running' &&
+    stopReason !== 'completed' &&
+    (checkpoint?.continuationDepth ?? 0) < MAX_CONTINUATION_DEPTH &&
+    Boolean(checkpoint);
 
   return {
     id: String(row.id),
@@ -362,7 +599,7 @@ function mapGenerationRunRow(row: Row): GenerationRun {
     providerId: String(row.provider_id),
     modelName: String(row.model_name),
     activeSkills,
-    status: String(row.status) as GenerationRunStatus,
+    status,
     stepCount: Number(row.step_count),
     toolCallCount: Number(row.tool_call_count),
     inputTokens: Number(row.input_tokens),
@@ -370,6 +607,11 @@ function mapGenerationRunRow(row: Row): GenerationRun {
     cachedInputTokens: Number(row.cached_input_tokens ?? 0),
     isByok: Number(row.is_byok ?? 0) === 1,
     durationMs: Number(row.duration_ms),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    continuationCount,
+    parentRunId,
+    canContinue,
+    checkpointSummary,
     errorCode: row.error_code == null ? null : String(row.error_code),
     errorMessage: row.error_message == null ? null : String(row.error_message),
     createdAt: Number(row.created_at),
@@ -1007,6 +1249,7 @@ export function createGenerationMessagesAtomic(
     ownerId?: string;
     strictOwnerMatch?: boolean;
     isByok?: boolean;
+    parentRunId?: string | null;
   },
 ): { userMessage: Message; assistantMessage: Message; run: GenerationRun | null } {
   return withTransaction(db, () => {
@@ -1078,8 +1321,9 @@ export function createGenerationMessagesAtomic(
           mode, provider_id, model_name, active_skills_json,
           status, step_count, tool_call_count, input_tokens, output_tokens,
           cached_input_tokens, is_byok,
-          duration_ms, error_code, error_message, created_at, finished_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'running', 0, 0, 0, 0, 0, ?, 0, NULL, NULL, ?, NULL)`,
+          duration_ms, stop_reason, continuation_count, parent_run_id, checkpoint_json,
+          error_code, error_message, created_at, finished_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'running', 0, 0, 0, 0, 0, ?, 0, NULL, 0, ?, NULL, NULL, NULL, ?, NULL)`,
       ).run(
         runId,
         input.sessionId,
@@ -1090,6 +1334,7 @@ export function createGenerationMessagesAtomic(
         input.modelName,
         JSON.stringify(input.activeSkills ?? []),
         input.isByok ? 1 : 0,
+        input.parentRunId ?? null,
         now,
       );
       const runRow = db.prepare('SELECT * FROM generation_runs WHERE id = ?').get(runId) as Row;
@@ -1495,6 +1740,25 @@ export function saveManualVersionAtomic(
 
 // ========================= Generation Runs & Steps =========================
 
+function sanitizeCheckpointJsonForStorage(raw: string | null): string | null {
+  if (raw == null) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') <= MAX_CHECKPOINT_JSON_BYTES) {
+    return trimmed;
+  }
+  const parsed = parseCheckpointJson(trimmed);
+  if (parsed) {
+    return serializeCheckpointBounded(parsed, MAX_CHECKPOINT_JSON_BYTES);
+  }
+  console.warn('[db] checkpoint_json 超出 16KB 且无法解析为合法断点结构，已丢弃写入');
+  return null;
+}
+
 export function updateGenerationRun(
   db: DatabaseSync,
   runId: string,
@@ -1510,15 +1774,33 @@ export function updateGenerationRun(
     cachedInputTokens?: number;
     isByok?: boolean;
     durationMs?: number;
+    stopReason?: AgentStopReason;
+    continuationCount?: number;
+    checkpointJson?: string | null;
     errorCode?: string | null;
     errorMessage?: string | null;
     finishedAt?: number | null;
   },
 ): void {
-  const existing = getGenerationRun(db, runId);
-  if (!existing) {
+  const existingRow = db.prepare('SELECT * FROM generation_runs WHERE id = ?').get(runId) as
+    | Row
+    | undefined;
+  if (!existingRow) {
     return;
   }
+  const existing = mapGenerationRunRow(existingRow);
+  const existingStopReason =
+    existingRow.stop_reason == null ? null : String(existingRow.stop_reason);
+  const existingCheckpointJson =
+    existingRow.checkpoint_json == null ? null : String(existingRow.checkpoint_json);
+  const nextCheckpointJson =
+    patch.checkpointJson !== undefined
+      ? sanitizeCheckpointJsonForStorage(patch.checkpointJson)
+      : existingCheckpointJson;
+  const nextContinuationCount =
+    patch.continuationCount !== undefined
+      ? Math.max(0, Math.floor(Number(patch.continuationCount) || 0))
+      : existing.continuationCount ?? 0;
 
   db.prepare(
     `UPDATE generation_runs
@@ -1533,6 +1815,9 @@ export function updateGenerationRun(
          cached_input_tokens = ?,
          is_byok = ?,
          duration_ms = ?,
+         stop_reason = ?,
+         continuation_count = ?,
+         checkpoint_json = ?,
          error_code = ?,
          error_message = ?,
          finished_at = ?
@@ -1549,6 +1834,9 @@ export function updateGenerationRun(
     patch.cachedInputTokens ?? existing.cachedInputTokens ?? 0,
     (patch.isByok ?? existing.isByok ?? false) ? 1 : 0,
     patch.durationMs ?? existing.durationMs,
+    patch.stopReason !== undefined ? patch.stopReason : existingStopReason,
+    nextContinuationCount,
+    nextCheckpointJson,
     patch.errorCode !== undefined ? patch.errorCode : existing.errorCode,
     patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage,
     patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt,
@@ -1602,6 +1890,19 @@ export function getGenerationRun(db: DatabaseSync, runId: string): GenerationRun
     | Row
     | undefined;
   return row ? mapGenerationRunRow(row) : null;
+}
+
+export function getGenerationRunCheckpoint(
+  db: DatabaseSync,
+  runId: string,
+): AgentRunCheckpoint | null {
+  const row = db
+    .prepare('SELECT checkpoint_json FROM generation_runs WHERE id = ?')
+    .get(runId) as Row | undefined;
+  if (!row) {
+    return null;
+  }
+  return parseCheckpointJson(row.checkpoint_json);
 }
 
 export function listGenerationSteps(db: DatabaseSync, runId: string): GenerationStep[] {
@@ -3323,26 +3624,33 @@ export function listAdminRunsPaginated(
     )
     .all(...params, filter.pageSize, offset) as Row[];
 
-  const items: AdminRunItem[] = rows.map((row) => ({
-    id: String(row.id),
-    sessionId: String(row.session_id),
-    sessionTitle: row.session_title == null ? '已删除会话' : String(row.session_title),
-    mode: String(row.mode) === 'fast' ? 'fast' : String(row.mode) === 'plan' ? 'plan' : 'agent',
-    providerId: String(row.provider_id),
-    modelName: String(row.model_name),
-    status: String(row.status) as GenerationRunStatus,
-    stepCount: Number(row.step_count),
-    toolCallCount: Number(row.tool_call_count),
-    inputTokens: Number(row.input_tokens),
-    outputTokens: Number(row.output_tokens),
-    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
-    isByok: Number(row.is_byok ?? 0) === 1,
-    durationMs: Number(row.duration_ms),
-    errorCode: row.error_code == null ? null : String(row.error_code),
-    errorMessage: row.error_message == null ? null : String(row.error_message),
-    createdAt: Number(row.created_at),
-    finishedAt: row.finished_at == null ? null : Number(row.finished_at),
-  }));
+  const items: AdminRunItem[] = rows.map((row) => {
+    const status = String(row.status) as GenerationRunStatus;
+    const stopReason = resolveStopReason(row.stop_reason, status);
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      sessionTitle: row.session_title == null ? '已删除会话' : String(row.session_title),
+      mode: String(row.mode) === 'fast' ? 'fast' : String(row.mode) === 'plan' ? 'plan' : 'agent',
+      providerId: String(row.provider_id),
+      modelName: String(row.model_name),
+      status,
+      stepCount: Number(row.step_count),
+      toolCallCount: Number(row.tool_call_count),
+      inputTokens: Number(row.input_tokens),
+      outputTokens: Number(row.output_tokens),
+      cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+      isByok: Number(row.is_byok ?? 0) === 1,
+      durationMs: Number(row.duration_ms),
+      ...(stopReason !== undefined ? { stopReason } : {}),
+      continuationCount: Math.max(0, Number(row.continuation_count ?? 0) || 0),
+      parentRunId: row.parent_run_id == null ? null : String(row.parent_run_id),
+      errorCode: row.error_code == null ? null : String(row.error_code),
+      errorMessage: row.error_message == null ? null : String(row.error_message),
+      createdAt: Number(row.created_at),
+      finishedAt: row.finished_at == null ? null : Number(row.finished_at),
+    };
+  });
 
   return {
     items,

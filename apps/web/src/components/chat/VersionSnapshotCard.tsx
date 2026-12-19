@@ -11,9 +11,13 @@ const SOURCE_LABELS: Record<VersionSource, string> = {
 
 interface VersionSnapshotCardProps {
   version: Version;
+  stageBadge?: {
+    label: string;
+    tone: 'warning' | 'danger';
+  } | null;
 }
 
-export function VersionSnapshotCard({ version }: VersionSnapshotCardProps) {
+export function VersionSnapshotCard({ version, stageBadge }: VersionSnapshotCardProps) {
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const selectViewingVersion = useWorkspaceStore((s) => s.selectViewingVersion);
@@ -47,10 +51,23 @@ export function VersionSnapshotCard({ version }: VersionSnapshotCardProps) {
           <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
             {SOURCE_LABELS[version.source]}
           </span>
-          {isLatest && (
-            <span className="rounded bg-[var(--status-success)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
-              最新
+          {stageBadge ? (
+            <span
+              className={cn(
+                'rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                stageBadge.tone === 'danger'
+                  ? 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                  : 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+              )}
+            >
+              {stageBadge.label}
             </span>
+          ) : (
+            isLatest && (
+              <span className="rounded bg-[var(--status-success)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
+                最新
+              </span>
+            )
           )}
           {isViewing && (
             <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent-focus)]">

@@ -1,6 +1,15 @@
 export type AgentMode = 'agent' | 'fast' | 'plan';
 export type AgentToolSource = 'builtin' | 'skill' | 'mcp' | 'plugin';
 export type GenerationRunStatus = 'running' | 'completed' | 'aborted' | 'error';
+export type AgentStopReason =
+  | 'completed'
+  | 'max_steps'
+  | 'max_duration'
+  | 'stuck_loop'
+  | 'verify_failed'
+  | 'quota_exhausted'
+  | 'aborted'
+  | 'error';
 export type GenerationStepKind = 'tool_call' | 'verify' | 'fallback' | 'approval';
 export type ApprovalDecision = 'approve_once' | 'approve_session' | 'reject' | 'timeout' | 'aborted';
 export type ApprovalRiskLevel = 'low' | 'medium' | 'high';
@@ -38,11 +47,44 @@ export interface GenerationRun {
   cachedInputTokens?: number;
   isByok?: boolean;
   durationMs: number;
+  stopReason?: AgentStopReason;
+  continuationCount?: number;
+  parentRunId?: string | null;
+  canContinue?: boolean;
+  checkpointSummary?: AgentRunCheckpointSummary | null;
   errorCode: string | null;
   errorMessage: string | null;
   createdAt: number;
   finishedAt: number | null;
   steps?: GenerationStep[];
+}
+
+export interface AgentRunCheckpointSummary {
+  completedTaskCount: number;
+  totalTaskCount: number;
+  remainingTasks: AgentTaskItem[];
+  lastVerifyOk: boolean | null;
+  lastVerifyErrors: string[];
+  changedFilesCount: number;
+  continuationDepth: number;
+  stuckHint?: string;
+}
+
+export interface AgentRunCheckpoint {
+  version: 1;
+  originalPrompt: string;
+  baseVersionId: string | null;
+  completedTasks: AgentTaskItem[];
+  remainingTasks: AgentTaskItem[];
+  lastVerifyOk: boolean | null;
+  lastVerifyErrors: string[];
+  changedFiles: string[];
+  continuationDepth: number;
+  stuckHint?: string;
+}
+
+export interface ContinueRunRequest {
+  userHint?: string;
 }
 
 export interface ActiveRunSnapshot {

@@ -5,14 +5,26 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  Circle,
   ClipboardList,
   History,
+  KeyRound,
+  ListChecks,
+  Loader2,
   MessageSquarePlus,
   Play,
+  RotateCcw,
   Square,
   User,
+  Wrench,
 } from 'lucide-react';
-import type { AgentPlanSummary, Message, Version } from '@snapbuild/shared';
+import type {
+  AgentPlanSummary,
+  AgentRunCheckpointSummary,
+  AgentStopReason,
+  Message,
+  Version,
+} from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { computeLineStats, type FileDiffSummary } from '../../lib/fileDiff';
 import { MarkdownText } from '../../lib/markdown';
@@ -30,6 +42,13 @@ import { ToolApprovalCard } from './ToolApprovalCard';
 import { VersionSnapshotCard } from './VersionSnapshotCard';
 
 const COMPACT_SYSTEM_PREFIX = '[CONTEXT_COMPACTED]';
+const STAGE_HANDOFF_STOP_REASONS = new Set<AgentStopReason>([
+  'max_steps',
+  'max_duration',
+  'verify_failed',
+  'stuck_loop',
+  'quota_exhausted',
+]);
 
 function parseCompactedSystemMessage(content: string): { headline: string; body: string } {
   const withoutPrefix = content.slice(COMPACT_SYSTEM_PREFIX.length).trim();
@@ -186,6 +205,310 @@ function ExecutionPlanCard({ plan, disabled, onExecute, onAdjust }: ExecutionPla
   );
 }
 
+interface StageHandoffCardProps {
+  stopReason: AgentStopReason;
+  canContinue: boolean;
+  checkpointSummary: AgentRunCheckpointSummary | null;
+  continuationCount: number;
+  hasPreviousVersion: boolean;
+  disabled: boolean;
+  onContinue: (userHint?: string) => void;
+  onRollback: () => void;
+  onOpenByok: () => void;
+  onDismiss: () => void;
+}
+
+function StageHandoffCard({
+  stopReason,
+  canContinue,
+  checkpointSummary,
+  continuationCount,
+  hasPreviousVersion,
+  disabled,
+  onContinue,
+  onRollback,
+  onOpenByok,
+  onDismiss,
+}: StageHandoffCardProps) {
+  const [userHint, setUserHint] = useState('');
+  const [tasksExpanded, setTasksExpanded] = useState(false);
+
+  const remainingTasks = checkpointSummary?.remainingTasks ?? [];
+  const verifyErrors = checkpointSummary?.lastVerifyErrors ?? [];
+  const topErrors = verifyErrors.slice(0, 3);
+  const completedCount = checkpointSummary?.completedTaskCount ?? 0;
+  const totalCount = checkpointSummary?.totalTaskCount ?? 0;
+  const remainingCount =
+    remainingTasks.length > 0
+      ? remainingTasks.length
+      : totalCount > completedCount
+        ? totalCount - completedCount
+        : 0;
+
+  const isQuotaCase = stopReason === 'quota_exhausted';
+  const isErrorFixCase =
+    !isQuotaCase &&
+    (stopReason === 'verify_failed' ||
+      stopReason === 'stuck_loop' ||
+      (checkpointSummary?.lastVerifyOk === false && verifyErrors.length > 0));
+  const isDangerTone = isErrorFixCase && stopReason !== 'stuck_loop';
+
+  const headerTitle = isQuotaCase
+    ? '今日站点 Token 额度不足，当前阶段进度已安全保存'
+    : isErrorFixCase
+      ? stopReason === 'stuck_loop'
+        ? '检测到重复报错停滞，已自动止损'
+        : `任务已暂停：编译存在 ${verifyErrors.length || 1} 处错误（已保存阶段快照）`
+      : stopReason === 'aborted'
+        ? '已暂停自动续跑并保存当前阶段进度，可随时一键继续'
+        : remainingCount > 0
+          ? `已完成当前阶段（已保存阶段版本），还剩 ${remainingCount} 项任务待继续`
+          : '已完成当前阶段（已保存阶段版本），可继续完善剩余任务';
+
+  const handleSubmitContinue = () => {
+    if (disabled) return;
+    const trimmed = userHint.trim();
+    onContinue(trimmed || undefined);
+  };
+
+  return (
+    <div
+      className={cn(
+        'mt-2.5 overflow-hidden rounded-lg border bg-[var(--bg-canvas)]',
+        isDangerTone
+          ? 'border-[var(--status-danger)]/35'
+          : 'border-[var(--status-warning)]/35',
+      )}
+    >
+      {/* 顶栏 */}
+      <div
+        className={cn(
+          'flex items-center justify-between gap-2 border-b px-3 py-2',
+          isDangerTone
+            ? 'border-[var(--status-danger)]/20 bg-[var(--status-danger-soft)]/45'
+            : 'border-[var(--status-warning)]/20 bg-[var(--status-warning-soft)]/45',
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {isQuotaCase ? (
+            <KeyRound className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+          ) : isDangerTone ? (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />
+          ) : (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+          )}
+          <span className="min-w-0 flex-1 text-[12px] font-semibold leading-snug text-[var(--text-primary)]">
+            {headerTitle}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {totalCount > 0 && (
+            <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--text-secondary)]">
+              {completedCount}/{totalCount}
+            </span>
+          )}
+          {continuationCount > 0 && (
+            <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
+              已续跑×{continuationCount}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 卡片主体 */}
+      <div className="space-y-2.5 p-3 text-[12px]">
+        {/* 情况 A：可折叠剩余任务清单 */}
+        {!isQuotaCase && !isErrorFixCase && remainingTasks.length > 0 && (
+          <div className="overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
+            <button
+              type="button"
+              onClick={() => setTasksExpanded((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <ListChecks className="h-3.5 w-3.5 text-[var(--status-warning)]" />
+                <span>查看待继续任务（{remainingTasks.length} 项）</span>
+              </span>
+              {tasksExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              )}
+            </button>
+            {tasksExpanded && (
+              <div className="space-y-1 border-t border-[var(--border-subtle)]/70 px-2.5 py-2">
+                {remainingTasks.map((task) => (
+                  <div
+                    key={task.id}
+                    className="flex items-start gap-2 text-[11.5px] leading-snug text-[var(--text-secondary)]"
+                  >
+                    {task.status === 'in_progress' ? (
+                      <Loader2 className="mt-0.5 h-3 w-3 shrink-0 text-[var(--status-warning)]" />
+                    ) : (
+                      <Circle className="mt-0.5 h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span className="min-w-0 flex-1 break-words">{task.title}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 情况 B：停滞提示与前 3 条编译报错摘要 */}
+        {isErrorFixCase && (
+          <div className="space-y-2">
+            {checkpointSummary?.stuckHint && (
+              <div className="rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)]/50 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[var(--status-warning)]">
+                {checkpointSummary.stuckHint}
+              </div>
+            )}
+            {topErrors.length > 0 && (
+              <div className="space-y-1 rounded-md border border-[var(--status-danger)]/25 bg-[var(--status-danger-soft)]/50 px-2.5 py-2 font-mono text-[11px] leading-[1.5] text-[var(--status-danger)]">
+                {topErrors.map((errLine, idx) => (
+                  <div key={idx} className="break-words">
+                    • {errLine}
+                  </div>
+                ))}
+                {verifyErrors.length > 3 && (
+                  <div className="pt-0.5 font-sans text-[10.5px] opacity-80">
+                    另有 {verifyErrors.length - 3} 处编译错误，继续诊断修复时将一并处理
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 情况 C：配额不足说明 */}
+        {isQuotaCase && (
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+            {totalCount > 0
+              ? `当前已完成 ${completedCount}/${totalCount} 项任务，配置个人 API Key (BYOK) 后可从检查点无缝继续，不消耗站点每日额度。`
+              : '配置个人 API Key (BYOK) 后可立即从当前保存的阶段快照无缝继续，不消耗站点每日额度。'}
+          </p>
+        )}
+
+        {/* 达到 5 次续做深度上限时的明确说明 */}
+        {!canContinue && (
+          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+            已达到单任务连续断点续做上限（5 次），建议在下方输入框拆分具体子需求继续迭代，或回退上一稳定版本。
+          </div>
+        )}
+
+        {/* 情况 A / B：轻量可选补充输入框 */}
+        {!isQuotaCase && canContinue && (
+          <input
+            type="text"
+            disabled={disabled}
+            value={userHint}
+            onChange={(e) => setUserHint(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                handleSubmitContinue();
+              }
+            }}
+            placeholder={
+              isErrorFixCase
+                ? '可补充一句修复要求或直接诊断修复'
+                : '可补充一句要求或直接继续'
+            }
+            className="h-8 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none disabled:opacity-50"
+          />
+        )}
+
+        {/* 操作按钮组 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isQuotaCase ? (
+              <>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={onOpenByok}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>配置个人自带 Key</span>
+                </button>
+                {canContinue && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onContinue()}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3 w-3" />
+                    <span>切换 Key 后继续</span>
+                  </button>
+                )}
+              </>
+            ) : isErrorFixCase ? (
+              <>
+                {canContinue && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={handleSubmitContinue}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Wrench className="h-3.5 w-3.5" />
+                    <span>一键诊断并继续修复</span>
+                  </button>
+                )}
+                {hasPreviousVersion && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={onRollback}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>回退上一版本</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {canContinue && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={handleSubmitContinue}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                    <span>一键继续完成剩余任务</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onDismiss}
+                  className="inline-flex h-7 items-center rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  就此使用当前版本
+                </button>
+              </>
+            )}
+          </div>
+
+          {(isErrorFixCase || isQuotaCase) && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="inline-flex h-7 items-center rounded px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              就此使用当前版本
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface ChatMessageItemProps {
   message: Message;
   versions: Version[];
@@ -202,6 +525,10 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const reasoningText = useWorkspaceStore((s) => s.reasoningByMessage[message.id] ?? '');
   const savedFileChanges = useWorkspaceStore((s) => s.fileChangesByMessage[message.id]);
   const savedRun = useWorkspaceStore((s) => s.runsByMessageId[message.id]);
+  const resolvedRunId = message.runId ?? savedRun?.id ?? null;
+  const storedOutcome = useWorkspaceStore((s) =>
+    resolvedRunId ? s.runOutcomeByRunId[resolvedRunId] : undefined,
+  );
   const storedPlan = useWorkspaceStore((s) => s.planByMessageId[message.id]);
   const completedTasksByRunId = useWorkspaceStore((s) => s.completedTasksByRunId);
   const executeApprovedPlan = useWorkspaceStore((s) => s.executeApprovedPlan);
@@ -211,6 +538,8 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const liveStepIndex = useWorkspaceStore((s) => s.liveStepIndex);
   const liveMaxSteps = useWorkspaceStore((s) => s.liveMaxSteps);
   const liveActiveSkills = useWorkspaceStore((s) => s.liveActiveSkills);
+  const liveContinuation = useWorkspaceStore((s) => s.liveContinuation);
+  const liveContinuationEvents = useWorkspaceStore((s) => s.liveContinuationEvents);
   const liveRunMode = useWorkspaceStore((s) => s.liveRunMode);
   const agentMode = useWorkspaceStore((s) => s.agentMode);
   const skillsCatalog = useWorkspaceStore((s) => s.skills);
@@ -219,14 +548,55 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const respondToApproval = useWorkspaceStore((s) => s.respondToApproval);
   const ensureRunSteps = useWorkspaceStore((s) => s.ensureRunSteps);
   const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
+  const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
   const setRightTab = useWorkspaceStore((s) => s.setRightTab);
   const setSelectedFilePath = useWorkspaceStore((s) => s.setSelectedFilePath);
   const selectViewingVersion = useWorkspaceStore((s) => s.selectViewingVersion);
   const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
+  const pauseAndSaveContinuation = useWorkspaceStore((s) => s.pauseAndSaveContinuation);
+  const continueFromRun = useWorkspaceStore((s) => s.continueFromRun);
+  const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
+  const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
 
   const isCurrentStreaming = isGenerating && streamingMessageId === message.id;
   const [elapsedSec, setElapsedSec] = useState(0);
   const [compactedExpanded, setCompactedExpanded] = useState(false);
+  const [handoffDismissed, setHandoffDismissed] = useState(false);
+
+  const runOutcome = useMemo(() => {
+    const stopReason = storedOutcome?.stopReason ?? savedRun?.stopReason;
+    if (!stopReason) return null;
+    return {
+      stopReason,
+      continuationCount: storedOutcome?.continuationCount ?? savedRun?.continuationCount ?? 0,
+      canContinue: storedOutcome?.canContinue ?? savedRun?.canContinue ?? false,
+      checkpointSummary: storedOutcome?.checkpointSummary ?? savedRun?.checkpointSummary ?? null,
+    };
+  }, [storedOutcome, savedRun]);
+
+  const isStageHandoff =
+    !isCurrentStreaming &&
+    Boolean(
+      runOutcome &&
+        (STAGE_HANDOFF_STOP_REASONS.has(runOutcome.stopReason) ||
+          (runOutcome.stopReason === 'aborted' && runOutcome.canContinue)),
+    );
+
+  const stageSnapshotBadge = useMemo<{
+    label: string;
+    tone: 'warning' | 'danger';
+  } | null>(() => {
+    if (!isStageHandoff || !runOutcome) return null;
+    const hasCompileError =
+      runOutcome.stopReason === 'verify_failed' ||
+      runOutcome.stopReason === 'stuck_loop' ||
+      (runOutcome.checkpointSummary?.lastVerifyOk === false &&
+        (runOutcome.checkpointSummary.lastVerifyErrors?.length ?? 0) > 0);
+    if (hasCompileError) {
+      return { label: '阶段快照 · 待修复', tone: 'danger' };
+    }
+    return { label: '阶段快照 · 待续做', tone: 'warning' };
+  }, [isStageHandoff, runOutcome]);
 
   const planSummary = useMemo(
     () => storedPlan ?? extractPlanFromMessageContent(message.content),
@@ -266,6 +636,13 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const resultVersion = message.resultVersionId
     ? versions.find((v) => v.id === message.resultVersionId) ?? null
     : null;
+
+  const hasPreviousVersion = useMemo(() => {
+    if (versions.length < 2) return false;
+    const refVersion = resultVersion ?? versions.find((v) => v.id === viewingVersionId) ?? null;
+    if (!refVersion) return false;
+    return versions.some((v) => v.versionNumber < refVersion.versionNumber);
+  }, [versions, resultVersion, viewingVersionId]);
 
   // 实时流式文件变更列表（带精准 +N -M 统计）
   const streamingChangeItems = useMemo<FileDiffSummary[]>(() => {
@@ -458,7 +835,9 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const isPlanStreaming = isCurrentStreaming && liveRunMode === 'plan';
   const statusLabel = showInlineApproval
     ? '等待审批确认'
-    : streamingFileOrder.length > 0
+    : isCurrentStreaming && liveContinuation
+      ? `第 ${liveContinuation.continuationIndex + 1} 阶段续跑中`
+      : streamingFileOrder.length > 0
       ? '正在编写代码'
       : isPlanStreaming
         ? planSummary
@@ -504,6 +883,7 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
 
   const isNoCodeCompleted =
     !isCurrentStreaming &&
+    !isStageHandoff &&
     message.status === 'completed' &&
     !resultVersion &&
     completedChangeItems.length === 0 &&
@@ -657,6 +1037,9 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
             elapsedSec={elapsedSec}
             runDurationMs={savedRun?.durationMs}
             runStatus={savedRun?.status}
+            stopReason={!isCurrentStreaming ? runOutcome?.stopReason : undefined}
+            liveContinuation={isCurrentStreaming ? liveContinuation : null}
+            liveContinuationEvents={isCurrentStreaming ? liveContinuationEvents : undefined}
             inputTokens={resolvedInputTokens}
             outputTokens={resolvedOutputTokens}
             cachedInputTokens={resolvedCachedInputTokens}
@@ -668,6 +1051,9 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
             onSelectFile={handleSelectFile}
             onRetryGenerateCode={
               isNoCodeCompleted && !isGenerating ? handleRetryGenerateCode : undefined
+            }
+            onPauseAndSave={
+              isCurrentStreaming ? () => void pauseAndSaveContinuation() : undefined
             }
           />
         ) : (
@@ -748,7 +1134,24 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
           </div>
         )}
 
-        {resultVersion && <VersionSnapshotCard version={resultVersion} />}
+        {resultVersion && (
+          <VersionSnapshotCard version={resultVersion} stageBadge={stageSnapshotBadge} />
+        )}
+
+        {isStageHandoff && runOutcome && resolvedRunId && !handoffDismissed && (
+          <StageHandoffCard
+            stopReason={runOutcome.stopReason}
+            canContinue={runOutcome.canContinue}
+            checkpointSummary={runOutcome.checkpointSummary}
+            continuationCount={runOutcome.continuationCount}
+            hasPreviousVersion={hasPreviousVersion}
+            disabled={isGenerating}
+            onContinue={(hint) => void continueFromRun(resolvedRunId, hint)}
+            onRollback={() => void rollbackToPreviousVersion()}
+            onOpenByok={() => openByokSettings()}
+            onDismiss={() => setHandoffDismissed(true)}
+          />
+        )}
       </div>
     </div>
   );

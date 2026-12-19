@@ -24,6 +24,7 @@ import type {
   ApiErrorResponse,
   CancelRunResponse,
   CompactSessionResponse,
+  ContinueRunRequest,
   CreateMcpServerRequest,
   CreateSessionRequest,
   CreateSessionResponse,
@@ -974,6 +975,7 @@ const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'plan_ready',
   'task_list_update',
   'context_compacted',
+  'continuation_started',
   'done',
   'error',
 ]);
@@ -1150,7 +1152,8 @@ function createSSETracker(
           evt.event === 'verify_result' ||
           evt.event === 'step_end' ||
           evt.event === 'plan_ready' ||
-          evt.event === 'task_list_update') &&
+          evt.event === 'task_list_update' ||
+          evt.event === 'continuation_started') &&
         evt.data.runId
       ) {
         tracker.runId = evt.data.runId;
@@ -1273,6 +1276,56 @@ export async function streamGenerate(
   }
 
   // 流提前正常 EOF 但未收到 done / error 且已持有 runId 时，同样尝试无缝续传
+  if (!tracker.receivedTerminal && !signal.aborted && tracker.runId) {
+    await reconnectRunStreamWithBackoff(tracker, signal);
+  }
+}
+
+/**
+ * 消费 POST /api/sessions/:id/runs/:runId/continue 的 SSE 事件流，
+ * 复用与 streamGenerate 完全一致的去重追踪与指数退避断线续传能力。
+ */
+export async function streamContinueRun(
+  sessionId: string,
+  runId: string,
+  body: ContinueRunRequest,
+  onEvent: (event: GenerateSSEEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/continue`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  // 续跑会由服务端分配全新的 runId，初始 tracker.runId 置空，等待新流 run_started 绑定后再允许断线重连
+  const tracker = createSSETracker(null, 0, onEvent);
+
+  try {
+    await consumeSSEResponse(res, tracker.dispatch);
+  } catch (err) {
+    if (signal.aborted || tracker.receivedTerminal) {
+      throw err;
+    }
+    if (!tracker.runId) {
+      throw err;
+    }
+    await reconnectRunStreamWithBackoff(tracker, signal, err);
+    return;
+  }
+
   if (!tracker.receivedTerminal && !signal.aborted && tracker.runId) {
     await reconnectRunStreamWithBackoff(tracker, signal);
   }

@@ -728,6 +728,31 @@ function runMigrations(db: DatabaseSync): void {
       db.exec('PRAGMA foreign_keys = ON;');
     }
   }
+
+  if (!applied.has(8)) {
+    withTransaction(db, () => {
+      const runCols = getTableColumns(db, 'generation_runs');
+      if (!runCols.has('stop_reason')) {
+        db.exec('ALTER TABLE generation_runs ADD COLUMN stop_reason TEXT NULL;');
+      }
+      if (!runCols.has('continuation_count')) {
+        db.exec(
+          'ALTER TABLE generation_runs ADD COLUMN continuation_count INTEGER NOT NULL DEFAULT 0;',
+        );
+      }
+      if (!runCols.has('parent_run_id')) {
+        db.exec('ALTER TABLE generation_runs ADD COLUMN parent_run_id TEXT NULL;');
+      }
+      if (!runCols.has('checkpoint_json')) {
+        db.exec('ALTER TABLE generation_runs ADD COLUMN checkpoint_json TEXT NULL;');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_runs_parent ON generation_runs(parent_run_id);');
+
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (8, '008_m43_agent_continuation', ?)`,
+      ).run(Date.now());
+    });
+  }
 }
 
 export function initDatabase(customPath?: string): DatabaseSync {

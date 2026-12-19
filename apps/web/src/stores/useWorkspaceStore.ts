@@ -3,6 +3,8 @@ import type {
   ActiveRunSnapshot,
   AgentMode,
   AgentPlanSummary,
+  AgentRunCheckpointSummary,
+  AgentStopReason,
   AgentTaskItem,
   ApprovalDecision,
   BackendStack,
@@ -29,7 +31,13 @@ import type {
   VersionFile,
   VisualInspectAnchor,
 } from '@snapbuild/shared';
-import { api, ApiClientError, streamGenerate, streamRunReconnect } from '../lib/api';
+import {
+  api,
+  ApiClientError,
+  streamContinueRun,
+  streamGenerate,
+  streamRunReconnect,
+} from '../lib/api';
 import {
   buildSkippedNotice,
   classifyAttachmentFile,
@@ -53,6 +61,25 @@ export type PendingApprovalState = Extract<
   GenerateSSEEvent,
   { event: 'approval_required' }
 >['data'];
+
+export interface LiveContinuationInfo {
+  continuationIndex: number;
+  maxContinuations: number;
+  nextStepIndex: number;
+  maxTotalSteps: number;
+  reason: 'unfinished_tasks' | 'verify_failed';
+  completedTaskCount: number;
+  totalTaskCount: number;
+  verifyErrorCount: number;
+  usedTokens: number;
+}
+
+export interface RunOutcomeInfo {
+  stopReason: AgentStopReason;
+  continuationCount: number;
+  canContinue: boolean;
+  checkpointSummary: AgentRunCheckpointSummary | null;
+}
 
 const AGENT_MODE_STORAGE_KEY = 'snapbuild-agent-mode';
 const AUTO_HEAL_STORAGE_KEY = 'snapbuild-auto-heal';
@@ -429,13 +456,16 @@ interface WorkspaceState {
   installedPlugins: InstalledPluginItem[];
   customTemplates: CustomTemplateItem[];
 
-  // M2.1 + M4.1: Agent 工具轨迹与运行态（历史持久化 + 实时流 + 续传/取消）
+  // M2.1 + M4.1 + M4.3: Agent 工具轨迹与运行态（历史持久化 + 实时流 + 自动续跑 + 续传/取消）
   runsByMessageId: Record<string, GenerationRun>;
+  runOutcomeByRunId: Record<string, RunOutcomeInfo>;
   liveTraceSteps: GenerationStep[];
   liveRunningCallIds: Record<string, boolean>;
   liveStepIndex: number;
   liveMaxSteps: number;
   liveActiveSkills: string[];
+  liveContinuation: LiveContinuationInfo | null;
+  liveContinuationEvents: LiveContinuationInfo[];
   liveRunId: string | null;
   activeRunId: string | null;
   liveRunMode: AgentMode;
@@ -599,6 +629,8 @@ interface WorkspaceState {
   confirmRestoreVersion: (versionId: string) => Promise<void>;
 
   sendPrompt: (prompt: string, options?: SendPromptOptions) => Promise<void>;
+  continueFromRun: (runId: string, userHint?: string) => Promise<void>;
+  pauseAndSaveContinuation: () => Promise<void>;
   stopGeneration: (silent?: boolean, options?: { cancelServer?: boolean }) => void;
   saveManualEdit: (
     files: Array<{ path: string; content: string }>,
@@ -736,6 +768,29 @@ function indexRunsByMessage(
   return map;
 }
 
+function extractRunOutcomes(runs: GenerationRun[] | undefined): Record<string, RunOutcomeInfo> {
+  const map: Record<string, RunOutcomeInfo> = {};
+  if (!runs || runs.length === 0) return map;
+  for (const run of runs) {
+    if (
+      run.stopReason !== undefined ||
+      run.continuationCount !== undefined ||
+      run.canContinue !== undefined ||
+      run.checkpointSummary !== undefined
+    ) {
+      map[run.id] = {
+        stopReason:
+          run.stopReason ??
+          (run.status === 'error' ? 'error' : run.status === 'aborted' ? 'aborted' : 'completed'),
+        continuationCount: run.continuationCount ?? 0,
+        canContinue: Boolean(run.canContinue),
+        checkpointSummary: run.checkpointSummary ?? null,
+      };
+    }
+  }
+  return map;
+}
+
 function extractSkillSlugFromArgs(argsPreview: Record<string, unknown> | undefined): string | null {
   if (!argsPreview) return null;
   const raw = argsPreview.slug ?? argsPreview.skill ?? argsPreview.skillSlug ?? argsPreview.name;
@@ -844,6 +899,7 @@ interface RunStreamMeta {
   outputTokens: number;
   cachedInputTokens: number;
   isByok: boolean;
+  continuationCount: number;
   durationMs: number | null;
   startedAt: number;
 }
@@ -902,16 +958,26 @@ function createRunStreamProcessor(params: {
     finalVersionId: string | null,
     errorCode: string | null = null,
     errorMessage: string | null = null,
+    outcome?: Partial<RunOutcomeInfo>,
   ): GenerationRun | null => {
     const steps = state.liveTraceSteps.map((step) => ({
       ...step,
       durationMs: Math.max(0, step.durationMs),
     }));
+    const hasOutcome = Boolean(
+      outcome &&
+        ((outcome.stopReason && outcome.stopReason !== 'completed') ||
+          outcome.canContinue ||
+          (outcome.continuationCount ?? 0) > 0 ||
+          outcome.checkpointSummary),
+    );
     const hasMetrics =
       runMeta.inputTokens > 0 ||
       runMeta.outputTokens > 0 ||
       runMeta.cachedInputTokens > 0 ||
       runMeta.isByok ||
+      runMeta.continuationCount > 0 ||
+      hasOutcome ||
       (runMeta.durationMs !== null && runMeta.durationMs > 0);
     if (
       steps.length === 0 &&
@@ -927,6 +993,10 @@ function createRunStreamProcessor(params: {
       runMeta.durationMs !== null && runMeta.durationMs > 0
         ? runMeta.durationMs
         : Math.max(0, finishedAt - runMeta.startedAt);
+    const resolvedContinuationCount =
+      outcome?.continuationCount !== undefined
+        ? outcome.continuationCount
+        : runMeta.continuationCount;
     return {
       id: state.activeRunId || state.liveRunId || runMeta.runId,
       sessionId,
@@ -948,6 +1018,12 @@ function createRunStreamProcessor(params: {
       outputTokens: runMeta.outputTokens,
       ...(runMeta.cachedInputTokens > 0 ? { cachedInputTokens: runMeta.cachedInputTokens } : {}),
       ...(runMeta.isByok ? { isByok: true } : {}),
+      ...(outcome?.stopReason ? { stopReason: outcome.stopReason } : {}),
+      ...(resolvedContinuationCount > 0 ? { continuationCount: resolvedContinuationCount } : {}),
+      ...(outcome?.canContinue !== undefined ? { canContinue: outcome.canContinue } : {}),
+      ...(outcome?.checkpointSummary !== undefined
+        ? { checkpointSummary: outcome.checkpointSummary }
+        : {}),
       durationMs: resolvedDuration,
       errorCode,
       errorMessage,
@@ -1038,7 +1114,9 @@ function createRunStreamProcessor(params: {
           liveRunId: runId || state.liveRunId,
           activeRunId: runId || state.activeRunId,
           liveStepIndex: stepIndex,
-          liveMaxSteps: maxSteps,
+          liveMaxSteps: state.liveContinuation
+            ? Math.max(maxSteps, state.liveContinuation.maxTotalSteps)
+            : maxSteps,
         }));
         break;
       }
@@ -1565,6 +1643,51 @@ function createRunStreamProcessor(params: {
         );
         break;
       }
+      case 'continuation_started': {
+        const {
+          runId,
+          continuationIndex,
+          maxContinuations,
+          nextStepIndex,
+          maxTotalSteps,
+          reason,
+          completedTaskCount,
+          totalTaskCount,
+          verifyErrorCount,
+          usedTokens,
+        } = evt.data;
+        if (runId) runMeta.runId = runId;
+        runMeta.continuationCount = Math.max(runMeta.continuationCount, continuationIndex);
+        const info: LiveContinuationInfo = {
+          continuationIndex,
+          maxContinuations,
+          nextStepIndex,
+          maxTotalSteps,
+          reason,
+          completedTaskCount,
+          totalTaskCount,
+          verifyErrorCount,
+          usedTokens,
+        };
+        set((state) => {
+          const exists = state.liveContinuationEvents.some(
+            (item) => item.continuationIndex === continuationIndex,
+          );
+          const nextEvents = exists
+            ? state.liveContinuationEvents.map((item) =>
+                item.continuationIndex === continuationIndex ? info : item,
+              )
+            : [...state.liveContinuationEvents, info];
+          return {
+            liveRunId: runId || state.liveRunId,
+            activeRunId: runId || state.activeRunId,
+            liveContinuation: info,
+            liveContinuationEvents: nextEvents,
+            liveMaxSteps: maxTotalSteps > 0 ? maxTotalSteps : state.liveMaxSteps,
+          };
+        });
+        break;
+      }
       case 'done': {
         receivedTerminalEvent = true;
         if (evt.data.runId) runMeta.runId = evt.data.runId;
@@ -1605,9 +1728,29 @@ function createRunStreamProcessor(params: {
             ? runMeta.durationMs
             : Math.max(0, Date.now() - runMeta.startedAt);
         const resolvedIsByok = Boolean(runMeta.isByok);
+        const resolvedStopReason: AgentStopReason = evt.data.stopReason ?? 'completed';
+        const resolvedContinuationCount =
+          evt.data.continuationCount !== undefined
+            ? evt.data.continuationCount
+            : runMeta.continuationCount;
+        const resolvedCanContinue = Boolean(evt.data.canContinue);
+        const resolvedCheckpointSummary = evt.data.checkpointSummary ?? null;
+        const runOutcome: RunOutcomeInfo = {
+          stopReason: resolvedStopReason,
+          continuationCount: resolvedContinuationCount,
+          canContinue: resolvedCanContinue,
+          checkpointSummary: resolvedCheckpointSummary,
+        };
 
         set((state) => {
-          const finalizedRun = buildFinalizedRun(state, 'completed', finalVersionId);
+          const finalizedRun = buildFinalizedRun(
+            state,
+            'completed',
+            finalVersionId,
+            null,
+            null,
+            runOutcome,
+          );
           const resolvedRunId =
             evt.data.runId ?? finalizedRun?.id ?? state.activeRunId ?? state.liveRunId ?? runMeta.runId;
           const nextCompletedTasks =
@@ -1617,6 +1760,23 @@ function createRunStreamProcessor(params: {
                   [resolvedRunId]: [...state.liveTasks],
                 }
               : state.completedTasksByRunId;
+
+          const nextRunsByMessage: Record<string, GenerationRun> = { ...state.runsByMessageId };
+          for (const [msgKey, existingRun] of Object.entries(nextRunsByMessage)) {
+            if (resolvedRunId && existingRun.id === resolvedRunId) {
+              nextRunsByMessage[msgKey] = {
+                ...existingRun,
+                stopReason: resolvedStopReason,
+                continuationCount: resolvedContinuationCount,
+                canContinue: resolvedCanContinue,
+                checkpointSummary: resolvedCheckpointSummary,
+              };
+            }
+          }
+          if (finalizedRun) {
+            nextRunsByMessage[assistantMsgId] = finalizedRun;
+          }
+
           return {
             isGenerating: false,
             abortController: null,
@@ -1627,6 +1787,8 @@ function createRunStreamProcessor(params: {
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
             liveTasks: [],
             completedTasksByRunId: nextCompletedTasks,
             liveRunId: null,
@@ -1635,9 +1797,10 @@ function createRunStreamProcessor(params: {
             lastRunIsByok: resolvedIsByok,
             pendingApproval: null,
             submittingApprovalId: null,
-            runsByMessageId: finalizedRun
-              ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
-              : state.runsByMessageId,
+            runOutcomeByRunId: resolvedRunId
+              ? { ...state.runOutcomeByRunId, [resolvedRunId]: runOutcome }
+              : state.runOutcomeByRunId,
+            runsByMessageId: nextRunsByMessage,
             messages: state.messages.map((m) =>
               m.id === assistantMsgId
                 ? {
@@ -1661,6 +1824,10 @@ function createRunStreamProcessor(params: {
             set((state) => {
               const patch: Partial<WorkspaceState> = {
                 contextStatus: detail.contextStatus ?? state.contextStatus,
+                runOutcomeByRunId: {
+                  ...extractRunOutcomes(detail.runs),
+                  ...state.runOutcomeByRunId,
+                },
               };
               if (shouldSyncCompactMessages) {
                 patch.messages = detail.messages;
@@ -1706,6 +1873,8 @@ function createRunStreamProcessor(params: {
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
             liveTasks: [],
             liveRunId: null,
             activeRunId: null,
@@ -1804,11 +1973,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   customTemplates: [],
 
   runsByMessageId: {},
+  runOutcomeByRunId: {},
   liveTraceSteps: [],
   liveRunningCallIds: {},
   liveStepIndex: 0,
   liveMaxSteps: 0,
   liveActiveSkills: [],
+  liveContinuation: null,
+  liveContinuationEvents: [],
   liveRunId: null,
   activeRunId: null,
   liveRunMode: readInitialAgentMode(),
@@ -1933,11 +2105,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       skillsModalOpen: false,
       marketplaceOpen: false,
       runsByMessageId: {},
+      runOutcomeByRunId: {},
       liveTraceSteps: [],
       liveRunningCallIds: {},
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveContinuation: null,
+      liveContinuationEvents: [],
       liveRunId: null,
       activeRunId: null,
       lastRunDurationMs: null,
@@ -2002,6 +2177,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveContinuation: null,
+      liveContinuationEvents: [],
       liveTasks: [],
       liveRunId: null,
       activeRunId: null,
@@ -2318,6 +2495,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (existing?.steps && existing.steps.length > 0) return;
     try {
       const res = await api.getRunSteps(runId);
+      const extractedOutcomes = extractRunOutcomes([res.run]);
       set((state) => {
         const currentRun = state.runsByMessageId[messageId] ?? res.run;
         return {
@@ -2329,6 +2507,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               steps: res.steps,
             },
           },
+          ...(Object.keys(extractedOutcomes).length > 0
+            ? {
+                runOutcomeByRunId: {
+                  ...extractedOutcomes,
+                  ...state.runOutcomeByRunId,
+                },
+              }
+            : {}),
         };
       });
     } catch {
@@ -2564,11 +2750,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       isFullscreenPreview: false,
       restoreTargetVersionId: null,
       runsByMessageId: {},
+      runOutcomeByRunId: {},
       liveTraceSteps: [],
       liveRunningCallIds: {},
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveContinuation: null,
+      liveContinuationEvents: [],
       liveRunId: null,
       activeRunId: null,
       pendingApproval: null,
@@ -2612,6 +2801,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveContinuation: null,
+      liveContinuationEvents: [],
+      runOutcomeByRunId: {},
       liveTasks: [],
       completedTasksByRunId: {},
       planByMessageId: {},
@@ -2644,6 +2836,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
 
       const runsMap = indexRunsByMessage(detail.runs, detail.messages);
+      const runOutcomesMap = extractRunOutcomes(detail.runs);
       const plansMap = extractPlansByMessage(detail.messages);
 
       syncSessionUrl(detail.session.id);
@@ -2655,6 +2848,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         viewingVersionId: activeId,
         versionFilesCache: nextCache,
         runsByMessageId: runsMap,
+        runOutcomeByRunId: runOutcomesMap,
         planByMessageId: plansMap,
         contextStatus: detail.contextStatus ?? null,
         selectedFilePath: pickInitialFilePath(
@@ -2763,6 +2957,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveContinuation: null,
+        liveContinuationEvents: [],
         liveTasks: [],
         liveRunId: snapshot.runId,
         activeRunId: snapshot.runId,
@@ -2784,6 +2980,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       outputTokens: 0,
       cachedInputTokens: 0,
       isByok: Boolean(snapshot.isByok),
+      continuationCount: 0,
       durationMs: null,
       startedAt,
     };
@@ -2814,6 +3011,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveContinuation: null,
+          liveContinuationEvents: [],
           liveTasks: [],
           liveRunId: null,
           activeRunId: null,
@@ -2836,6 +3035,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             viewingVersionId: activeId,
             versionFilesCache: nextCache,
             runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+            runOutcomeByRunId: extractRunOutcomes(refreshed.runs),
             planByMessageId: extractPlansByMessage(refreshed.messages),
             contextStatus: refreshed.contextStatus ?? null,
           });
@@ -2858,6 +3058,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveContinuation: null,
+          liveContinuationEvents: [],
           liveTasks: [],
           liveRunId: null,
           activeRunId: null,
@@ -2886,6 +3088,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveContinuation: null,
+        liveContinuationEvents: [],
         liveTasks: [],
         liveRunId: null,
         activeRunId: null,
@@ -2910,6 +3114,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             viewingVersionId: activeId,
             versionFilesCache: nextCache,
             runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+            runOutcomeByRunId: extractRunOutcomes(refreshed.runs),
             planByMessageId: extractPlansByMessage(refreshed.messages),
             contextStatus: refreshed.contextStatus ?? null,
           });
@@ -2971,6 +3176,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         draftFrontendStack: frontendStack,
         draftBackendStack: backendStack,
         runsByMessageId: {},
+        runOutcomeByRunId: {},
+        liveContinuation: null,
+        liveContinuationEvents: [],
         pendingApproval: null,
         submittingApprovalId: null,
         sessionShares: [],
@@ -3315,6 +3523,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: pinnedSkills,
+      liveContinuation: null,
+      liveContinuationEvents: [],
       liveTasks: [],
       liveRunId: null,
       activeRunId: null,
@@ -3342,6 +3552,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       outputTokens: 0,
       cachedInputTokens: 0,
       isByok: Boolean(useAuthStore.getState().quota?.isByokActive),
+      continuationCount: 0,
       durationMs: null,
       startedAt: now,
     };
@@ -3418,6 +3629,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
             liveTasks: [],
             completedTasksByRunId: nextCompletedTasks,
             liveRunId: null,
@@ -3489,6 +3702,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               liveStepIndex: 0,
               liveMaxSteps: 0,
               liveActiveSkills: [],
+              liveContinuation: null,
+              liveContinuationEvents: [],
               liveTasks: [],
               liveRunId: null,
               activeRunId: null,
@@ -3557,6 +3772,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
             liveTasks: [],
             liveRunId: null,
             activeRunId: null,
@@ -3635,6 +3852,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveContinuation: null,
+          liveContinuationEvents: [],
           liveTasks: [],
           liveRunId: null,
           activeRunId: null,
@@ -3657,6 +3876,366 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         toast.error('生成请求失败', msg);
       }
     }
+  },
+
+  continueFromRun: async (runId: string, userHint?: string) => {
+    const current = get().currentSession;
+    if (!current || get().isGenerating || !runId) return;
+
+    const { draftFiles, draftDeletedPaths } = get();
+    if (hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths)) {
+      const confirmed = confirmDiscardUnsavedDrafts(
+        '代码视图中还有未保存的本地草稿，继续执行任务将基于已保存阶段版本执行并可能覆盖未保存改动，确定继续吗？',
+      );
+      if (!confirmed) {
+        toast.info('已保留本地草稿', '你可以先在代码视图点击「保存为新版本」后再继续任务');
+        return;
+      }
+    }
+
+    const trimmedHint = userHint?.trim() || undefined;
+    const optimisticUserText = trimmedHint || '继续完成剩余任务';
+
+    const sourceRun = Object.values(get().runsByMessageId).find((r) => r.id === runId);
+    const baseVersionId =
+      sourceRun?.resultVersionId ?? get().activeVersionId ?? get().viewingVersionId ?? null;
+
+    const baseFilesSnapshot: Record<string, string> = {};
+    if (baseVersionId) {
+      const cachedBase = get().versionFilesCache[baseVersionId] ?? [];
+      for (const f of cachedBase) {
+        baseFilesSnapshot[f.path] = f.content;
+      }
+    }
+
+    const now = Date.now();
+    const tempUserId = `temp-user-${now}`;
+    const tempAssistantId = `temp-assistant-${now}`;
+    const abortController = new AbortController();
+
+    const optimisticUserMsg: Message = {
+      id: tempUserId,
+      sessionId: current.id,
+      role: 'user',
+      content: optimisticUserText,
+      baseVersionId,
+      resultVersionId: null,
+      status: 'completed',
+      errorMessage: null,
+      tokenUsage: null,
+      createdAt: now,
+    };
+
+    const optimisticAssistantMsg: Message = {
+      id: tempAssistantId,
+      sessionId: current.id,
+      role: 'assistant',
+      content: '',
+      baseVersionId,
+      resultVersionId: null,
+      status: 'streaming',
+      errorMessage: null,
+      tokenUsage: null,
+      createdAt: now + 1,
+    };
+
+    set((state) => ({
+      messages: [...state.messages, optimisticUserMsg, optimisticAssistantMsg],
+      isGenerating: true,
+      abortController,
+      streamingMessageId: tempAssistantId,
+      streamingStartedAt: now,
+      streamingReasoning: '',
+      streamingBaseFiles: baseFilesSnapshot,
+      liveBuildOverlayMode: 'auto',
+      streamingText: '',
+      streamingFiles: {},
+      streamingFileOrder: [],
+      streamingActiveFilePath: null,
+      streamingBaseVersionId: baseVersionId,
+      liveTraceSteps: [],
+      liveRunningCallIds: {},
+      liveStepIndex: 0,
+      liveMaxSteps: 0,
+      liveActiveSkills: sourceRun?.activeSkills ? [...sourceRun.activeSkills] : [],
+      liveContinuation: null,
+      liveContinuationEvents: [],
+      liveTasks: [],
+      liveRunId: null,
+      activeRunId: null,
+      liveRunMode: 'agent',
+      pendingApproval: null,
+      submittingApprovalId: null,
+    }));
+
+    const runMeta: RunStreamMeta = {
+      runId: `run-local-${now}`,
+      mode: 'agent',
+      providerId: get().activeProviderId || sourceRun?.providerId || 'demo',
+      modelName: sourceRun?.modelName || '',
+      activeSkills: sourceRun?.activeSkills ? [...sourceRun.activeSkills] : [],
+      stepCount: 0,
+      toolCallCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      isByok: Boolean(useAuthStore.getState().quota?.isByokActive),
+      continuationCount: 0,
+      durationMs: null,
+      startedAt: now,
+    };
+
+    const processor = createRunStreamProcessor({
+      sessionId: current.id,
+      initialAssistantMsgId: tempAssistantId,
+      baseVersionId,
+      abortController,
+      runMeta,
+      set,
+      get,
+      syncSessionTitleOnStart: false,
+    });
+
+    try {
+      await streamContinueRun(
+        current.id,
+        runId,
+        trimmedHint ? { userHint: trimmedHint } : {},
+        processor.handleEvent,
+        abortController.signal,
+      );
+
+      const finalMsgId = processor.getAssistantMsgId();
+      const createdVerId = processor.getCreatedVersionId();
+
+      if (!processor.hasReceivedTerminal() && processor.isStillActiveRun()) {
+        set((state) => {
+          const finalizedRun = processor.buildFinalizedRun(state, 'completed', createdVerId);
+          const resolvedRunId =
+            finalizedRun?.id ?? state.activeRunId ?? state.liveRunId ?? runMeta.runId;
+          const nextCompletedTasks =
+            state.liveTasks.length > 0 && resolvedRunId
+              ? {
+                  ...state.completedTasksByRunId,
+                  [resolvedRunId]: [...state.liveTasks],
+                }
+              : state.completedTasksByRunId;
+          return {
+            isGenerating: false,
+            abortController: null,
+            streamingMessageId: null,
+            streamingActiveFilePath: null,
+            liveTraceSteps: [],
+            liveRunningCallIds: {},
+            liveStepIndex: 0,
+            liveMaxSteps: 0,
+            liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
+            liveTasks: [],
+            completedTasksByRunId: nextCompletedTasks,
+            liveRunId: null,
+            activeRunId: null,
+            pendingApproval: null,
+            submittingApprovalId: null,
+            runsByMessageId: finalizedRun
+              ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
+              : state.runsByMessageId,
+            messages: state.messages.map((m) =>
+              m.id === finalMsgId
+                ? {
+                    ...m,
+                    status: 'completed',
+                    resultVersionId: createdVerId ?? m.resultVersionId,
+                  }
+                : m,
+            ),
+          };
+        });
+        const authState = useAuthStore.getState();
+        if (authState.authenticated) {
+          void authState.refreshQuota();
+        } else {
+          void authState.fetchMe();
+        }
+      }
+
+      void api
+        .listSessions()
+        .then((res) => {
+          const sorted = [...res.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+          set((state) => {
+            const updatedCurrent = sorted.find((s) => s.id === state.currentSession?.id);
+            return {
+              sessions: sorted,
+              currentSession:
+                state.currentSession && updatedCurrent
+                  ? {
+                      ...state.currentSession,
+                      title: updatedCurrent.title,
+                      updatedAt: updatedCurrent.updatedAt,
+                    }
+                  : state.currentSession,
+            };
+          });
+        })
+        .catch(() => {});
+    } catch (err) {
+      const stillOwnsRun =
+        get().currentSession?.id === current.id && get().abortController === abortController;
+      const finalMsgId = processor.getAssistantMsgId();
+      const createdVerId = processor.getCreatedVersionId();
+
+      if (abortController.signal.aborted) {
+        if (stillOwnsRun) {
+          set((state) => {
+            const finalizedRun = processor.buildFinalizedRun(state, 'aborted', createdVerId);
+            return {
+              isGenerating: false,
+              abortController: null,
+              streamingMessageId: null,
+              streamingActiveFilePath: null,
+              liveTraceSteps: [],
+              liveRunningCallIds: {},
+              liveStepIndex: 0,
+              liveMaxSteps: 0,
+              liveActiveSkills: [],
+              liveContinuation: null,
+              liveContinuationEvents: [],
+              liveTasks: [],
+              liveRunId: null,
+              activeRunId: null,
+              pendingApproval: null,
+              submittingApprovalId: null,
+              runsByMessageId: finalizedRun
+                ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
+                : state.runsByMessageId,
+              messages: state.messages.map((m) =>
+                m.id === finalMsgId ? { ...m, status: 'aborted' } : m,
+              ),
+            };
+          });
+        }
+        return;
+      }
+
+      if (!stillOwnsRun) return;
+
+      if (isAuthBlockingError(err)) {
+        const receivedRunStarted = processor.hasReceivedRunStarted();
+        const errMsg = err.message || '请先登录后继续创作';
+        set((state) => {
+          const nextMessages = receivedRunStarted
+            ? state.messages.map((m) =>
+                m.id === finalMsgId
+                  ? { ...m, status: 'error' as const, errorMessage: errMsg }
+                  : m,
+              )
+            : state.messages.filter(
+                (m) => m.id !== tempUserId && m.id !== tempAssistantId && m.id !== finalMsgId,
+              );
+          return {
+            isGenerating: false,
+            abortController: null,
+            streamingMessageId: null,
+            streamingStartedAt: null,
+            streamingReasoning: '',
+            streamingText: '',
+            streamingFiles: {},
+            streamingFileOrder: [],
+            streamingActiveFilePath: null,
+            streamingBaseVersionId: null,
+            liveTraceSteps: [],
+            liveRunningCallIds: {},
+            liveStepIndex: 0,
+            liveMaxSteps: 0,
+            liveActiveSkills: [],
+            liveContinuation: null,
+            liveContinuationEvents: [],
+            liveTasks: [],
+            liveRunId: null,
+            activeRunId: null,
+            pendingApproval: null,
+            submittingApprovalId: null,
+            messages: nextMessages,
+          };
+        });
+        useAuthStore.getState().handleAuthError(err);
+        return;
+      }
+
+      const errCode = err instanceof ApiClientError ? err.code : 'REQUEST_ERROR';
+      const msg =
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : '连接续跑接口失败';
+
+      set((state) => {
+        const finalizedRun = processor.buildFinalizedRun(
+          state,
+          'error',
+          createdVerId,
+          errCode,
+          msg,
+        );
+        return {
+          isGenerating: false,
+          abortController: null,
+          streamingMessageId: null,
+          streamingActiveFilePath: null,
+          liveTraceSteps: [],
+          liveRunningCallIds: {},
+          liveStepIndex: 0,
+          liveMaxSteps: 0,
+          liveActiveSkills: [],
+          liveContinuation: null,
+          liveContinuationEvents: [],
+          liveTasks: [],
+          liveRunId: null,
+          activeRunId: null,
+          pendingApproval: null,
+          submittingApprovalId: null,
+          runsByMessageId: finalizedRun
+            ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
+            : state.runsByMessageId,
+          messages: state.messages.map((m) =>
+            m.id === finalMsgId ? { ...m, status: 'error', errorMessage: msg } : m,
+          ),
+        };
+      });
+
+      if (!handleQuotaOrTrialError(errCode, msg, () => get().openByokSettings())) {
+        toast.error('继续执行失败', msg);
+      }
+    }
+  },
+
+  pauseAndSaveContinuation: async () => {
+    const { isGenerating, activeRunId, liveRunId, abortController } = get();
+    if (!isGenerating) return;
+    const serverRunId = activeRunId || liveRunId;
+    if (!isServerRunId(serverRunId)) {
+      get().stopGeneration(false, { cancelServer: true });
+      return;
+    }
+
+    toast.info('正在暂停并保存阶段进度', '已通知服务端落盘当前阶段快照与断点…');
+    try {
+      await api.cancelRun(serverRunId);
+    } catch {
+      get().stopGeneration(false, { cancelServer: false });
+      return;
+    }
+
+    // 保留客户端 SSE 连接等待服务端发送 version_created 与 done(stopReason=aborted)；超时 5 秒则兜底本地中止
+    const trackedController = abortController;
+    window.setTimeout(() => {
+      if (get().isGenerating && get().abortController === trackedController) {
+        get().stopGeneration(true, { cancelServer: false });
+      }
+    }, 5000);
   },
 
   stopGeneration: (silent = false, options?: { cancelServer?: boolean }) => {
@@ -3730,6 +4309,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveContinuation: null,
+        liveContinuationEvents: [],
         liveTasks: [],
         liveRunId: null,
         activeRunId: null,

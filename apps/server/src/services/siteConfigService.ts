@@ -12,6 +12,11 @@ import { AppError } from '../utils/httpError.js';
 export const SITE_OPS_CONFIG_KEY = 'site_ops_config';
 export const MIN_AGENT_STEPS = 4;
 export const MAX_AGENT_STEPS_LIMIT = 20;
+export const MIN_AUTO_CONTINUATIONS = 0;
+export const MAX_AUTO_CONTINUATIONS = 3;
+export const MAX_TOTAL_AGENT_STEPS_LIMIT = 40;
+export const MIN_AGENT_DURATION_SEC = 120;
+export const MAX_AGENT_DURATION_SEC = 600;
 export const MAX_GENERATE_RATE_LIMIT_PER_MIN = 120;
 export const MAX_ANNOUNCEMENT_TEXT_LEN = 300;
 export const MAX_DAILY_RUN_LIMIT = 10_000;
@@ -32,6 +37,9 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   allowPublicShares: true,
   allowStdioMcp: true,
   maxAgentSteps: 12,
+  maxAutoContinuations: 1,
+  maxTotalAgentSteps: 24,
+  maxAgentDurationSec: 420,
   generateRateLimitPerMin: 0,
   requireLogin: true,
   allowUserRegistration: true,
@@ -55,6 +63,9 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     allowPublicShares: cfg.allowPublicShares,
     allowStdioMcp: cfg.allowStdioMcp,
     maxAgentSteps: cfg.maxAgentSteps,
+    maxAutoContinuations: cfg.maxAutoContinuations,
+    maxTotalAgentSteps: cfg.maxTotalAgentSteps,
+    maxAgentDurationSec: cfg.maxAgentDurationSec,
     generateRateLimitPerMin: cfg.generateRateLimitPerMin,
     requireLogin: cfg.requireLogin,
     allowUserRegistration: cfg.allowUserRegistration,
@@ -102,6 +113,34 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
     obj.maxAgentSteps <= MAX_AGENT_STEPS_LIMIT
   ) {
     base.maxAgentSteps = obj.maxAgentSteps;
+  }
+  if (
+    typeof obj.maxAutoContinuations === 'number' &&
+    Number.isInteger(obj.maxAutoContinuations) &&
+    obj.maxAutoContinuations >= MIN_AUTO_CONTINUATIONS &&
+    obj.maxAutoContinuations <= MAX_AUTO_CONTINUATIONS
+  ) {
+    base.maxAutoContinuations = obj.maxAutoContinuations;
+  }
+  if (
+    typeof obj.maxTotalAgentSteps === 'number' &&
+    Number.isInteger(obj.maxTotalAgentSteps) &&
+    obj.maxTotalAgentSteps >= MIN_AGENT_STEPS &&
+    obj.maxTotalAgentSteps <= MAX_TOTAL_AGENT_STEPS_LIMIT
+  ) {
+    base.maxTotalAgentSteps = obj.maxTotalAgentSteps;
+  }
+  // 归一化保证总步数硬顶不低于单阶段步数上限
+  if (base.maxTotalAgentSteps < base.maxAgentSteps) {
+    base.maxTotalAgentSteps = base.maxAgentSteps;
+  }
+  if (
+    typeof obj.maxAgentDurationSec === 'number' &&
+    Number.isInteger(obj.maxAgentDurationSec) &&
+    obj.maxAgentDurationSec >= MIN_AGENT_DURATION_SEC &&
+    obj.maxAgentDurationSec <= MAX_AGENT_DURATION_SEC
+  ) {
+    base.maxAgentDurationSec = obj.maxAgentDurationSec;
   }
   if (
     typeof obj.generateRateLimitPerMin === 'number' &&
@@ -179,6 +218,9 @@ export interface SiteOpsConfigPatch {
   allowPublicShares?: boolean;
   allowStdioMcp?: boolean;
   maxAgentSteps?: number;
+  maxAutoContinuations?: number;
+  maxTotalAgentSteps?: number;
+  maxAgentDurationSec?: number;
   generateRateLimitPerMin?: number;
   requireLogin?: boolean;
   allowUserRegistration?: boolean;
@@ -268,6 +310,61 @@ class SiteConfigService {
         );
       }
       next.maxAgentSteps = patch.maxAgentSteps;
+    }
+    if (patch.maxAutoContinuations !== undefined) {
+      if (
+        typeof patch.maxAutoContinuations !== 'number' ||
+        !Number.isInteger(patch.maxAutoContinuations) ||
+        patch.maxAutoContinuations < MIN_AUTO_CONTINUATIONS ||
+        patch.maxAutoContinuations > MAX_AUTO_CONTINUATIONS
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `maxAutoContinuations 必须为 ${MIN_AUTO_CONTINUATIONS}~${MAX_AUTO_CONTINUATIONS} 之间的整数`,
+        );
+      }
+      next.maxAutoContinuations = patch.maxAutoContinuations;
+    }
+    if (patch.maxTotalAgentSteps !== undefined) {
+      if (
+        typeof patch.maxTotalAgentSteps !== 'number' ||
+        !Number.isInteger(patch.maxTotalAgentSteps) ||
+        patch.maxTotalAgentSteps < MIN_AGENT_STEPS ||
+        patch.maxTotalAgentSteps > MAX_TOTAL_AGENT_STEPS_LIMIT
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `maxTotalAgentSteps 必须为 ${MIN_AGENT_STEPS}~${MAX_TOTAL_AGENT_STEPS_LIMIT} 之间的整数`,
+        );
+      }
+      next.maxTotalAgentSteps = patch.maxTotalAgentSteps;
+    }
+    if (next.maxTotalAgentSteps < next.maxAgentSteps) {
+      if (patch.maxTotalAgentSteps !== undefined) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `maxTotalAgentSteps（${next.maxTotalAgentSteps}）不能小于单阶段 maxAgentSteps（${next.maxAgentSteps}）`,
+        );
+      }
+      next.maxTotalAgentSteps = next.maxAgentSteps;
+    }
+    if (patch.maxAgentDurationSec !== undefined) {
+      if (
+        typeof patch.maxAgentDurationSec !== 'number' ||
+        !Number.isInteger(patch.maxAgentDurationSec) ||
+        patch.maxAgentDurationSec < MIN_AGENT_DURATION_SEC ||
+        patch.maxAgentDurationSec > MAX_AGENT_DURATION_SEC
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `maxAgentDurationSec 必须为 ${MIN_AGENT_DURATION_SEC}~${MAX_AGENT_DURATION_SEC} 之间的整数`,
+        );
+      }
+      next.maxAgentDurationSec = patch.maxAgentDurationSec;
     }
     if (patch.generateRateLimitPerMin !== undefined) {
       if (

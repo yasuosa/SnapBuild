@@ -21,6 +21,7 @@ import type {
   AdminAuditLogItem,
   AdminRunItem,
   AgentMode,
+  AgentStopReason,
   GenerationRunStatus,
   RunStepsResponse,
 } from '@snapbuild/shared';
@@ -86,6 +87,85 @@ function RunStatusBadge({ status }: { status: GenerationRunStatus }) {
       )}
     >
       {cfg.label}
+    </span>
+  );
+}
+
+function RunStopReasonBadge({
+  stopReason,
+  runStatus,
+}: {
+  stopReason?: AgentStopReason;
+  runStatus: GenerationRunStatus;
+}) {
+  if (!stopReason || stopReason === 'completed') return null;
+  // 避免与主状态徽标重复渲染相同语义
+  if (stopReason === 'aborted' && runStatus === 'aborted') return null;
+  if (stopReason === 'error' && runStatus === 'error') return null;
+
+  const map: Record<
+    Exclude<AgentStopReason, 'completed'>,
+    { label: string; title: string; cls: string }
+  > = {
+    max_steps: {
+      label: '触顶',
+      title: '达到单次任务步数上限',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    max_duration: {
+      label: '超时触顶',
+      title: '达到单次任务总耗时上限',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    stuck_loop: {
+      label: '停滞熔断',
+      title: '检测到连续重复报错并自动止损',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    verify_failed: {
+      label: '预检失败',
+      title: '编译预检未通过，已暂停等待修复',
+      cls: 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+    },
+    quota_exhausted: {
+      label: '额度耗尽',
+      title: '站点每日 Token 额度不足，已保存阶段进度',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    aborted: {
+      label: '已中止',
+      title: '任务已被手动中止',
+      cls: 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+    },
+    error: {
+      label: '异常结束',
+      title: '任务执行异常终止',
+      cls: 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+    },
+  };
+
+  const cfg = map[stopReason];
+  return (
+    <span
+      title={cfg.title}
+      className={cn(
+        'inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none',
+        cfg.cls,
+      )}
+    >
+      {cfg.label}
+    </span>
+  );
+}
+
+function RunContinuationBadge({ count }: { count?: number }) {
+  if (!count || count <= 0) return null;
+  return (
+    <span
+      title={`本次长任务触发了 ${count} 次有界自动续跑`}
+      className="inline-flex shrink-0 items-center rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none text-[var(--accent-focus)]"
+    >
+      续跑×{count}
     </span>
   );
 }
@@ -203,11 +283,16 @@ function RunReplayDrawer({ run, onClose, onUnauthorized }: RunReplayDrawerProps)
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
           <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <h3 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
                 {run.sessionTitle || '未命名会话'}
               </h3>
               <RunStatusBadge status={run.status} />
+              <RunStopReasonBadge
+                stopReason={activeRun?.stopReason ?? run.stopReason}
+                runStatus={activeRun?.status ?? run.status}
+              />
+              <RunContinuationBadge count={activeRun?.continuationCount ?? run.continuationCount} />
             </div>
             <div className="font-mono text-[11px] text-[var(--text-muted)]">
               Run: {run.id} · Session: {run.sessionId}
@@ -318,6 +403,7 @@ function RunReplayDrawer({ run, onClose, onUnauthorized }: RunReplayDrawerProps)
                 stepIndex={activeRun?.stepCount ?? run.stepCount}
                 runDurationMs={activeRun?.durationMs ?? run.durationMs}
                 runStatus={activeRun?.status ?? run.status}
+                stopReason={activeRun?.stopReason ?? run.stopReason}
                 defaultCollapsed={false}
               />
             )}
@@ -600,8 +686,15 @@ export function AdminAuditPanel({ onUnauthorized }: AdminAuditPanelProps) {
                             )}
                           </td>
 
-                          <td className="max-w-[200px] px-3 py-3">
-                            <RunStatusBadge status={run.status} />
+                          <td className="max-w-[220px] px-3 py-3">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <RunStatusBadge status={run.status} />
+                              <RunStopReasonBadge
+                                stopReason={run.stopReason}
+                                runStatus={run.status}
+                              />
+                              <RunContinuationBadge count={run.continuationCount} />
+                            </div>
                             {run.errorMessage && (
                               <div
                                 title={run.errorMessage}
