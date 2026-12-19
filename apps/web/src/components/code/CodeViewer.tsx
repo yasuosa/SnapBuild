@@ -16,6 +16,7 @@ import { getLanguageFromPath } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { highlightCodeToLines } from '../../lib/highlight';
 import { toast } from '../../stores/useToastStore';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { FileTree, type FileTreeEntry } from './FileTree';
 
@@ -49,9 +50,9 @@ export function CodeViewer() {
   const selectedFilePath = useWorkspaceStore((s) => s.selectedFilePath);
   const setSelectedFilePath = useWorkspaceStore((s) => s.setSelectedFilePath);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
-  const streamingFiles = useWorkspaceStore((s) => s.streamingFiles);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
-  const streamingActiveFilePath = useWorkspaceStore((s) => s.streamingActiveFilePath);
+  const streamingFiles = useStreamStore((s) => s.streamingFiles);
+  const streamingFileOrder = useStreamStore((s) => s.streamingFileOrder);
+  const streamingActiveFilePath = useStreamStore((s) => s.streamingActiveFilePath);
 
   const draftFiles = useWorkspaceStore((s) => s.draftFiles);
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);

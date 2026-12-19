@@ -7,7 +7,6 @@ import {
   type AgentRunCheckpoint,
   type AgentRunCheckpointSummary,
   type AgentStopReason,
-  type AgentTaskItem,
   type BackendStack,
   type ContinueRunRequest,
   type FrontendStack,
@@ -61,7 +60,6 @@ import type {
   LLMAgentMessage,
   LLMAttachmentImage,
   LLMAttachmentTextFile,
-  LLMGenerateRequest,
   LLMSessionImageAsset,
   LLMToolCall,
   LLMToolDefinition,
@@ -69,22 +67,12 @@ import type {
 import {
   buildAgentInitialMessages,
   buildAgentSystemPrompt,
-  buildLLMMessages,
   buildPlanSystemPrompt,
-  buildSystemPrompt,
 } from '../llm/prompts.js';
 import { ProviderRequestError } from '../llm/providers/streamHelpers.js';
 import type { ResolvedProviderRuntime } from '../llm/registry.js';
-import {
-  mcpManager,
-  needsMcpToolApproval,
-  type AgentMcpToolRoute,
-} from '../mcp/mcpManager.js';
-import {
-  pluginWorkerRunner,
-  type AgentPluginToolRoute,
-} from '../plugins/pluginWorkerRunner.js';
-import { sanitizeFilePath } from '../security/pathSanitizer.js';
+import { mcpManager, needsMcpToolApproval } from '../mcp/mcpManager.js';
+import { pluginWorkerRunner } from '../plugins/pluginWorkerRunner.js';
 import { sessionLock } from '../security/sessionLock.js';
 import { AppError } from '../utils/httpError.js';
 import {
@@ -113,115 +101,34 @@ import {
 import { siteConfigService } from './siteConfigService.js';
 import { MAX_EXPLICIT_SKILLS, resolveSkillsForGeneration } from './skillService.js';
 import { verifyBuild } from './verifyBuild.js';
+import { executeFastFallbackPipeline } from './generation/fastFallback.js';
+import {
+  ProgressTracker,
+  buildContinuePromptFromCheckpoint,
+  buildStageHandoffMessage,
+} from './generation/progressTracker.js';
+import {
+  AGENT_SOFT_TOKEN_BUDGET,
+  AUTO_CONTINUE_MIN_REMAINING_SEC,
+  CONTEXT_FOLD_TOKEN_THRESHOLD,
+  CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD,
+  MAX_TOOL_CALLS_PER_STEP,
+  READ_ONLY_TOOLS,
+  STAGE_WRAPUP_REMAINING_SEC,
+  addTokenUsage,
+  buildAutoSessionTitle,
+  buildFallbackPlanFromText,
+  estimateAgentContextTokens,
+  foldMiddleToolOutputsInPlace,
+  isToolCallingUnsupportedError,
+  mergeAgentTurnTools,
+  resolveEntryFile,
+  sanitizeInspectAnchors,
+  sanitizeMentionedFiles,
+  serializePlanComment,
+} from './generation/promptHelpers.js';
 
-const MAX_TOOL_CALLS_PER_STEP = 8;
-const CONTEXT_FOLD_TOKEN_THRESHOLD = 80_000;
-const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 65_000;
-const TOOL_OUTPUT_COMPRESS_THRESHOLD = 1200;
-const AGENT_SOFT_TOKEN_BUDGET = 120_000;
-const STAGE_WRAPUP_REMAINING_SEC = 45;
-const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
-const MAX_EXTERNAL_AGENT_TOOLS = 40;
-
-// 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
-const READ_ONLY_TOOLS = new Set([
-  'list_files',
-  'read_file',
-  'search_files',
-  'load_skill',
-  'read_skill_resource',
-  'read_attachment',
-]);
-
-/**
- * 合并内置工具与动态外部工具（MCP / 插件）：保留全部内置工具，按 name 去重防止覆盖，
- * 并限制外部工具最多 40 个，同时同步过滤路由表与提示词外部工具列表。
- */
-export function mergeAgentTurnTools(
-  builtinTools: LLMToolDefinition[],
-  mcpTools: LLMToolDefinition[],
-  mcpRouteMap: Map<string, AgentMcpToolRoute>,
-  pluginTools: LLMToolDefinition[],
-  pluginRouteMap: Map<string, AgentPluginToolRoute>,
-): {
-  activeTurnTools: LLMToolDefinition[];
-  externalToolsForPrompt: Array<{
-    name: string;
-    source: 'mcp' | 'plugin';
-    description: string;
-  }>;
-  activeMcpRouteMap: Map<string, AgentMcpToolRoute>;
-  activePluginRouteMap: Map<string, AgentPluginToolRoute>;
-} {
-  const activeTurnTools: LLMToolDefinition[] = [...builtinTools];
-  const seenNames = new Set<string>(builtinTools.map((t) => t.name));
-  const externalToolsForPrompt: Array<{
-    name: string;
-    source: 'mcp' | 'plugin';
-    description: string;
-  }> = [];
-  const activeMcpRouteMap = new Map<string, AgentMcpToolRoute>();
-  const activePluginRouteMap = new Map<string, AgentPluginToolRoute>();
-
-  let externalAdded = 0;
-  let duplicateSkipped = 0;
-  let truncatedCount = 0;
-
-  const appendExternal = (source: 'mcp' | 'plugin', defs: LLMToolDefinition[]) => {
-    // 按名称字典序注入，确保多轮发送给 LLM 的 tools 定义顺序 100% 确定性以命中前缀缓存
-    const sortedDefs = [...defs].sort((a, b) => a.name.localeCompare(b.name));
-    for (const def of sortedDefs) {
-      if (seenNames.has(def.name)) {
-        duplicateSkipped += 1;
-        continue;
-      }
-      if (externalAdded >= MAX_EXTERNAL_AGENT_TOOLS) {
-        truncatedCount += 1;
-        continue;
-      }
-      seenNames.add(def.name);
-      activeTurnTools.push(def);
-      externalToolsForPrompt.push({
-        name: def.name,
-        source,
-        description: def.description,
-      });
-      if (source === 'mcp') {
-        const route = mcpRouteMap.get(def.name);
-        if (route) {
-          activeMcpRouteMap.set(def.name, route);
-        }
-      } else {
-        const route = pluginRouteMap.get(def.name);
-        if (route) {
-          activePluginRouteMap.set(def.name, route);
-        }
-      }
-      externalAdded += 1;
-    }
-  };
-
-  appendExternal('mcp', mcpTools);
-  appendExternal('plugin', pluginTools);
-
-  if (duplicateSkipped > 0) {
-    console.warn(
-      `[agent] 动态外部工具注入发现 ${duplicateSkipped} 个重名工具（与内置或已注入工具冲突），已自动去重跳过`,
-    );
-  }
-  if (truncatedCount > 0) {
-    console.warn(
-      `[agent] 动态外部工具总数超出上限（上限 ${MAX_EXTERNAL_AGENT_TOOLS} 个），已保留全部 ${builtinTools.length} 个内置工具及前 ${externalAdded} 个外部工具，截断 ${truncatedCount} 个超出工具`,
-    );
-  }
-
-  return {
-    activeTurnTools,
-    externalToolsForPrompt,
-    activeMcpRouteMap,
-    activePluginRouteMap,
-  };
-}
+export { mergeAgentTurnTools };
 
 export interface PreparedGenerationContext {
   runId: string;
@@ -254,508 +161,6 @@ export interface PreparedGenerationContext {
   approvedPlanText?: string;
   abortController: AbortController;
   request: GenerateRequest;
-}
-
-function computeWorkspaceHash(fileMap: Map<string, string>): string {
-  const hash = crypto.createHash('sha256');
-  const sortedPaths = Array.from(fileMap.keys()).sort((a, b) => a.localeCompare(b));
-  for (const filePath of sortedPaths) {
-    hash.update(filePath);
-    hash.update('\0');
-    hash.update(fileMap.get(filePath) ?? '');
-    hash.update('\0');
-  }
-  return hash.digest('hex');
-}
-
-function computeVerifyErrorHash(errors: string[]): string | null {
-  const normalized = errors
-    .slice(0, 8)
-    .map((e) => e.trim().replace(/\s+/g, ' '))
-    .filter(Boolean)
-    .sort()
-    .join('\n');
-  if (!normalized) {
-    return null;
-  }
-  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 16);
-}
-
-/**
- * 追踪 Agent 多步执行期间的任务清单、构建校验状态、工作区哈希变化与打转指纹，
- * 驱动事中节奏纠偏、恶性打转熔断、同 Run 有界自动续跑与结构化断点保存。
- */
-class ProgressTracker {
-  latestTasks: AgentTaskItem[] = [];
-  lastVerifyOk: boolean | null = null;
-  lastVerifyErrors: string[] = [];
-  lastWorkspaceHash: string;
-  noProgressSteps = 0;
-  lastVerifyErrorHash: string | null = null;
-  sameVerifyErrorStreak = 0;
-  stuckNudgeInjected = false;
-  stuckNudgeSource: 'verify' | 'no_progress' | null = null;
-
-  private lastCompletedTaskCount = 0;
-  private stageStartWorkspaceHash: string;
-  private stageStartCompletedTaskCount = 0;
-  private stageVerifyImproved = false;
-  private prevVerifyErrorCount: number | null = null;
-
-  constructor(initialFileMap: Map<string, string>) {
-    this.lastWorkspaceHash = computeWorkspaceHash(initialFileMap);
-    this.stageStartWorkspaceHash = this.lastWorkspaceHash;
-  }
-
-  updateTasks(tasks: AgentTaskItem[]): void {
-    this.latestTasks = tasks.map((t) => ({
-      id: String(t.id),
-      title: String(t.title),
-      status: t.status,
-    }));
-  }
-
-  recordVerifyResult(ok: boolean, errors: string[]): { hitSameErrorFingerprint: boolean } {
-    this.lastVerifyOk = ok;
-    this.lastVerifyErrors = errors
-      .map((e) => String(e).trim().slice(0, 300))
-      .filter(Boolean)
-      .slice(0, 8);
-
-    if (ok) {
-      if (this.prevVerifyErrorCount !== null && this.prevVerifyErrorCount > 0) {
-        this.stageVerifyImproved = true;
-      }
-      this.prevVerifyErrorCount = 0;
-      this.lastVerifyErrorHash = null;
-      this.sameVerifyErrorStreak = 0;
-      return { hitSameErrorFingerprint: false };
-    }
-
-    const errHash = computeVerifyErrorHash(
-      this.lastVerifyErrors.length > 0 ? this.lastVerifyErrors : ['verify_failed_empty'],
-    );
-    let hitSameErrorFingerprint = false;
-    if (errHash && errHash === this.lastVerifyErrorHash) {
-      this.sameVerifyErrorStreak += 1;
-      hitSameErrorFingerprint = this.sameVerifyErrorStreak >= 2;
-    } else {
-      this.lastVerifyErrorHash = errHash;
-      this.sameVerifyErrorStreak = errHash ? 1 : 0;
-    }
-
-    if (
-      this.prevVerifyErrorCount !== null &&
-      this.lastVerifyErrors.length < this.prevVerifyErrorCount
-    ) {
-      this.stageVerifyImproved = true;
-    }
-    this.prevVerifyErrorCount = this.lastVerifyErrors.length;
-    return { hitSameErrorFingerprint };
-  }
-
-  getCompletedTasks(): AgentTaskItem[] {
-    return this.latestTasks.filter((t) => t.status === 'completed');
-  }
-
-  getRemainingTasks(): AgentTaskItem[] {
-    return this.latestTasks.filter((t) => t.status !== 'completed');
-  }
-
-  hasUnfinishedTasks(): boolean {
-    return this.latestTasks.some((t) => t.status === 'pending' || t.status === 'in_progress');
-  }
-
-  recordStepEnd(currentFileMap: Map<string, string>): {
-    madeProgress: boolean;
-    workspaceChanged: boolean;
-    completedTaskCount: number;
-  } {
-    const nextHash = computeWorkspaceHash(currentFileMap);
-    const workspaceChanged = nextHash !== this.lastWorkspaceHash;
-    const completedTaskCount = this.getCompletedTasks().length;
-    const taskProgressed = completedTaskCount > this.lastCompletedTaskCount;
-
-    this.lastWorkspaceHash = nextHash;
-    this.lastCompletedTaskCount = completedTaskCount;
-
-    const madeProgress = workspaceChanged || taskProgressed;
-    if (madeProgress) {
-      this.noProgressSteps = 0;
-    } else {
-      this.noProgressSteps += 1;
-    }
-
-    return { madeProgress, workspaceChanged, completedTaskCount };
-  }
-
-  hasPositiveProgressInStage(currentFileMap: Map<string, string>): boolean {
-    const currentHash = computeWorkspaceHash(currentFileMap);
-    return (
-      currentHash !== this.stageStartWorkspaceHash ||
-      this.getCompletedTasks().length > this.stageStartCompletedTaskCount ||
-      this.stageVerifyImproved
-    );
-  }
-
-  markNewStage(currentFileMap: Map<string, string>): void {
-    this.stageStartWorkspaceHash = computeWorkspaceHash(currentFileMap);
-    this.stageStartCompletedTaskCount = this.getCompletedTasks().length;
-    this.stageVerifyImproved = false;
-  }
-}
-
-function buildContinuePromptFromCheckpoint(
-  checkpoint: AgentRunCheckpoint,
-  userHint: string,
-): string {
-  const nextDepth = checkpoint.continuationDepth + 1;
-  const sections: string[] = [
-    `【断点续做任务（第 ${nextDepth}/${MAX_CONTINUATION_DEPTH} 次续做）】`,
-    '请基于当前工作区已有代码继续完成未收尾部分，不要重写已经完成且正常工作的模块。',
-  ];
-
-  const promptSummary = checkpoint.originalPrompt.trim().slice(0, 800);
-  if (promptSummary) {
-    sections.push('', `【原始核心需求摘要】\n${promptSummary}`);
-  }
-
-  if (checkpoint.changedFiles.length > 0) {
-    sections.push(
-      '',
-      `【当前工作区已变更文件（共 ${checkpoint.changedFiles.length} 个）】\n${checkpoint.changedFiles
-        .slice(0, 20)
-        .map((p) => `- ${p}`)
-        .join('\n')}`,
-    );
-  }
-
-  if (checkpoint.completedTasks.length > 0) {
-    sections.push(
-      '',
-      `【已完成任务（请勿重复实现）】\n${checkpoint.completedTasks
-        .slice(0, 12)
-        .map((t) => `- [x] ${t.title}`)
-        .join('\n')}`,
-    );
-  }
-
-  if (checkpoint.remainingTasks.length > 0) {
-    sections.push(
-      '',
-      `【剩余未完成任务（请优先逐项完成）】\n${checkpoint.remainingTasks
-        .slice(0, 12)
-        .map((t) => `- [${t.status}] ${t.title}`)
-        .join('\n')}`,
-    );
-  }
-
-  if (checkpoint.lastVerifyOk === false && checkpoint.lastVerifyErrors.length > 0) {
-    sections.push(
-      '',
-      `【末次 verify_build 编译报错清单（请优先修复）】\n${checkpoint.lastVerifyErrors
-        .slice(0, 8)
-        .map((err, idx) => `${idx + 1}. ${err}`)
-        .join('\n')}`,
-    );
-  }
-
-  if (checkpoint.stuckHint) {
-    sections.push(
-      '',
-      `【上次运行止损诊断（请更换策略规避）】\n${checkpoint.stuckHint}`,
-    );
-  }
-
-  if (userHint) {
-    sections.push('', `【用户补充指示】\n${userHint}`);
-  }
-
-  sections.push(
-    '',
-    '请先按需核对当前工作区关键文件，然后直接续写剩余功能与修复报错，调用 update_task_list 同步最新任务进度，并在完成后运行 verify_build 确认编译无错。',
-  );
-
-  return sections.join('\n');
-}
-
-function sanitizeSourceLoc(raw: string | null | undefined): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const trimmed = raw.trim().slice(0, 260);
-  if (!trimmed) return null;
-  const match = /^(.+?):(\d+)(?::(\d+))?$/.exec(trimmed);
-  const rawPath = match ? match[1] : trimmed;
-  const line = match ? Number(match[2]) : null;
-  try {
-    const safePath = sanitizeFilePath(rawPath);
-    return line && Number.isFinite(line) && line > 0 ? `${safePath}:${line}` : safePath;
-  } catch {
-    return null;
-  }
-}
-
-function sanitizeInspectAnchors(raw: VisualInspectAnchor[] | undefined): VisualInspectAnchor[] {
-  if (!Array.isArray(raw) || raw.length === 0) return [];
-  const out: VisualInspectAnchor[] = [];
-  for (const item of raw) {
-    if (out.length >= 3) break;
-    if (!item || typeof item !== 'object') continue;
-    const tagName =
-      String(item.tagName ?? 'element')
-        .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 32) || 'element';
-    const id = String(item.id ?? `anchor_${out.length + 1}`).slice(0, 48);
-    const sourceLoc = sanitizeSourceLoc(item.sourceLoc);
-    const textPreview =
-      typeof item.textPreview === 'string'
-        ? item.textPreview.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
-        : undefined;
-    const selectorHint =
-      typeof item.selectorHint === 'string'
-        ? item.selectorHint.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160)
-        : undefined;
-    const classPreview =
-      typeof item.classPreview === 'string'
-        ? item.classPreview.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
-        : undefined;
-    out.push({
-      id,
-      tagName,
-      sourceLoc,
-      ...(textPreview ? { textPreview } : {}),
-      ...(selectorHint ? { selectorHint } : {}),
-      ...(classPreview ? { classPreview } : {}),
-    });
-  }
-  return out;
-}
-
-function sanitizeMentionedFiles(raw: string[] | undefined): string[] {
-  if (!Array.isArray(raw) || raw.length === 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (out.length >= 10) break;
-    if (typeof item !== 'string') continue;
-    try {
-      const safe = sanitizeFilePath(item.trim());
-      if (!seen.has(safe)) {
-        seen.add(safe);
-        out.push(safe);
-      }
-    } catch {
-      // 忽略非法路径穿越或越界文件名
-    }
-  }
-  return out;
-}
-
-function serializePlanComment(plan: AgentPlanSummary): string {
-  // 转义 < 与 >，防止计划文本包含 "-->" 时提前截断 HTML 注释导致持久化计划解析失败
-  const escapedJson = JSON.stringify(plan).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-  return `<!-- SNAPBUILD_PLAN_JSON:${escapedJson} -->`;
-}
-
-function buildFallbackPlanFromText(
-  prompt: string,
-  text: string,
-  baseFiles: Array<{ path: string }>,
-  defaultEntry: string,
-): AgentPlanSummary {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const bulletSteps = lines
-    .filter((l) => /^(\d+[.、)]|[-*•])\s+/.test(l))
-    .map((l) => l.replace(/^(\d+[.、)]|[-*•])\s+/, '').trim().slice(0, 200))
-    .slice(0, 8);
-  const goalLine =
-    lines.find((l) => !/^(\d+[.、)]|[-*•#])/.test(l))?.slice(0, 320) ||
-    `围绕「${prompt.slice(0, 120)}」完成分步设计与代码实现`;
-
-  const files =
-    baseFiles.length > 0
-      ? baseFiles.slice(0, 6).map((f) => ({
-          path: f.path,
-          action: 'modify' as const,
-          description: '按本轮需求调整结构与交互实现',
-        }))
-      : [
-          {
-            path: defaultEntry,
-            action: 'create' as const,
-            description: '构建核心页面布局与主交互逻辑',
-          },
-        ];
-
-  return {
-    title: prompt.trim().slice(0, 36) || '实现执行计划',
-    goal: goalLine,
-    files,
-    steps:
-      bulletSteps.length > 0
-        ? bulletSteps
-        : ['梳理页面结构与核心数据模型', '拆分并实现前端组件与交互状态', '执行服务端编译预检并交付预览'],
-  };
-}
-
-function buildAutoSessionTitle(prompt: string): string {
-  const cleaned = prompt
-    .replace(/^(请帮我|帮我|请|做一个|创建一个|生成一个|设计一个|开发一个|写一个)/, '')
-    .replace(/[\r\n]+/g, ' ')
-    .trim();
-  if (!cleaned) {
-    return '新建应用项目';
-  }
-  return cleaned.length > 24 ? `${cleaned.slice(0, 24)}...` : cleaned;
-}
-
-function resolveEntryFile(
-  candidateFromArtifact: string | null,
-  frontendStack: FrontendStack,
-  backendStack: BackendStack,
-  baseVersion: Version | null,
-  mergedFiles: Array<{ path: string; content: string }>,
-): string {
-  const pathSet = new Set(mergedFiles.map((f) => f.path));
-
-  if (candidateFromArtifact) {
-    try {
-      const clean = sanitizeFilePath(candidateFromArtifact);
-      if (pathSet.has(clean)) {
-        return clean;
-      }
-    } catch {
-      // 忽略模型返回的非法 entry 路径，回退至默认入口
-    }
-  }
-
-  const stackDefault = getDefaultEntryFile(frontendStack, backendStack);
-  if (pathSet.has(stackDefault)) {
-    return stackDefault;
-  }
-
-  if (baseVersion && pathSet.has(baseVersion.entryFile)) {
-    return baseVersion.entryFile;
-  }
-
-  const preferred = mergedFiles.find((f) =>
-    /(?:^|\/)(?:App\.(?:tsx|jsx|ts|js|vue)|index\.html)$/i.test(f.path),
-  );
-  return preferred ? preferred.path : mergedFiles[0].path;
-}
-
-function isToolCallingUnsupportedError(err: unknown): boolean {
-  if (!(err instanceof ProviderRequestError)) {
-    return false;
-  }
-  if (err.status !== 400 && err.status !== 422) {
-    return false;
-  }
-  return /(tool|function|tool_choice|function_call|not\s+support|unsupported)/i.test(err.message);
-}
-
-function estimateTextTokens(text: string): number {
-  if (!text) return 0;
-  let cjkCount = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x4e00 && code <= 0x9fff) {
-      cjkCount += 1;
-    }
-  }
-  const otherCount = text.length - cjkCount;
-  return Math.ceil(cjkCount / 1.4 + otherCount / 3.5);
-}
-
-function estimateAgentContextTokens(
-  systemPrompt: string,
-  messages: LLMAgentMessage[],
-  toolCount: number,
-): number {
-  let total = estimateTextTokens(systemPrompt) + toolCount * 140;
-  for (const msg of messages) {
-    total += estimateTextTokens(msg.content) + 12;
-    if (msg.role === 'user' && msg.images && msg.images.length > 0) {
-      total += msg.images.length * 1000;
-    } else if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
-      for (const tc of msg.toolCalls) {
-        total += estimateTextTokens(tc.rawArguments ?? JSON.stringify(tc.arguments ?? {})) + 24;
-      }
-    }
-  }
-  return total;
-}
-
-/**
- * 仅在累计上下文超过 80k Token 阈值时执行一次安全折叠，保留前 2 轮与最近 4 轮完整，
- * 仅折叠中间旧轮次中超过阈值的工具输出，避免日常多步任务原地改写早期消息击穿 Prompt Cache。
- */
-function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boolean {
-  const turns: Array<{ start: number; end: number }> = [];
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg.role === 'tool' && turns.length > 0) {
-      turns[turns.length - 1].end = i;
-    } else {
-      turns.push({ start: i, end: i });
-    }
-  }
-
-  let headKeep = 2;
-  let tailKeep = 4;
-  if (turns.length <= headKeep + tailKeep) {
-    if (turns.length <= 3) {
-      return false;
-    }
-    headKeep = 1;
-    tailKeep = 2;
-  }
-
-  const foldStartTurn = headKeep;
-  const foldEndTurn = turns.length - tailKeep;
-  let changed = false;
-
-  for (let t = foldStartTurn; t < foldEndTurn; t++) {
-    const { start, end } = turns[t];
-    for (let i = start; i <= end; i++) {
-      const msg = messages[i];
-      if (msg.role !== 'tool' || msg.content.length <= TOOL_OUTPUT_COMPRESS_THRESHOLD) {
-        continue;
-      }
-      const head = msg.content.slice(0, 600);
-      messages[i] = {
-        ...msg,
-        content: `${head}\n...[上下文超出 80k Token 阈值，已安全折叠该中间轮次工具输出（原长 ${msg.content.length} 字符）；如需完整内容请重新调用 read_file]...`,
-      };
-      changed = true;
-    }
-  }
-
-  return changed;
-}
-
-function addTokenUsage(target: TokenUsage, incoming: TokenUsage | null): boolean {
-  if (!incoming) return false;
-  let updated = false;
-  if (typeof incoming.inputTokens === 'number') {
-    target.inputTokens = (target.inputTokens ?? 0) + incoming.inputTokens;
-    updated = true;
-  }
-  if (typeof incoming.outputTokens === 'number') {
-    target.outputTokens = (target.outputTokens ?? 0) + incoming.outputTokens;
-    updated = true;
-  }
-  if (typeof incoming.cachedInputTokens === 'number') {
-    target.cachedInputTokens = (target.cachedInputTokens ?? 0) + incoming.cachedInputTokens;
-    updated = true;
-  }
-  if (typeof incoming.cacheCreationTokens === 'number') {
-    target.cacheCreationTokens = (target.cacheCreationTokens ?? 0) + incoming.cacheCreationTokens;
-    updated = true;
-  }
-  return updated;
 }
 
 /**
@@ -1275,274 +680,51 @@ export async function executeGenerationStream(
       baseVersion !== null &&
       (baseVersion.frontendStack !== frontendStack || baseVersion.backendStack !== backendStack);
 
-    // ==================== Fast 模式执行器（M1 协议流 + 自动续追纠偏） ====================
+    // ==================== Fast 模式执行器（委派至 generation/fastFallback.ts） ====================
     const runFastPipeline = async (): Promise<void> => {
-      const systemPrompt = buildSystemPrompt(frontendStack, backendStack, explicitSkills);
-      const llmMessages = buildLLMMessages({
-        userPrompt: request.prompt,
-        baseFiles: baseFiles.map((f) => ({
-          path: f.path,
-          content: f.content,
-          language: f.language,
-        })),
-        history: historyForLlm,
-        contextSummary: contextSummaryText || undefined,
+      await executeFastFallbackPipeline({
+        db,
+        runId,
+        session,
+        assistantMessage,
+        runtime,
+        providerId,
+        model,
+        isByok,
+        frontendStack,
+        backendStack,
+        defaultEntry,
+        stackChanged,
+        shouldAutoTitle,
+        baseVersion,
+        baseFiles,
+        explicitSkills,
+        historyForLlm,
+        contextSummaryText,
         inspectAnchors,
         mentionedFiles,
         approvedPlanText,
-        attachments: attachmentsPayload,
-        errorContext: request.errorContext,
-      });
-
-      const runStreamPass = async (
-        passMessages: LLMGenerateRequest['messages'],
-        emitExplanationText: boolean,
-      ) => {
-        totalSteps += 1;
-        const passParser = new ProtocolStreamParser(defaultEntry, {
-          onTextDelta: emitExplanationText
-            ? (delta) => enqueueEvent({ event: 'text_delta', data: { delta } })
-            : undefined,
-          onFileStart: (path, action) =>
-            enqueueEvent({ event: 'file_start', data: { path, action } }),
-          onFileDelta: (path, delta) =>
-            enqueueEvent({ event: 'file_delta', data: { path, delta } }),
-          onFileEnd: (path) => enqueueEvent({ event: 'file_end', data: { path } }),
-        });
-        activeState.parser = passParser;
-
-        const stream = runtime.plugin.streamGenerate({
-          systemPrompt,
-          messages: passMessages,
-          model,
-          config: runtime.config,
-          secrets: runtime.secrets,
-          signal: abortController.signal,
-          context: {
-            sessionId: session.id,
-            userPrompt: request.prompt,
-            frontendStack,
-            backendStack,
-            baseFiles: baseFiles.map((f) => ({
-              path: f.path,
-              content: f.content,
-              language: f.language,
-            })),
-            history: historyForLlm,
-            attachments: attachmentsPayload,
-            errorContext: request.errorContext,
-          },
-        });
-
-        for await (const chunk of stream) {
-          if (abortController.signal.aborted) {
-            break;
-          }
-          if (chunk.type === 'reasoning_delta' && chunk.text) {
-            enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
-          } else if (chunk.type === 'text_delta' && chunk.text) {
-            passParser.push(chunk.text);
-          } else if (chunk.type === 'usage' && chunk.usage) {
-            if (addTokenUsage(mergedUsage, chunk.usage)) {
-              hasUsage = true;
-            }
-          }
-        }
-
-        await eventQueue;
-        return passParser;
-      };
-
-      const firstParser = await runStreamPass(llmMessages, true);
-
-      if (abortController.signal.aborted) {
-        const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
-        const content = firstParser.getExplanationText() || '生成已中止';
-        updateMessageStatus(db, assistantMessage.id, {
-          content,
-          status: 'aborted',
-          errorMessage: '用户中止了本次生成',
-          tokenUsage,
-        });
-        finalizeRunRecord('aborted', {
-          stopReason: 'aborted',
-          errorCode: 'ABORTED',
-          errorMessage: '用户中止了本次生成',
-        });
-        await emitAbortedEvent();
-        return;
-      }
-
-      let parsed = firstParser.finish();
-      await eventQueue;
-
-      // 自动纠偏兜底：若模型仅回复了口头修改说明却输出 0 个代码文件，无缝续追 1 次要求立刻按 XML 协议输出代码
-      if (parsed.fileOps.length === 0 && providerId !== 'demo' && !abortController.signal.aborted) {
-        const firstExplanation = parsed.explanationText;
-        const followUpMessages: LLMGenerateRequest['messages'] = [
-          ...llmMessages,
-          {
-            role: 'assistant',
-            content: firstExplanation || '好的，我将按要求补充实现。',
-          },
-          {
-            role: 'user',
-            content:
-              '你刚才仅回复了文字说明，尚未输出任何 <snap_artifact> 代码文件。请立刻按 XML 协议输出完整的 <snap_artifact> 和 <snap_file path="..." action="upsert"> 源码以完成上述需求，不要重复文字说明。',
-          },
-        ];
-
-        const retryParser = await runStreamPass(followUpMessages, !firstExplanation);
-
-        if (abortController.signal.aborted) {
-          const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
-          updateMessageStatus(db, assistantMessage.id, {
-            content: firstExplanation || retryParser.getExplanationText() || '生成已中止',
-            status: 'aborted',
-            errorMessage: '用户中止了本次生成',
-            tokenUsage,
-          });
-          finalizeRunRecord('aborted', {
-            errorCode: 'ABORTED',
-            errorMessage: '用户中止了本次生成',
-          });
-          await emitAbortedEvent();
-          return;
-        }
-
-        const retryParsed = retryParser.finish();
-        await eventQueue;
-
-        if (retryParsed.fileOps.length > 0) {
-          parsed = {
-            ...retryParsed,
-            explanationText: firstExplanation || retryParsed.explanationText,
-          };
-        }
-      }
-
-      const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
-
-      if (parsed.fileOps.length === 0) {
-        updateMessageStatus(db, assistantMessage.id, {
-          content: parsed.explanationText || '模型已完成回复（本次未包含代码文件变更）。',
-          status: 'completed',
-          tokenUsage,
-        });
-        const durationMs = finalizeRunRecord('completed', {
-          resultVersionId: null,
-          stopReason: 'completed',
-          continuationCount: 0,
-        });
-        await emit({
-          event: 'done',
-          data: {
-            messageId: assistantMessage.id,
-            versionId: null,
-            usage: tokenUsage,
-            runId,
-            durationMs,
-            isByok,
-            stopReason: 'completed',
-            continuationCount: 0,
-            canContinue: false,
-            checkpointSummary: null,
-          },
-        });
-        return;
-      }
-
-      const hasUpsert = parsed.fileOps.some((op) => op.action === 'upsert');
-      const mergedMap = new Map<string, string>();
-      if (!stackChanged || !hasUpsert) {
-        for (const file of baseFiles) {
-          mergedMap.set(file.path, file.content);
-        }
-      }
-
-      for (const op of parsed.fileOps) {
-        const cleanPath = sanitizeFilePath(op.path);
-        if (op.action === 'delete') {
-          mergedMap.delete(cleanPath);
-        } else {
-          mergedMap.set(cleanPath, op.content);
-        }
-      }
-
-      const mergedFiles = Array.from(mergedMap.entries()).map(([path, content]) => ({
-        path,
-        content,
-      }));
-
-      if (mergedFiles.length === 0) {
-        throw new AppError(400, 'EMPTY_RESULT_FILES', '文件变更合并后为空，未创建新版本');
-      }
-
-      const entryFile = resolveEntryFile(
-        parsed.artifactMeta.entry,
-        frontendStack,
-        backendStack,
-        baseVersion,
-        mergedFiles,
-      );
-
-      const versionTitle =
-        parsed.artifactMeta.title ||
-        (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
-      const versionSummary =
-        parsed.artifactMeta.summary ||
-        (parsed.explanationText
-          ? parsed.explanationText.split('\n')[0].slice(0, 80)
-          : '基于需求生成的版本');
-
-      const assistantContent =
-        parsed.explanationText ||
-        `已生成新版本「${versionTitle}」，共更新 ${parsed.fileOps.length} 个文件。`;
-
-      const created = createAiVersionAtomic(db, {
-        sessionId: session.id,
-        parentVersionId: baseVersion?.id ?? null,
-        triggerMessageId: assistantMessage.id,
-        assistantContent,
-        tokenUsage,
-        frontendStack,
-        backendStack,
-        entryFile,
-        title: versionTitle,
-        summary: versionSummary,
-        files: mergedFiles,
-        providerId,
-        modelName: model,
-      });
-
-      const durationMs = finalizeRunRecord('completed', {
-        resultVersionId: created.version.id,
-        stopReason: 'completed',
-        continuationCount: 0,
-      });
-
-      await emit({
-        event: 'version_created',
-        data: {
-          version: created.version,
-          files: created.files,
+        attachmentsPayload,
+        request,
+        abortController,
+        mergedUsage,
+        getHasUsage: () => hasUsage,
+        markHasUsage: () => {
+          hasUsage = true;
         },
-      });
-
-      await emit({
-        event: 'done',
-        data: {
-          messageId: assistantMessage.id,
-          versionId: created.version.id,
-          usage: tokenUsage,
-          runId,
-          durationMs,
-          isByok,
-          stopReason: 'completed',
-          continuationCount: 0,
-          canContinue: false,
-          checkpointSummary: null,
+        incrementTotalSteps: () => {
+          totalSteps += 1;
         },
+        setActiveParser: (parser) => {
+          activeState.parser = parser;
+        },
+        emit,
+        enqueueEvent,
+        flushEventQueue: async () => {
+          await eventQueue;
+        },
+        emitAbortedEvent,
+        finalizeRunRecord,
       });
     };
 
@@ -1718,6 +900,14 @@ export async function executeGenerationStream(
 
     // 自动续跑阶段被用户点击「暂停并保存」时，将已完成工具调用落盘为可续做阶段快照，避免阶段成果丢失
     finalizeAbortedContinuationHook = async (): Promise<boolean> => {
+      const abortReason = abortController.signal.reason;
+      if (
+        abortReason === 'session_deleted' ||
+        abortReason === 'user_banned' ||
+        abortReason === 'user_kicked'
+      ) {
+        return false;
+      }
       if (isPlanMode || continuationCount <= 0 || !workspace.hasChanges() || !assistantMessageId) {
         return false;
       }
@@ -1833,48 +1023,6 @@ export async function executeGenerationStream(
       pushedGuidanceInCurrentStep = true;
     };
 
-    const buildStageHandoffMessage = (
-      nextContinuationIndex: number,
-      nextStageEndStep: number,
-      reason: 'unfinished_tasks' | 'verify_failed',
-    ): string => {
-      const completed = progress.getCompletedTasks();
-      const remaining = progress.getRemainingTasks();
-      const changed = workspace.getChangedSummary();
-      const changedPaths = [...changed.created, ...changed.modified].slice(0, 15);
-      const lines: string[] = [
-        `【同任务自动续跑交接（第 ${nextContinuationIndex}/${effectiveMaxAutoContinuations} 次自动续跑，本阶段步数上限扩至第 ${nextStageEndStep} 步）】`,
-        reason === 'verify_failed'
-          ? '当前编译预检（verify_build）仍有报错，请直接定位并修复报错，不要重写已完成且正常工作的部分。'
-          : '当前仍有未完成任务或未收尾代码，请基于工作区现有文件直接续写剩余部分，不要重复重写已完成的部分。',
-      ];
-      if (changedPaths.length > 0) {
-        lines.push(`已变更文件（${changed.totalChanged} 个）：${changedPaths.join(', ')}`);
-      }
-      if (completed.length > 0) {
-        lines.push(
-          '已完成任务（请勿重写）：',
-          ...completed.slice(0, 10).map((t) => `- [x] ${t.title}`),
-        );
-      }
-      if (remaining.length > 0) {
-        lines.push(
-          '剩余未完成任务（请优先继续完成）：',
-          ...remaining.slice(0, 10).map((t) => `- [${t.status}] ${t.title}`),
-        );
-      }
-      if (progress.lastVerifyOk === false && progress.lastVerifyErrors.length > 0) {
-        lines.push(
-          '待修编译报错：',
-          ...progress.lastVerifyErrors.slice(0, 6).map((err, idx) => `${idx + 1}. ${err}`),
-        );
-      }
-      lines.push(
-        '请直接继续推进剩余工作、调用 update_task_list 更新状态，并在收尾前运行 verify_build 确认编译通过。',
-      );
-      return lines.join('\n');
-    };
-
     const tryAutoContinue = async (
       currentStepIndex: number,
     ): Promise<'continued' | 'quota_exhausted' | 'denied'> => {
@@ -1927,7 +1075,14 @@ export async function executeGenerationStream(
 
       const reason: 'unfinished_tasks' | 'verify_failed' =
         progress.lastVerifyOk === false ? 'verify_failed' : 'unfinished_tasks';
-      const handoffMessage = buildStageHandoffMessage(continuationCount, stageEndStep, reason);
+      const handoffMessage = buildStageHandoffMessage({
+        progress,
+        changedSummary: workspace.getChangedSummary(),
+        nextContinuationIndex: continuationCount,
+        effectiveMaxAutoContinuations,
+        nextStageEndStep: stageEndStep,
+        reason,
+      });
       pushAgentGuidance(handoffMessage);
       progress.markNewStage(currentFileMap);
 

@@ -17,6 +17,7 @@ import { createSkillRoutes } from './routes/skills.js';
 import { anonIdentityMiddleware } from './security/anonIdentity.js';
 import { userAuthMiddleware } from './security/userAuth.js';
 import { getActiveShareForOg } from './services/shareService.js';
+import { createSafeFileWebStream } from './utils/fileStream.js';
 import { AppError, formatErrorResponse } from './utils/httpError.js';
 import { getWebDistDir } from './utils/paths.js';
 
@@ -135,80 +136,6 @@ async function resolveSafeStaticFile(
   } catch {
     return null;
   }
-}
-
-/**
- * 封装带背压与句柄清理的静态文件 Web ReadableStream：
- * 在响应取消、读流报错或客户端中止连接时主动 destroy 底层文件流，避免文件描述符滞留。
- */
-function createSafeFileWebStream(
-  filePath: string,
-  signal?: AbortSignal,
-): ReadableStream<Uint8Array> {
-  const nodeStream = fs.createReadStream(filePath);
-  const destroyStream = () => {
-    if (!nodeStream.destroyed) {
-      nodeStream.destroy();
-    }
-  };
-  const onAbort = () => destroyStream();
-
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (signal?.aborted) {
-        destroyStream();
-        try {
-          controller.close();
-        } catch {
-          // 忽略已关闭流
-        }
-        return;
-      }
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      nodeStream.on('data', (chunk: string | Buffer) => {
-        try {
-          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-          controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-            nodeStream.pause();
-          }
-        } catch {
-          signal?.removeEventListener('abort', onAbort);
-          destroyStream();
-        }
-      });
-      nodeStream.on('end', () => {
-        signal?.removeEventListener('abort', onAbort);
-        try {
-          controller.close();
-        } catch {
-          // 忽略已关闭流
-        }
-      });
-      nodeStream.on('error', (err) => {
-        signal?.removeEventListener('abort', onAbort);
-        destroyStream();
-        try {
-          controller.error(err);
-        } catch {
-          // 忽略已关闭流
-        }
-      });
-      nodeStream.on('close', () => {
-        signal?.removeEventListener('abort', onAbort);
-      });
-    },
-    pull() {
-      if (!nodeStream.destroyed && nodeStream.isPaused()) {
-        nodeStream.resume();
-      }
-    },
-    cancel() {
-      signal?.removeEventListener('abort', onAbort);
-      destroyStream();
-    },
-  });
 }
 
 async function readSpaIndexHtml(indexPath: string): Promise<string | null> {

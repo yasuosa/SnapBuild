@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -22,6 +22,7 @@ import type {
   AgentPlanSummary,
   AgentRunCheckpointSummary,
   AgentStopReason,
+  GenerationStep,
   Message,
   Version,
 } from '@snapbuild/shared';
@@ -29,6 +30,11 @@ import { cn } from '../../lib/cn';
 import { computeLineStats, type FileDiffSummary } from '../../lib/fileDiff';
 import { MarkdownText } from '../../lib/markdown';
 import { formatClockTime } from '../../lib/time';
+import {
+  useStreamStore,
+  type LiveContinuationInfo,
+  type StreamingFileState,
+} from '../../stores/useStreamStore';
 import {
   extractPlanFromMessageContent,
   stripPlanCommentFromContent,
@@ -509,20 +515,47 @@ function StageHandoffCard({
   );
 }
 
+const EMPTY_STREAM_FILES: Record<string, StreamingFileState> = {};
+const EMPTY_STRING_MAP: Record<string, string> = {};
+const EMPTY_BOOL_MAP: Record<string, boolean> = {};
+const EMPTY_STRINGS: string[] = [];
+const EMPTY_STEPS: GenerationStep[] = [];
+const EMPTY_CONTINUATIONS: LiveContinuationInfo[] = [];
+
 interface ChatMessageItemProps {
   message: Message;
   versions: Version[];
 }
 
-export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
+export const ChatMessageItem = memo(function ChatMessageItem({
+  message,
+  versions,
+}: ChatMessageItemProps) {
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
-  const streamingMessageId = useWorkspaceStore((s) => s.streamingMessageId);
-  const streamingStartedAt = useWorkspaceStore((s) => s.streamingStartedAt);
-  const streamingFiles = useWorkspaceStore((s) => s.streamingFiles);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
-  const streamingActiveFilePath = useWorkspaceStore((s) => s.streamingActiveFilePath);
-  const streamingBaseFiles = useWorkspaceStore((s) => s.streamingBaseFiles);
-  const reasoningText = useWorkspaceStore((s) => s.reasoningByMessage[message.id] ?? '');
+  // 按 message.id 作用域订阅高频流式状态，确保历史消息在流式 delta 期间返回稳定常量引用、零重渲染
+  const isStreamingTarget = useStreamStore((s) => s.streamingMessageId === message.id);
+  const streamingStartedAt = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingStartedAt : null,
+  );
+  const liveStreamingText = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingText : '',
+  );
+  const liveStreamingReasoning = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingReasoning : '',
+  );
+  const streamingFiles = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingFiles : EMPTY_STREAM_FILES,
+  );
+  const streamingFileOrder = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingFileOrder : EMPTY_STRINGS,
+  );
+  const streamingActiveFilePath = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingActiveFilePath : null,
+  );
+  const streamingBaseFiles = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.streamingBaseFiles : EMPTY_STRING_MAP,
+  );
+  const savedReasoningText = useWorkspaceStore((s) => s.reasoningByMessage[message.id] ?? '');
   const savedFileChanges = useWorkspaceStore((s) => s.fileChangesByMessage[message.id]);
   const savedRun = useWorkspaceStore((s) => s.runsByMessageId[message.id]);
   const resolvedRunId = message.runId ?? savedRun?.id ?? null;
@@ -530,21 +563,43 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
     resolvedRunId ? s.runOutcomeByRunId[resolvedRunId] : undefined,
   );
   const storedPlan = useWorkspaceStore((s) => s.planByMessageId[message.id]);
-  const completedTasksByRunId = useWorkspaceStore((s) => s.completedTasksByRunId);
+  const archivedTasksForRun = useWorkspaceStore((s) =>
+    resolvedRunId ? s.completedTasksByRunId[resolvedRunId] : undefined,
+  );
   const executeApprovedPlan = useWorkspaceStore((s) => s.executeApprovedPlan);
   const requestFocusComposer = useWorkspaceStore((s) => s.requestFocusComposer);
-  const liveTraceSteps = useWorkspaceStore((s) => s.liveTraceSteps);
-  const liveRunningCallIds = useWorkspaceStore((s) => s.liveRunningCallIds);
-  const liveStepIndex = useWorkspaceStore((s) => s.liveStepIndex);
-  const liveMaxSteps = useWorkspaceStore((s) => s.liveMaxSteps);
-  const liveActiveSkills = useWorkspaceStore((s) => s.liveActiveSkills);
-  const liveContinuation = useWorkspaceStore((s) => s.liveContinuation);
-  const liveContinuationEvents = useWorkspaceStore((s) => s.liveContinuationEvents);
-  const liveRunMode = useWorkspaceStore((s) => s.liveRunMode);
+  const liveTraceSteps = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveTraceSteps : EMPTY_STEPS,
+  );
+  const liveRunningCallIds = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveRunningCallIds : EMPTY_BOOL_MAP,
+  );
+  const liveStepIndex = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveStepIndex : 0,
+  );
+  const liveMaxSteps = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveMaxSteps : 0,
+  );
+  const liveActiveSkills = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveActiveSkills : EMPTY_STRINGS,
+  );
+  const liveContinuation = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveContinuation : null,
+  );
+  const liveContinuationEvents = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveContinuationEvents : EMPTY_CONTINUATIONS,
+  );
+  const liveRunMode = useStreamStore((s) =>
+    s.streamingMessageId === message.id ? s.liveRunMode : 'agent',
+  );
   const agentMode = useWorkspaceStore((s) => s.agentMode);
   const skillsCatalog = useWorkspaceStore((s) => s.skills);
-  const pendingApproval = useWorkspaceStore((s) => s.pendingApproval);
-  const submittingApprovalId = useWorkspaceStore((s) => s.submittingApprovalId);
+  const pendingApproval = useWorkspaceStore((s) =>
+    isStreamingTarget ? s.pendingApproval : null,
+  );
+  const submittingApprovalId = useWorkspaceStore((s) =>
+    isStreamingTarget ? s.submittingApprovalId : null,
+  );
   const respondToApproval = useWorkspaceStore((s) => s.respondToApproval);
   const ensureRunSteps = useWorkspaceStore((s) => s.ensureRunSteps);
   const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
@@ -558,7 +613,13 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
   const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
 
-  const isCurrentStreaming = isGenerating && streamingMessageId === message.id;
+  const isCurrentStreaming = isGenerating && isStreamingTarget;
+  const reasoningText = isCurrentStreaming
+    ? liveStreamingReasoning || savedReasoningText
+    : savedReasoningText;
+  const effectiveContent = isCurrentStreaming
+    ? liveStreamingText || message.content
+    : message.content;
   const [elapsedSec, setElapsedSec] = useState(0);
   const [compactedExpanded, setCompactedExpanded] = useState(false);
   const [handoffDismissed, setHandoffDismissed] = useState(false);
@@ -599,18 +660,14 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   }, [isStageHandoff, runOutcome]);
 
   const planSummary = useMemo(
-    () => storedPlan ?? extractPlanFromMessageContent(message.content),
-    [storedPlan, message.content],
+    () => storedPlan ?? extractPlanFromMessageContent(effectiveContent),
+    [storedPlan, effectiveContent],
   );
   const displayContent = useMemo(
-    () => stripPlanCommentFromContent(message.content),
-    [message.content],
+    () => stripPlanCommentFromContent(effectiveContent),
+    [effectiveContent],
   );
-  const archivedTasks = useMemo(() => {
-    if (isCurrentStreaming) return undefined;
-    const runKey = savedRun?.id ?? message.runId ?? null;
-    return runKey ? completedTasksByRunId[runKey] : undefined;
-  }, [isCurrentStreaming, savedRun?.id, message.runId, completedTasksByRunId]);
+  const archivedTasks = isCurrentStreaming ? undefined : archivedTasksForRun;
 
   // 若后端历史 run 未内联返回 steps，自动按需补拉一次
   useEffect(() => {
@@ -1155,4 +1212,4 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
       </div>
     </div>
   );
-}
+});

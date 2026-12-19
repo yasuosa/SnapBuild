@@ -2,6 +2,7 @@ import type * as esbuild from 'esbuild-wasm';
 import {
   getDefaultEntryFile,
   SANDBOX_VENDOR_PACKAGES,
+  transformVueSfc,
   type BackendStack,
   type FrontendStack,
 } from '@snapbuild/shared';
@@ -286,37 +287,6 @@ function injectHtmlSourceLocs(source: string, filePath: string, startLine = 1): 
   if (lastEmit === 0) return source;
   chunks.push(source.slice(lastEmit));
   return chunks.join('');
-}
-
-function extractVueTemplateBlock(source: string): { body: string; startLine: number } | null {
-  const openMatch = /<template(?:\s[^>]*)?>/i.exec(source);
-  if (!openMatch || openMatch.index === undefined) return null;
-
-  const contentStart = openMatch.index + openMatch[0].length;
-  const tokenRe = /<\/?template(?:\s[^>]*)?>/gi;
-  tokenRe.lastIndex = contentStart;
-
-  let depth = 1;
-  let contentEnd = -1;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(source)) !== null) {
-    if (match[0].startsWith('</')) {
-      depth--;
-      if (depth === 0) {
-        contentEnd = match.index;
-        break;
-      }
-    } else if (!match[0].endsWith('/>')) {
-      depth++;
-    }
-  }
-
-  if (contentEnd === -1) return null;
-
-  return {
-    body: source.slice(contentStart, contentEnd),
-    startLine: 1 + countNewlines(source, 0, contentStart),
-  };
 }
 
 /**
@@ -838,112 +808,6 @@ function resolveEntryPath(
   return null;
 }
 
-/**
- * 轻量 .vue 单文件组件切片器兜底：提取 <template> / <script> / <style>，
- * 支持 Options/Composition API 的 export default 以及常见的 <script setup> 顶层绑定暴露。
- */
-function transformVueSfc(
-  source: string,
-  filePath: string,
-  collectedCss: Map<string, string>,
-  enableInspect: boolean,
-): { code: string; loader: esbuild.Loader } {
-  const templateBlock = extractVueTemplateBlock(source);
-  const scriptMatch = /<script([^>]*)>([\s\S]*?)<\/script>/i.exec(source);
-  const styleRegex = /<style[^>]*>([\s\S]*?)<\/style>/gi;
-
-  let styleIdx = 0;
-  let styleMatch: RegExpExecArray | null;
-  while ((styleMatch = styleRegex.exec(source)) !== null) {
-    const css = styleMatch[1]?.trim();
-    if (css) {
-      collectedCss.set(`${filePath}#style-${styleIdx++}`, css);
-    }
-  }
-
-  const rawTemplateBody = templateBlock?.body ?? '';
-  const instrumentedTemplate =
-    enableInspect && templateBlock
-      ? injectHtmlSourceLocs(rawTemplateBody, filePath, templateBlock.startLine)
-      : rawTemplateBody;
-  const templateHtml = instrumentedTemplate.trim();
-  if (!scriptMatch) {
-    return {
-      code: `export default { template: ${JSON.stringify(templateHtml)} };`,
-      loader: 'js',
-    };
-  }
-
-  const attrs = scriptMatch[1] ?? '';
-  const scriptBody = scriptMatch[2] ?? '';
-  const isTs = /\blang\s*=\s*["']ts["']/i.test(attrs) || filePath.endsWith('.ts');
-  const isSetup = /\bsetup\b/i.test(attrs);
-  const loader: esbuild.Loader = isTs ? 'ts' : 'js';
-
-  if (isSetup) {
-    const lines = scriptBody.split('\n');
-    const importLines: string[] = [];
-    const bodyLines: string[] = [];
-
-    for (const line of lines) {
-      if (/^\s*import\s+/.test(line)) {
-        importLines.push(line);
-      } else {
-        bodyLines.push(line);
-      }
-    }
-
-    const setupBody = bodyLines.join('\n');
-    const bindings = new Set<string>();
-    const declRegex =
-      /(?:^|\n)\s*(?:const|let|var|function|async\s+function)\s+([A-Za-z_$][\w$]*)/g;
-    let m: RegExpExecArray | null;
-    while ((m = declRegex.exec(setupBody)) !== null) {
-      if (m[1]) bindings.add(m[1]);
-    }
-    const destructRegex = /(?:^|\n)\s*(?:const|let|var)\s*\{([^}]+)\}\s*=/g;
-    while ((m = destructRegex.exec(setupBody)) !== null) {
-      const inner = m[1] ?? '';
-      for (const item of inner.split(',')) {
-        const clean = item.split(':').pop()?.split('=')[0]?.trim();
-        if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) {
-          bindings.add(clean);
-        }
-      }
-    }
-
-    const returnObj = Array.from(bindings).join(', ');
-    const code = [
-      ...importLines,
-      `export default {`,
-      `  template: ${JSON.stringify(templateHtml)},`,
-      `  setup() {`,
-      setupBody,
-      `    return { ${returnObj} };`,
-      `  }`,
-      `};`,
-    ].join('\n');
-    return { code, loader };
-  }
-
-  // 标准 <script>：重写 export default 以附加 template 属性
-  if (/\bexport\s+default\b/.test(scriptBody)) {
-    const rewritten = scriptBody.replace(/\bexport\s+default\b/, 'const __snap_sfc_raw__ =');
-    const code = [
-      rewritten,
-      `const __snap_sfc__ = (typeof __snap_sfc_raw__ === 'object' && __snap_sfc_raw__ !== null) ? __snap_sfc_raw__ : {};`,
-      templateHtml ? `__snap_sfc__.template = ${JSON.stringify(templateHtml)};` : '',
-      `export default __snap_sfc__;`,
-    ].join('\n');
-    return { code, loader };
-  }
-
-  return {
-    code: `${scriptBody}\nexport default { template: ${JSON.stringify(templateHtml)} };`,
-    loader,
-  };
-}
-
 function compileHtmlStack(
   fileMap: Map<string, string>,
   entryPath: string,
@@ -1436,7 +1300,12 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
         let loader: esbuild.Loader = getLoaderFromPath(filePath);
 
         if (filePath.toLowerCase().endsWith('.vue')) {
-          const sfc = transformVueSfc(source, filePath, collectedCss, enableInspect);
+          const sfc = transformVueSfc(source, filePath, {
+            collectedCss,
+            transformTemplate: enableInspect
+              ? (body, startLine) => injectHtmlSourceLocs(body, filePath, startLine)
+              : undefined,
+          });
           codeToTransform = sfc.code;
           loader = sfc.loader;
         }

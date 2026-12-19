@@ -374,6 +374,7 @@ function evaluateGuestTrialRoute(
         normalizedPath === '/api/templates')) ||
     (upperMethod === 'POST' &&
       (/^\/api\/runs\/[^/]+\/cancel$/.test(normalizedPath) ||
+        /^\/api\/sessions\/[^/]+\/active-run\/cancel$/.test(normalizedPath) ||
         /^\/api\/runs\/[^/]+\/approvals\/[^/]+$/.test(normalizedPath)));
 
   if (!isReadOrResumeRoute) {

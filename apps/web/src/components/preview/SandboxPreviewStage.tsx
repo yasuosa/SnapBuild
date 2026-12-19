@@ -14,6 +14,7 @@ import type { VisualInspectAnchor } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { compileSandboxHtml } from './sandboxCompiler';
 import { LiveGenerationStage } from './LiveGenerationStage';
@@ -37,6 +38,34 @@ interface RenderStartMeta {
   startedAt: number;
 }
 
+// 独立高频胶囊子组件，隔离 reasoning_delta / file_delta 订阅，避免宿主 SandboxPreviewStage 与 iframe 容器重渲染
+function GeneratingOverlayPill() {
+  const streamingActiveFilePath = useStreamStore((s) => s.streamingActiveFilePath);
+  const streamingReasoningLength = useStreamStore((s) => s.streamingReasoning.length);
+  const setLiveBuildOverlayMode = useStreamStore((s) => s.setLiveBuildOverlayMode);
+
+  return (
+    <div className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
+      <span>
+        {streamingActiveFilePath
+          ? `正在写入 ${streamingActiveFilePath}`
+          : streamingReasoningLength > 0
+            ? `深度思考中 (${streamingReasoningLength.toLocaleString()} 字)`
+            : '正在生成新版本'}
+      </span>
+      <button
+        type="button"
+        onClick={() => setLiveBuildOverlayMode('live')}
+        className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
+      >
+        <Code2 className="h-3 w-3" />
+        <span>实时看写码</span>
+      </button>
+    </div>
+  );
+}
+
 export function SandboxPreviewStage() {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const versions = useWorkspaceStore((s) => s.versions);
@@ -50,11 +79,9 @@ export function SandboxPreviewStage() {
   const setFullscreenPreview = useWorkspaceStore((s) => s.setFullscreenPreview);
   const isResizingPane = useWorkspaceStore((s) => s.isResizingPane);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
-  const streamingActiveFilePath = useWorkspaceStore((s) => s.streamingActiveFilePath);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
-  const streamingReasoning = useWorkspaceStore((s) => s.streamingReasoning);
-  const liveBuildOverlayMode = useWorkspaceStore((s) => s.liveBuildOverlayMode);
-  const setLiveBuildOverlayMode = useWorkspaceStore((s) => s.setLiveBuildOverlayMode);
+  const hasStreamingFiles = useStreamStore((s) => s.streamingFileOrder.length > 0);
+  const liveBuildOverlayMode = useStreamStore((s) => s.liveBuildOverlayMode);
+  const setLiveBuildOverlayMode = useStreamStore((s) => s.setLiveBuildOverlayMode);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const previewError = useWorkspaceStore((s) => s.previewError);
   const sandboxRestartKey = useWorkspaceStore((s) => s.sandboxRestartKey);
@@ -587,7 +614,7 @@ export function SandboxPreviewStage() {
     isGenerating &&
     (!srcdoc ||
       liveBuildOverlayMode === 'live' ||
-      (liveBuildOverlayMode === 'auto' && streamingFileOrder.length > 0));
+      (liveBuildOverlayMode === 'auto' && hasStreamingFiles));
 
   const stageContent = (
     <div
@@ -702,26 +729,7 @@ export function SandboxPreviewStage() {
             )}
 
             {/* 多轮生成期间保留旧画布时，右上角提供一键切入实时写码直播 */}
-            {isGenerating && srcdoc && (
-              <div className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
-                <span>
-                  {streamingActiveFilePath
-                    ? `正在写入 ${streamingActiveFilePath}`
-                    : streamingReasoning
-                      ? `深度思考中 (${streamingReasoning.length.toLocaleString()} 字)`
-                      : '正在生成新版本'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setLiveBuildOverlayMode('live')}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
-                >
-                  <Code2 className="h-3 w-3" />
-                  <span>实时看写码</span>
-                </button>
-              </div>
-            )}
+            {isGenerating && srcdoc && <GeneratingOverlayPill />}
 
             {/* 编译或历史版本切换加载胶囊 */}
             {!isGenerating &&

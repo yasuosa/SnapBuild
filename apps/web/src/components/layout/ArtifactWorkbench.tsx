@@ -16,6 +16,7 @@ import type { VersionFile } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore, type PreviewViewport } from '../../stores/useWorkspaceStore';
 import { CodeViewer } from '../code/CodeViewer';
 import { DiffViewer } from '../code/DiffViewer';
@@ -45,7 +46,7 @@ export function ArtifactWorkbench() {
   const setFullscreenPreview = useWorkspaceStore((s) => s.setFullscreenPreview);
   const restartSandbox = useWorkspaceStore((s) => s.restartSandbox);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
+  const streamingFileOrder = useStreamStore((s) => s.streamingFileOrder);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const inspectMode = useWorkspaceStore((s) => s.inspectMode);
   const toggleInspectMode = useWorkspaceStore((s) => s.toggleInspectMode);

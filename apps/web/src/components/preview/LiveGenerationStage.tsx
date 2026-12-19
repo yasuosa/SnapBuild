@@ -13,6 +13,7 @@ import { getLanguageFromPath } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { computeLineStats, getFileBadgeInfo } from '../../lib/fileDiff';
 import { highlightCodeToLines } from '../../lib/highlight';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 
 interface LiveGenerationStageProps {
@@ -24,20 +25,20 @@ export function LiveGenerationStage({
   hasPreviousPreview,
   onShowPreviousPreview,
 }: LiveGenerationStageProps) {
-  const streamingStartedAt = useWorkspaceStore((s) => s.streamingStartedAt);
-  const streamingReasoning = useWorkspaceStore((s) => s.streamingReasoning);
-  const streamingText = useWorkspaceStore((s) => s.streamingText);
-  const streamingFiles = useWorkspaceStore((s) => s.streamingFiles);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
-  const streamingActiveFilePath = useWorkspaceStore((s) => s.streamingActiveFilePath);
-  const streamingBaseFiles = useWorkspaceStore((s) => s.streamingBaseFiles);
+  const streamingStartedAt = useStreamStore((s) => s.streamingStartedAt);
+  const streamingReasoning = useStreamStore((s) => s.streamingReasoning);
+  const streamingText = useStreamStore((s) => s.streamingText);
+  const streamingFiles = useStreamStore((s) => s.streamingFiles);
+  const streamingFileOrder = useStreamStore((s) => s.streamingFileOrder);
+  const streamingActiveFilePath = useStreamStore((s) => s.streamingActiveFilePath);
+  const streamingBaseFiles = useStreamStore((s) => s.streamingBaseFiles);
   const currentSession = useWorkspaceStore((s) => s.currentSession);
-  const liveStepIndex = useWorkspaceStore((s) => s.liveStepIndex);
-  const liveMaxSteps = useWorkspaceStore((s) => s.liveMaxSteps);
-  const liveTraceSteps = useWorkspaceStore((s) => s.liveTraceSteps);
-  const liveRunningCallIds = useWorkspaceStore((s) => s.liveRunningCallIds);
-  const liveActiveSkills = useWorkspaceStore((s) => s.liveActiveSkills);
-  const liveRunMode = useWorkspaceStore((s) => s.liveRunMode);
+  const liveStepIndex = useStreamStore((s) => s.liveStepIndex);
+  const liveMaxSteps = useStreamStore((s) => s.liveMaxSteps);
+  const liveTraceSteps = useStreamStore((s) => s.liveTraceSteps);
+  const liveRunningCallIds = useStreamStore((s) => s.liveRunningCallIds);
+  const liveActiveSkills = useStreamStore((s) => s.liveActiveSkills);
+  const liveRunMode = useStreamStore((s) => s.liveRunMode);
   const skillsCatalog = useWorkspaceStore((s) => s.skills);
 
   const [manualFilePath, setManualFilePath] = useState<string | null>(null);
