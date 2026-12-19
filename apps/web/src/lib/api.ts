@@ -257,6 +257,15 @@ export const api = {
     );
   },
 
+  cancelSessionActiveRun(sessionId: string): Promise<CancelRunResponse> {
+    return requestJson<CancelRunResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/active-run/cancel`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+
   cancelRun(runId: string): Promise<CancelRunResponse> {
     return requestJson<CancelRunResponse>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
       method: 'POST',

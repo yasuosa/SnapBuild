@@ -36,7 +36,7 @@ import {
   listAdminRuns,
   listAdminShares,
   listAdminUsers,
-  readAdminBackupForDownload,
+  prepareAdminBackupForDownload,
   restartAdminPlugin,
   testAdminMcpServer,
   testAdminSmtp,
@@ -64,6 +64,7 @@ import {
   MIN_AUTO_BACKUP_RETENTION_COUNT,
   MIN_AUTO_CONTINUATIONS,
 } from '../services/siteConfigService.js';
+import { createSafeFileWebStream } from '../utils/fileStream.js';
 import { AppError } from '../utils/httpError.js';
 
 const setupPasswordSchema = z.object({
@@ -470,17 +471,20 @@ export function createAdminRoutes(): Hono {
     const filename = c.req.param('filename');
     const db = getDb();
     const { actorId, ipHash } = getAdminActor(c);
-    const { buffer } = readAdminBackupForDownload(db, { filename, actorId, ipHash });
+    const prepared = prepareAdminBackupForDownload(db, { filename, actorId, ipHash });
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${prepared.filename}"`,
+      'Content-Length': String(prepared.sizeBytes),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    };
+    if (c.req.method.toUpperCase() === 'HEAD') {
+      return new Response(null, { status: 200, headers });
+    }
 
-    return new Response(new Uint8Array(buffer), {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Disposition': `attachment; filename="${filename}"`,
-        'Content-Length': String(buffer.byteLength),
-        'Cache-Control': 'no-store',
-      },
-    });
+    const webStream = createSafeFileWebStream(prepared.filePath, c.req.raw.signal);
+    return new Response(webStream, { status: 200, headers });
   });
 
   // ==================== 6. C 端用户管理 ====================

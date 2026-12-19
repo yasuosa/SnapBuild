@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { getDatabasePath } from '../utils/paths.js';
 
@@ -750,6 +751,61 @@ function runMigrations(db: DatabaseSync): void {
 
       db.prepare(
         `INSERT INTO schema_migrations (version, name, applied_at) VALUES (8, '008_m43_agent_continuation', ?)`,
+      ).run(Date.now());
+    });
+  }
+
+  if (!applied.has(9)) {
+    withTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS file_blobs (
+          content_hash TEXT PRIMARY KEY,
+          content TEXT NOT NULL,
+          byte_size INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+      `);
+
+      const vfCols = getTableColumns(db, 'version_files');
+      if (!vfCols.has('blob_hash')) {
+        db.exec(
+          'ALTER TABLE version_files ADD COLUMN blob_hash TEXT NULL REFERENCES file_blobs(content_hash);',
+        );
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_version_files_blob_hash ON version_files(blob_hash);',
+      );
+
+      // 按 500 行分批将历史 version_files 内容按 SHA-256 原子去重迁移至 file_blobs，避免大库启动内存峰值
+      const now = Date.now();
+      const selectBatchStmt = db.prepare(
+        'SELECT id, content FROM version_files WHERE blob_hash IS NULL LIMIT 500',
+      );
+      const insertBlobStmt = db.prepare(
+        `INSERT OR IGNORE INTO file_blobs (content_hash, content, byte_size, created_at)
+         VALUES (?, ?, ?, ?)`,
+      );
+      const linkRowStmt = db.prepare(
+        `UPDATE version_files
+         SET content = '', content_hash = ?, blob_hash = ?
+         WHERE id = ?`,
+      );
+      while (true) {
+        const legacyRows = selectBatchStmt.all() as Array<{ id: string; content: string }>;
+        if (legacyRows.length === 0) {
+          break;
+        }
+        for (const row of legacyRows) {
+          const content = typeof row.content === 'string' ? row.content : String(row.content ?? '');
+          const hash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+          const byteSize = Buffer.byteLength(content, 'utf8');
+          insertBlobStmt.run(hash, content, byteSize, now);
+          linkRowStmt.run(hash, hash, row.id);
+        }
+      }
+
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (9, '009_m44_file_blobs_dedup', ?)`,
       ).run(Date.now());
     });
   }

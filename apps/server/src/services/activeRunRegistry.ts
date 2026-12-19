@@ -300,17 +300,41 @@ class ActiveRunRegistry {
     return true;
   }
 
-  cancelActiveRunForSession(sessionId: string, reason = 'session_deleted'): boolean {
+  cancelActiveRunForSession(
+    sessionId: string,
+    reason = 'session_deleted',
+    expectedOwnerId?: string,
+  ): boolean {
     const runId = this.sessionToRunId.get(sessionId);
     if (!runId) {
       return false;
     }
     const run = this.runs.get(runId);
-    if (!run || run.status !== 'running' || run.abortController.signal.aborted) {
+    if (!run || run.status !== 'running') {
+      return false;
+    }
+    if (expectedOwnerId && run.ownerId !== expectedOwnerId) {
+      throw new AppError(403, 'RUN_FORBIDDEN', '无权取消其他用户的运行任务');
+    }
+    if (run.abortController.signal.aborted) {
       return false;
     }
     run.abortController.abort(reason);
     return true;
+  }
+
+  /**
+   * 账号级批量中止运行中的后台生成任务（用于管理员封禁/踢出用户时即时止损，避免继续消耗模型额度）。
+   */
+  cancelActiveRunsForOwner(ownerId: string, reason = 'owner_revoked'): number {
+    let cancelled = 0;
+    for (const run of this.runs.values()) {
+      if (run.ownerId === ownerId && run.status === 'running' && !run.abortController.signal.aborted) {
+        run.abortController.abort(reason);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
   }
 }
 

@@ -2,6 +2,7 @@ import * as esbuild from 'esbuild';
 import {
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
+  transformVueSfc,
   type BackendStack,
   type FrontendStack,
 } from '@snapbuild/shared';
@@ -213,93 +214,6 @@ function getLoaderFromPath(filePath: string): esbuild.Loader {
   if (lower.endsWith('.jsx')) return 'jsx';
   if (lower.endsWith('.json')) return 'json';
   return 'js';
-}
-
-/**
- * 轻量 .vue 单文件组件切片容错：与前端离线沙箱保持同源解析逻辑，避免合法 Vue SFC 误报。
- */
-function transformVueSfc(
-  source: string,
-  filePath: string,
-): { code: string; loader: esbuild.Loader } {
-  const templateMatch = /<template[^>]*>([\s\S]*?)<\/template>/i.exec(source);
-  const scriptMatch = /<script([^>]*)>([\s\S]*?)<\/script>/i.exec(source);
-  const templateHtml = templateMatch?.[1]?.trim() ?? '';
-
-  if (!scriptMatch) {
-    return {
-      code: `export default { template: ${JSON.stringify(templateHtml)} };`,
-      loader: 'js',
-    };
-  }
-
-  const attrs = scriptMatch[1] ?? '';
-  const scriptBody = scriptMatch[2] ?? '';
-  const isTs = /\blang\s*=\s*["']ts["']/i.test(attrs) || filePath.endsWith('.ts');
-  const isSetup = /\bsetup\b/i.test(attrs);
-  const loader: esbuild.Loader = isTs ? 'ts' : 'js';
-
-  if (isSetup) {
-    const lines = scriptBody.split('\n');
-    const importLines: string[] = [];
-    const bodyLines: string[] = [];
-
-    for (const line of lines) {
-      if (/^\s*import\s+/.test(line)) {
-        importLines.push(line);
-      } else {
-        bodyLines.push(line);
-      }
-    }
-
-    const setupBody = bodyLines.join('\n');
-    const bindings = new Set<string>();
-    const declRegex =
-      /(?:^|\n)\s*(?:const|let|var|function|async\s+function)\s+([A-Za-z_$][\w$]*)/g;
-    let m: RegExpExecArray | null;
-    while ((m = declRegex.exec(setupBody)) !== null) {
-      if (m[1]) bindings.add(m[1]);
-    }
-    const destructRegex = /(?:^|\n)\s*(?:const|let|var)\s*\{([^}]+)\}\s*=/g;
-    while ((m = destructRegex.exec(setupBody)) !== null) {
-      const inner = m[1] ?? '';
-      for (const item of inner.split(',')) {
-        const clean = item.split(':').pop()?.split('=')[0]?.trim();
-        if (clean && /^[A-Za-z_$][\w$]*$/.test(clean)) {
-          bindings.add(clean);
-        }
-      }
-    }
-
-    const returnObj = Array.from(bindings).join(', ');
-    const code = [
-      ...importLines,
-      `export default {`,
-      `  template: ${JSON.stringify(templateHtml)},`,
-      `  setup() {`,
-      setupBody,
-      `    return { ${returnObj} };`,
-      `  }`,
-      `};`,
-    ].join('\n');
-    return { code, loader };
-  }
-
-  if (/\bexport\s+default\b/.test(scriptBody)) {
-    const rewritten = scriptBody.replace(/\bexport\s+default\b/, 'const __snap_sfc_raw__ =');
-    const code = [
-      rewritten,
-      `const __snap_sfc__ = (typeof __snap_sfc_raw__ === 'object' && __snap_sfc_raw__ !== null) ? __snap_sfc_raw__ : {};`,
-      templateHtml ? `__snap_sfc__.template = ${JSON.stringify(templateHtml)};` : '',
-      `export default __snap_sfc__;`,
-    ].join('\n');
-    return { code, loader };
-  }
-
-  return {
-    code: `${scriptBody}\nexport default { template: ${JSON.stringify(templateHtml)} };`,
-    loader,
-  };
 }
 
 function formatEsbuildMessage(msg: esbuild.Message): string {

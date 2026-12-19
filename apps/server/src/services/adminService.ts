@@ -36,6 +36,7 @@ import type {
 import {
   adminUpdateShareRecord,
   adminUpdateUserAtomic,
+  buildUserOwnerId,
   createAuditLog,
   deleteAllUserSessionsByUserId,
   getAdminOverviewDbStats,
@@ -69,6 +70,7 @@ import {
   getDatabasePath,
   isPathInsideDir,
 } from '../utils/paths.js';
+import { activeRunRegistry } from './activeRunRegistry.js';
 import {
   getAdminSmtpConfigView,
   sendTestSmtpEmail,
@@ -654,14 +656,14 @@ export function createAdminHotBackup(
   });
 }
 
-export function readAdminBackupForDownload(
+export function prepareAdminBackupForDownload(
   db: DatabaseSync,
   params: {
     filename: string;
     actorId: string;
     ipHash: string;
   },
-): { filename: string; buffer: Buffer } {
+): { filename: string; filePath: string; sizeBytes: number } {
   const filename = params.filename.trim();
   if (!BACKUP_FILENAME_RE.test(filename)) {
     throw new AppError(400, 'INVALID_BACKUP_FILENAME', '非法的备份文件名格式');
@@ -687,18 +689,30 @@ export function readAdminBackupForDownload(
     throw new AppError(403, 'FORBIDDEN_BACKUP_PATH', '禁止通过符号链接下载目录外文件');
   }
 
-  const buffer = fs.readFileSync(realFile);
+  const stat = fs.statSync(realFile);
   createAuditLog(db, {
     actorType: 'admin',
     actorId: params.actorId,
     action: 'admin.ops.backup_download',
     targetType: 'backup',
     targetId: filename,
-    detail: { sizeBytes: buffer.byteLength },
+    detail: { sizeBytes: stat.size },
     ipHash: params.ipHash,
   });
 
-  return { filename, buffer };
+  return { filename, filePath: realFile, sizeBytes: stat.size };
+}
+
+export function readAdminBackupForDownload(
+  db: DatabaseSync,
+  params: {
+    filename: string;
+    actorId: string;
+    ipHash: string;
+  },
+): { filename: string; buffer: Buffer } {
+  const prepared = prepareAdminBackupForDownload(db, params);
+  return { filename: prepared.filename, buffer: fs.readFileSync(prepared.filePath) };
 }
 
 // ==================== 6. C 端用户管理与认证渠道配置 ====================
@@ -749,6 +763,7 @@ export function updateAdminUser(
       result.revokedTokenHashes,
       result.after.banReason,
     );
+    activeRunRegistry.cancelActiveRunsForOwner(buildUserOwnerId(params.userId), 'user_banned');
   } else if (result.after.status === 'active') {
     clearBannedTokenNoticesByUserId(params.userId);
   }
@@ -806,6 +821,7 @@ export function kickAdminUser(
   }
 
   const revokedSessions = deleteAllUserSessionsByUserId(db, user.id);
+  activeRunRegistry.cancelActiveRunsForOwner(buildUserOwnerId(user.id), 'user_kicked');
 
   createAuditLog(db, {
     actorType: 'admin',

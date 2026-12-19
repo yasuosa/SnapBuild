@@ -428,6 +428,31 @@ export function createSessionRoutes(): Hono {
     return c.json(body);
   });
 
+  // 会话级兜底取消接口：支持客户端在未收到 run_started(runId) 前即可显式中止当前会话后台生成任务
+  router.post('/sessions/:id/active-run/cancel', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const session = getSession(db, sessionId, ownerId, strictOwner);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    const activeRun = activeRunRegistry.getActiveRunForSession(sessionId, ownerId);
+    const cancelledByRegistry = activeRunRegistry.cancelActiveRunForSession(
+      sessionId,
+      'user_cancelled',
+      ownerId,
+    );
+    const cancelledByLock = sessionLock.abort(sessionId, 'user_cancelled');
+    const body: CancelRunResponse = {
+      ok: true,
+      runId: activeRun?.runId ?? '',
+      cancelled: cancelledByRegistry || cancelledByLock,
+    };
+    return c.json(body);
+  });
+
   router.get('/runs/:runId/stream', (c) => {
     const db = getDb();
     const ownerId = getEffectiveOwnerId(c);

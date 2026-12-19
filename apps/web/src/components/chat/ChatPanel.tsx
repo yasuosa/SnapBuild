@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Loader2, MessageSquareText } from 'lucide-react';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { ChatComposer } from './ChatComposer';
 import { ChatMessageItem } from './ChatMessageItem';
@@ -8,9 +9,6 @@ export function ChatPanel() {
   const messages = useWorkspaceStore((s) => s.messages);
   const versions = useWorkspaceStore((s) => s.versions);
   const sessionLoading = useWorkspaceStore((s) => s.sessionLoading);
-  const streamingText = useWorkspaceStore((s) => s.streamingText);
-  const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
-  const liveTraceStepsCount = useWorkspaceStore((s) => s.liveTraceSteps.length);
   const pendingApprovalId = useWorkspaceStore((s) => s.pendingApproval?.approvalId ?? null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -33,13 +31,37 @@ export function ChatPanel() {
 
   useEffect(() => {
     scrollToBottom(false);
-  }, [
-    messages.length,
-    streamingText,
-    streamingFileOrder.length,
-    liveTraceStepsCount,
-    pendingApprovalId,
-  ]);
+  }, [messages.length, pendingApprovalId]);
+
+  // 高频流式增量通过外部订阅 + rAF 合并驱动自动贴底，避免 ChatPanel 随每条 delta 重渲染整个消息列表
+  useEffect(() => {
+    let rafId: number | null = null;
+    const scheduleScroll = () => {
+      if (!pinnedToBottomRef.current || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        scrollToBottom(false);
+      });
+    };
+
+    const unsubscribe = useStreamStore.subscribe((state, prevState) => {
+      if (
+        state.streamingText !== prevState.streamingText ||
+        state.streamingReasoning !== prevState.streamingReasoning ||
+        state.streamingFileOrder.length !== prevState.streamingFileOrder.length ||
+        state.liveTraceSteps.length !== prevState.liveTraceSteps.length
+      ) {
+        scheduleScroll();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, []);
 
   return (
     <section className="flex h-full min-w-0 flex-col bg-[var(--bg-canvas)]">

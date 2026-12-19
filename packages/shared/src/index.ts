@@ -11,3 +11,4 @@ export * from './shares.js';
 export * from './admin.js';
 export * from './sse.js';
 export * from './api.js';
+export * from './vueSfc.js';

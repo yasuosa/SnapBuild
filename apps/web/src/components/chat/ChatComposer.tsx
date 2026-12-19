@@ -39,6 +39,7 @@ import {
 import { cn } from '../../lib/cn';
 import { getFileBadgeInfo } from '../../lib/fileDiff';
 import { useAuthStore } from '../../stores/useAuthStore';
+import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from './AttachmentTray';
 
@@ -144,7 +145,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const clearInspectAnchors = useWorkspaceStore((s) => s.clearInspectAnchors);
   const setHoveredInspectAnchor = useWorkspaceStore((s) => s.setHoveredInspectAnchor);
   const focusComposerSignal = useWorkspaceStore((s) => s.focusComposerSignal);
-  const liveTasks = useWorkspaceStore((s) => s.liveTasks);
+  const liveTasks = useStreamStore((s) => s.liveTasks);
   const contextStatus = useWorkspaceStore((s) => s.contextStatus);
   const compactingContext = useWorkspaceStore((s) => s.compactingContext);
   const compactCurrentSession = useWorkspaceStore((s) => s.compactCurrentSession);

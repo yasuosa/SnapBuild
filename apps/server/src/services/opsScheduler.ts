@@ -5,6 +5,7 @@ import {
   deleteExpiredAdminSessions,
   deleteExpiredEmailVerificationCodes,
   deleteExpiredUserSessions,
+  deleteOrphanFileBlobs,
 } from '../db/repositories.js';
 import { createDatabaseBackup } from './adminService.js';
 import { cleanupExpiredOrphanAttachments } from './attachmentService.js';
@@ -15,6 +16,7 @@ const MS_PER_HOUR = 60 * 60 * 1000;
 
 export interface MaintenanceCleanupStats {
   orphanAttachments: number;
+  orphanFileBlobs: number;
   adminSessions: number;
   userSessions: number;
   emailCodes: number;
@@ -132,28 +134,42 @@ class OpsScheduler {
   runMaintenanceCleanup(dbOverride?: DatabaseSync): MaintenanceCleanupStats {
     const db = dbOverride ?? this.db ?? getDb();
     if (this.isCleaning) {
-      return { orphanAttachments: 0, adminSessions: 0, userSessions: 0, emailCodes: 0 };
+      return {
+        orphanAttachments: 0,
+        orphanFileBlobs: 0,
+        adminSessions: 0,
+        userSessions: 0,
+        emailCodes: 0,
+      };
     }
 
     this.isCleaning = true;
     try {
       const orphanAttachments = cleanupExpiredOrphanAttachments(db);
+      const orphanFileBlobs = deleteOrphanFileBlobs(db);
       const adminSessions = deleteExpiredAdminSessions(db);
       const userSessions = deleteExpiredUserSessions(db);
       const emailCodes = deleteExpiredEmailVerificationCodes(db);
-      const total = orphanAttachments + adminSessions + userSessions + emailCodes;
+      const total =
+        orphanAttachments + orphanFileBlobs + adminSessions + userSessions + emailCodes;
       if (total > 0) {
         console.log(
-          `[opsScheduler] 定时清理完成: orphanAttachments=${orphanAttachments}, adminSessions=${adminSessions}, userSessions=${userSessions}, emailCodes=${emailCodes}`,
+          `[opsScheduler] 定时清理完成: orphanAttachments=${orphanAttachments}, orphanFileBlobs=${orphanFileBlobs}, adminSessions=${adminSessions}, userSessions=${userSessions}, emailCodes=${emailCodes}`,
         );
       }
-      return { orphanAttachments, adminSessions, userSessions, emailCodes };
+      return { orphanAttachments, orphanFileBlobs, adminSessions, userSessions, emailCodes };
     } catch (err) {
       console.warn(
         '[opsScheduler] 定时维护清理失败:',
         err instanceof Error ? err.message : String(err),
       );
-      return { orphanAttachments: 0, adminSessions: 0, userSessions: 0, emailCodes: 0 };
+      return {
+        orphanAttachments: 0,
+        orphanFileBlobs: 0,
+        adminSessions: 0,
+        userSessions: 0,
+        emailCodes: 0,
+      };
     } finally {
       this.isCleaning = false;
     }
