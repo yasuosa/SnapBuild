@@ -23,6 +23,7 @@ import type {
   AdminUserItem,
   ApiErrorResponse,
   CancelRunResponse,
+  CompactSessionResponse,
   CreateMcpServerRequest,
   CreateSessionRequest,
   CreateSessionResponse,
@@ -44,6 +45,7 @@ import type {
   McpTestResponse,
   PluginKind,
   ProviderSettingsListResponse,
+  PublicExploreResponse,
   PublicShareDetail,
   PublicShowcaseResponse,
   PublicSiteConfigResponse,
@@ -68,6 +70,7 @@ import type {
   SubmitApprovalRequest,
   SubmitApprovalResponse,
   TestProviderResponse,
+  ToggleShareLikeResponse,
   UpdateInstalledPluginRequest,
   UpdateMcpServerRequest,
   UpdateProviderConfigRequest,
@@ -257,6 +260,41 @@ export const api = {
     return requestJson<CancelRunResponse>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
       method: 'POST',
     });
+  },
+
+  compactSession(sessionId: string): Promise<CompactSessionResponse> {
+    return requestJson<CompactSessionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/compact`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+
+  getPublicExplore(params?: {
+    q?: string;
+    category?: string;
+    stack?: string;
+    sort?: 'featured' | 'popular' | 'newest';
+    page?: number;
+    pageSize?: number;
+  }): Promise<PublicExploreResponse> {
+    const search = new URLSearchParams();
+    if (params?.q && params.q.trim()) search.set('q', params.q.trim());
+    if (params?.category) search.set('category', params.category);
+    if (params?.stack) search.set('stack', params.stack);
+    if (params?.sort) search.set('sort', params.sort);
+    if (params?.page) search.set('page', String(params.page));
+    if (params?.pageSize) search.set('pageSize', String(params.pageSize));
+    const qs = search.toString();
+    return requestJson<PublicExploreResponse>(`/api/public/explore${qs ? `?${qs}` : ''}`);
+  },
+
+  toggleShareLike(slug: string): Promise<ToggleShareLikeResponse> {
+    return requestJson<ToggleShareLikeResponse>(
+      `/api/public/shares/${encodeURIComponent(slug)}/like`,
+      { method: 'POST' },
+    );
   },
 
   getRunSteps(runId: string): Promise<RunStepsResponse> {
@@ -728,12 +766,14 @@ export const api = {
 
   listAdminShares(params?: {
     status?: string;
+    exploreStatus?: string;
     q?: string;
     page?: number;
     pageSize?: number;
   }): Promise<AdminPaginatedResponse<AdminShareItem>> {
     const search = new URLSearchParams();
     if (params?.status) search.set('status', params.status);
+    if (params?.exploreStatus) search.set('exploreStatus', params.exploreStatus);
     if (params?.q && params.q.trim()) search.set('q', params.q.trim());
     if (params?.page) search.set('page', String(params.page));
     if (params?.pageSize) search.set('pageSize', String(params.pageSize));
@@ -931,6 +971,9 @@ const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'file_delta',
   'file_end',
   'version_created',
+  'plan_ready',
+  'task_list_update',
+  'context_compacted',
   'done',
   'error',
 ]);
@@ -1105,7 +1148,9 @@ function createSSETracker(
           evt.event === 'approval_required' ||
           evt.event === 'approval_resolved' ||
           evt.event === 'verify_result' ||
-          evt.event === 'step_end') &&
+          evt.event === 'step_end' ||
+          evt.event === 'plan_ready' ||
+          evt.event === 'task_list_update') &&
         evt.data.runId
       ) {
         tracker.runId = evt.data.runId;

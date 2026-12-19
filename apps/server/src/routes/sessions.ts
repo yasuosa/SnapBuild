@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type {
   ActiveRunStatusResponse,
   CancelRunResponse,
+  CompactSessionResponse,
   CreateSessionResponse,
   RestoreVersionResponse,
   RunStepsResponse,
@@ -50,15 +51,21 @@ import {
   executeGenerationStream,
   prepareGeneration,
 } from '../services/generationService.js';
+import {
+  compactSessionContext,
+  computeSessionContextStatus,
+} from '../services/contextCompactionService.js';
 import { releaseReservedRunQuota } from '../services/quotaService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { MAX_EXPLICIT_SKILLS } from '../services/skillService.js';
+import { verifyBuild } from '../services/verifyBuild.js';
 import { createZipArchive } from '../services/zipExport.js';
+import { augmentExportFilesWithScaffold } from '../services/zipScaffold.js';
 import { AppError } from '../utils/httpError.js';
 
 const frontendStackSchema = z.enum(['react-ts', 'react-js', 'vue-ts', 'html']);
 const backendStackSchema = z.enum(['none', 'node-ts', 'python-fastapi', 'go-gin']);
-const agentModeSchema = z.enum(['agent', 'fast']);
+const agentModeSchema = z.enum(['agent', 'fast', 'plan']);
 
 const createSessionSchema = z.object({
   title: z.string().max(120).optional(),
@@ -100,10 +107,30 @@ const generateRequestSchema = z
       .array(z.string().trim().min(1).max(80))
       .max(MAX_ATTACHMENTS_PER_MESSAGE, `单次最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`)
       .optional(),
+    inspectAnchors: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          tagName: z.string().min(1).max(32),
+          sourceLoc: z.string().max(260).nullable().optional(),
+          textPreview: z.string().max(160).optional(),
+          selectorHint: z.string().max(200).optional(),
+          classPreview: z.string().max(160).optional(),
+        }),
+      )
+      .max(3, '单次最多附带 3 个画布点选锚点')
+      .optional(),
+    mentionedFiles: z
+      .array(z.string().trim().min(1).max(260))
+      .max(10, '单次最多 @ 引用 10 个文件')
+      .optional(),
+    approvedPlanText: z.string().max(4000).optional(),
     errorContext: z
       .object({
         message: z.string().min(1).max(4000),
         stack: z.string().max(8000).optional(),
+        consoleLogs: z.array(z.string().max(400)).max(20).optional(),
+        autoHeal: z.boolean().optional(),
       })
       .optional(),
   })
@@ -136,6 +163,7 @@ const saveManualVersionSchema = z.object({
   entryFile: z.string().min(1).max(260).optional(),
   title: z.string().max(120).optional(),
   summary: z.string().max(300).optional(),
+  verifyBuild: z.boolean().optional(),
 });
 
 async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise<z.infer<T>> {
@@ -305,6 +333,7 @@ export function createSessionRoutes(): Hono {
       ? getVersionFiles(db, session.activeVersionId)
       : [];
     const runs = listGenerationRuns(db, sessionId, 30, true);
+    const contextStatus = computeSessionContextStatus(db, sessionId);
 
     const body: SessionDetailResponse = {
       session,
@@ -312,6 +341,32 @@ export function createSessionRoutes(): Hono {
       versions,
       activeVersionFiles,
       runs,
+      contextStatus,
+    };
+    return c.json(body);
+  });
+
+  router.post('/sessions/:id/compact', (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待结束后再压缩上下文');
+    }
+
+    const res = compactSessionContext(db, sessionId, ownerId, {
+      force: true,
+      strictOwnerMatch: strictOwner,
+      insertSystemRecord: true,
+    });
+    const body: CompactSessionResponse = {
+      ok: true,
+      sessionId: res.sessionId,
+      summary: res.summary,
+      compactedMessageCount: res.compactedMessageCount,
+      usagePercent: res.usagePercent,
     };
     return c.json(body);
   });
@@ -603,8 +658,43 @@ export function createSessionRoutes(): Hono {
     }
 
     const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    let verifyWarnings: string[] | undefined;
+    if (input.verifyBuild) {
+      const session = getSession(db, sessionId, ownerId, strictOwner);
+      if (!session) {
+        throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+      }
+      const parentVer = input.parentVersionId
+        ? getVersion(db, sessionId, input.parentVersionId)
+        : null;
+      const check = await verifyBuild({
+        files: input.files,
+        frontendStack: parentVer?.frontendStack ?? session.frontendStack,
+        backendStack: parentVer?.backendStack ?? session.backendStack,
+        entryFile: input.entryFile ?? parentVer?.entryFile,
+      });
+      if (!check.ok) {
+        throw new AppError(
+          400,
+          'MANUAL_BUILD_ERROR',
+          `编译预检未通过：${check.errors.slice(0, 3).join('；')}`,
+        );
+      }
+      if (check.warnings.length > 0) {
+        verifyWarnings = check.warnings;
+      }
+    }
+
+    // verifyBuild 异步窗口期间可能已有新的生成任务加锁，落库前二次核验防止版本并发交叉
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请待生成结束后再保存版本');
+    }
+
     const saved = saveManualVersionAtomic(db, sessionId, input, ownerId, strictOwner);
-    const body: SaveManualVersionResponse = saved;
+    const body: SaveManualVersionResponse = {
+      ...saved,
+      ...(verifyWarnings ? { verifyWarnings } : {}),
+    };
     return c.json(body, 201);
   });
 
@@ -682,12 +772,23 @@ export function createSessionRoutes(): Hono {
       }
     }
 
+    const textExportEntries: Array<{ path: string; content: string }> = [];
     for (const f of files) {
       let content = f.content;
       for (const [virtualUrl, localUrl] of assetReplacements.entries()) {
         content = content.split(virtualUrl).join(localUrl);
       }
-      zipEntries.push({ path: f.path, content });
+      textExportEntries.push({ path: f.path, content });
+    }
+    const scaffoldedEntries = augmentExportFilesWithScaffold({
+      files: textExportEntries,
+      frontendStack: version.frontendStack,
+      backendStack: version.backendStack,
+      entryFile: version.entryFile,
+      title: version.title || session.title,
+    });
+    for (const item of scaffoldedEntries) {
+      zipEntries.push(item);
     }
     zipEntries.push(...binaryAssetEntries);
 

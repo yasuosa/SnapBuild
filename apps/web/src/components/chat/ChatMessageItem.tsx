@@ -1,16 +1,190 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, History, Square, User } from 'lucide-react';
-import type { Message, Version } from '@snapbuild/shared';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  ClipboardList,
+  History,
+  MessageSquarePlus,
+  Play,
+  Square,
+  User,
+} from 'lucide-react';
+import type { AgentPlanSummary, Message, Version } from '@snapbuild/shared';
+import { cn } from '../../lib/cn';
 import { computeLineStats, type FileDiffSummary } from '../../lib/fileDiff';
 import { MarkdownText } from '../../lib/markdown';
 import { formatClockTime } from '../../lib/time';
-import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import {
+  extractPlanFromMessageContent,
+  stripPlanCommentFromContent,
+  useWorkspaceStore,
+} from '../../stores/useWorkspaceStore';
 import { AgentTraceTimeline } from './AgentTraceTimeline';
 import { AttachmentTray } from './AttachmentTray';
 import { FileChangesCard } from './FileChangesCard';
 import { GenerationStepsCard } from './GenerationStepsCard';
 import { ToolApprovalCard } from './ToolApprovalCard';
 import { VersionSnapshotCard } from './VersionSnapshotCard';
+
+const COMPACT_SYSTEM_PREFIX = '[CONTEXT_COMPACTED]';
+
+function parseCompactedSystemMessage(content: string): { headline: string; body: string } {
+  const withoutPrefix = content.slice(COMPACT_SYSTEM_PREFIX.length).trim();
+  const splitIdx = withoutPrefix.indexOf('\n\n');
+  if (splitIdx === -1) {
+    return {
+      headline: withoutPrefix || '已自动压缩早期历史上下文',
+      body: '',
+    };
+  }
+  return {
+    headline: withoutPrefix.slice(0, splitIdx).trim() || '已压缩早期历史上下文',
+    body: withoutPrefix.slice(splitIdx + 2).trim(),
+  };
+}
+
+interface ExecutionPlanCardProps {
+  plan: AgentPlanSummary;
+  disabled: boolean;
+  onExecute: () => void;
+  onAdjust: () => void;
+}
+
+function ExecutionPlanCard({ plan, disabled, onExecute, onAdjust }: ExecutionPlanCardProps) {
+  return (
+    <div className="mt-2.5 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+      {/* 卡片头部 */}
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-focus)]">
+            <ClipboardList className="h-3.5 w-3.5" />
+          </span>
+          <span className="shrink-0 rounded border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)]">
+            执行计划
+          </span>
+          <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+            {plan.title}
+          </span>
+        </div>
+        <span className="shrink-0 font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+          {plan.files.length} 文件 · {plan.steps.length} 步
+        </span>
+      </div>
+
+      {/* 主体：目标 + 文件清单 + 实施步骤 + 风险提示 */}
+      <div className="space-y-3 p-3 text-[12px]">
+        {plan.goal && (
+          <p className="leading-relaxed text-[var(--text-secondary)]">{plan.goal}</p>
+        )}
+
+        {plan.files.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+              涉及文件
+            </div>
+            <div className="divide-y divide-[var(--border-subtle)]/60 overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
+              {plan.files.map((item, idx) => {
+                const actionLabel =
+                  item.action === 'create' ? '增' : item.action === 'delete' ? '删' : '改';
+                const actionClass =
+                  item.action === 'create'
+                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-500'
+                    : item.action === 'delete'
+                      ? 'border-rose-500/30 bg-rose-500/12 text-rose-500'
+                      : 'border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] text-[var(--accent-focus)]';
+                return (
+                  <div
+                    key={`${item.path}-${idx}`}
+                    className="flex items-start gap-2 px-2.5 py-1.5"
+                  >
+                    <span
+                      className={cn(
+                        'mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-semibold leading-none',
+                        actionClass,
+                      )}
+                    >
+                      {actionLabel}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                        {item.path}
+                      </div>
+                      {item.description && (
+                        <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                          {item.description}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {plan.steps.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+              实施步骤
+            </div>
+            <ol className="space-y-1">
+              {plan.steps.map((step, idx) => (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2 text-[12px] leading-relaxed text-[var(--text-secondary)]"
+                >
+                  <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--bg-subtle)] font-mono tabular-nums text-[10px] font-medium text-[var(--text-muted)]">
+                    {idx + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 break-words">{step}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {plan.risks && plan.risks.length > 0 && (
+          <div className="rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)]/75 px-2.5 py-2 text-[11.5px] text-[var(--status-warning)]">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>风险与注意事项</span>
+            </div>
+            <ul className="space-y-0.5 pl-5 list-disc text-[11px] leading-relaxed opacity-95">
+              {plan.risks.map((risk, idx) => (
+                <li key={idx}>{risk}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      {/* 操作底栏 */}
+      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3 py-2">
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onAdjust}
+          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" />
+          <span>补充调整</span>
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onExecute}
+          className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+        >
+          <Play className="h-3 w-3 fill-current" />
+          <span>按计划开始构建</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface ChatMessageItemProps {
   message: Message;
@@ -28,6 +202,10 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   const reasoningText = useWorkspaceStore((s) => s.reasoningByMessage[message.id] ?? '');
   const savedFileChanges = useWorkspaceStore((s) => s.fileChangesByMessage[message.id]);
   const savedRun = useWorkspaceStore((s) => s.runsByMessageId[message.id]);
+  const storedPlan = useWorkspaceStore((s) => s.planByMessageId[message.id]);
+  const completedTasksByRunId = useWorkspaceStore((s) => s.completedTasksByRunId);
+  const executeApprovedPlan = useWorkspaceStore((s) => s.executeApprovedPlan);
+  const requestFocusComposer = useWorkspaceStore((s) => s.requestFocusComposer);
   const liveTraceSteps = useWorkspaceStore((s) => s.liveTraceSteps);
   const liveRunningCallIds = useWorkspaceStore((s) => s.liveRunningCallIds);
   const liveStepIndex = useWorkspaceStore((s) => s.liveStepIndex);
@@ -48,6 +226,21 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
 
   const isCurrentStreaming = isGenerating && streamingMessageId === message.id;
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [compactedExpanded, setCompactedExpanded] = useState(false);
+
+  const planSummary = useMemo(
+    () => storedPlan ?? extractPlanFromMessageContent(message.content),
+    [storedPlan, message.content],
+  );
+  const displayContent = useMemo(
+    () => stripPlanCommentFromContent(message.content),
+    [message.content],
+  );
+  const archivedTasks = useMemo(() => {
+    if (isCurrentStreaming) return undefined;
+    const runKey = savedRun?.id ?? message.runId ?? null;
+    return runKey ? completedTasksByRunId[runKey] : undefined;
+  }, [isCurrentStreaming, savedRun?.id, message.runId, completedTasksByRunId]);
 
   // 若后端历史 run 未内联返回 steps，自动按需补拉一次
   useEffect(() => {
@@ -142,8 +335,55 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
         });
   }, [isCurrentStreaming, savedFileChanges, resultVersion, versionFilesCache]);
 
-  // 系统恢复事件：渲染为居中克制的事件分隔线
+  // 系统消息：区分上下文压缩摘要胶囊与普通系统事件分隔线
   if (message.role === 'system') {
+    if (message.content.startsWith(COMPACT_SYSTEM_PREFIX)) {
+      const { headline, body } = parseCompactedSystemMessage(message.content);
+      return (
+        <div className="my-3 space-y-2 px-1">
+          <div className="flex items-center gap-3">
+            <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+            <button
+              type="button"
+              onClick={() => setCompactedExpanded((prev) => !prev)}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <Archive className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+              <span className="truncate">{headline}</span>
+              <span className="shrink-0 font-mono tabular-nums text-[10px] text-[var(--text-muted)]">
+                {formatClockTime(message.createdAt)}
+              </span>
+              {body &&
+                (compactedExpanded ? (
+                  <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                ))}
+            </button>
+            <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+          </div>
+
+          {compactedExpanded && body && (
+            <div className="mx-auto max-w-2xl overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-1.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                <span>滚动上下文记忆摘要（只读）</span>
+                <button
+                  type="button"
+                  onClick={() => setCompactedExpanded(false)}
+                  className="hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  收起
+                </button>
+              </div>
+              <div className="max-h-48 overflow-y-auto px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+                {body}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="my-3 flex items-center gap-3 px-1">
         <div className="h-px flex-1 bg-[var(--border-subtle)]" />
@@ -203,33 +443,40 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
   }
 
   const useAgentTimeline = isCurrentStreaming
-    ? liveRunMode === 'agent' || liveTraceSteps.length > 0
+    ? liveRunMode === 'agent' || liveRunMode === 'plan' || liveTraceSteps.length > 0
     : Boolean(
         savedRun &&
           ((savedRun.steps && savedRun.steps.length > 0) ||
-            (savedRun.mode === 'agent' &&
+            ((savedRun.mode === 'agent' || savedRun.mode === 'plan') &&
               (savedRun.stepCount > 0 || savedRun.activeSkills.length > 0))),
       );
 
   const showInlineApproval = Boolean(isCurrentStreaming && pendingApproval);
   const completedFilesInStream = streamingChangeItems.filter((i) => i.completed).length;
-  const hasTextOrFiles = Boolean(message.content) || streamingFileOrder.length > 0;
+  const hasTextOrFiles = Boolean(displayContent) || streamingFileOrder.length > 0 || Boolean(planSummary);
   const lastLiveStep = liveTraceSteps[liveTraceSteps.length - 1];
+  const isPlanStreaming = isCurrentStreaming && liveRunMode === 'plan';
   const statusLabel = showInlineApproval
     ? '等待审批确认'
     : streamingFileOrder.length > 0
       ? '正在编写代码'
-      : useAgentTimeline && lastLiveStep
-        ? lastLiveStep.kind === 'verify'
-          ? '构建预检中'
-          : lastLiveStep.kind === 'approval'
-            ? '等待审批确认'
-            : 'Agent 工具执行中'
-        : reasoningText
-          ? '深度思考中'
-          : useAgentTimeline
-            ? 'Agent 规划中'
-            : '分析需求中';
+      : isPlanStreaming
+        ? planSummary
+          ? '执行计划已就绪'
+          : lastLiveStep
+            ? '只读分析项目中'
+            : '规划方案中'
+        : useAgentTimeline && lastLiveStep
+          ? lastLiveStep.kind === 'verify'
+            ? '构建预检中'
+            : lastLiveStep.kind === 'approval'
+              ? '等待审批确认'
+              : 'Agent 工具执行中'
+          : reasoningText
+            ? '深度思考中'
+            : useAgentTimeline
+              ? 'Agent 规划中'
+              : '分析需求中';
 
   const handleSelectFile = (path: string, preferDiff = false) => {
     if (resultVersion) {
@@ -259,7 +506,9 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
     !isCurrentStreaming &&
     message.status === 'completed' &&
     !resultVersion &&
-    completedChangeItems.length === 0;
+    completedChangeItems.length === 0 &&
+    !planSummary &&
+    savedRun?.mode !== 'plan';
 
   const resolvedInputTokens = savedRun?.inputTokens || message.tokenUsage?.inputTokens || 0;
   const resolvedOutputTokens = savedRun?.outputTokens || message.tokenUsage?.outputTokens || 0;
@@ -414,6 +663,8 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
             isByok={resolvedIsByok}
             versionNumber={resultVersion?.versionNumber}
             isNoCodeCompleted={isNoCodeCompleted}
+            archivedTasks={archivedTasks}
+            runMode={isCurrentStreaming ? liveRunMode : savedRun?.mode}
             onSelectFile={handleSelectFile}
             onRetryGenerateCode={
               isNoCodeCompleted && !isGenerating ? handleRetryGenerateCode : undefined
@@ -449,7 +700,17 @@ export function ChatMessageItem({ message, versions }: ChatMessageItemProps) {
           />
         )}
 
-        {message.content && <MarkdownText content={message.content} />}
+        {displayContent && <MarkdownText content={displayContent} />}
+
+        {/* Plan 规划模式输出的结构化执行计划卡 */}
+        {planSummary && (
+          <ExecutionPlanCard
+            plan={planSummary}
+            disabled={isGenerating}
+            onExecute={() => void executeApprovedPlan(planSummary)}
+            onAdjust={() => requestFocusComposer()}
+          />
+        )}
 
         {/* 流式阶段：实时文件变更清单（图 2 风格） */}
         {isCurrentStreaming && streamingChangeItems.length > 0 && (

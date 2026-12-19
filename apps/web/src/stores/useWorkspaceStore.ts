@@ -2,8 +2,11 @@ import { create } from 'zustand';
 import type {
   ActiveRunSnapshot,
   AgentMode,
+  AgentPlanSummary,
+  AgentTaskItem,
   ApprovalDecision,
   BackendStack,
+  ContextCompactionStatus,
   CustomTemplateItem,
   FrontendStack,
   GenerateSSEEvent,
@@ -24,6 +27,7 @@ import type {
   TokenUsage,
   Version,
   VersionFile,
+  VisualInspectAnchor,
 } from '@snapbuild/shared';
 import { api, ApiClientError, streamGenerate, streamRunReconnect } from '../lib/api';
 import {
@@ -51,10 +55,263 @@ export type PendingApprovalState = Extract<
 >['data'];
 
 const AGENT_MODE_STORAGE_KEY = 'snapbuild-agent-mode';
+const AUTO_HEAL_STORAGE_KEY = 'snapbuild-auto-heal';
+const AUTO_HEALED_VERSIONS_STORAGE_KEY = 'snapbuild_auto_healed_versions_v1';
+const MAX_PERSISTED_AUTO_HEALED_VERSIONS = 100;
 const DISMISSED_ANNOUNCEMENT_KEY = 'snapbuild-dismissed-announcement';
 const MAX_SELECTED_SKILLS = 3;
+const MAX_INSPECT_ANCHORS = 3;
+const MAX_CONSOLE_LOGS = 100;
+const SNAPBUILD_PLAN_COMMENT_RE = /<!--\s*SNAPBUILD_PLAN_JSON:([\s\S]*?)-->/g;
 // 与后端 Agent 降级与协议兜底步骤名对齐，确保实时流与刷新回放渲染一致
 const FALLBACK_TOOL_NAMES = new Set(['fallback', 'fallback_fast', 'protocol_extract']);
+
+export interface SandboxConsoleEntry {
+  id: string;
+  level: 'log' | 'warn' | 'error';
+  args: string[];
+  timestamp: number;
+}
+
+export function extractPlanFromMessageContent(content: string): AgentPlanSummary | null {
+  if (!content || !content.includes('SNAPBUILD_PLAN_JSON:')) return null;
+  SNAPBUILD_PLAN_COMMENT_RE.lastIndex = 0;
+  let lastRaw: string | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = SNAPBUILD_PLAN_COMMENT_RE.exec(content)) !== null) {
+    if (match[1]) lastRaw = match[1].trim();
+  }
+  if (!lastRaw) return null;
+  try {
+    const parsed = JSON.parse(lastRaw) as Partial<AgentPlanSummary>;
+    if (parsed && typeof parsed.title === 'string' && typeof parsed.goal === 'string') {
+      return {
+        title: parsed.title,
+        goal: parsed.goal,
+        files: Array.isArray(parsed.files) ? parsed.files : [],
+        steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+        ...(Array.isArray(parsed.risks) && parsed.risks.length > 0 ? { risks: parsed.risks } : {}),
+      };
+    }
+  } catch {
+    // 忽略格式异常的计划注释
+  }
+  return null;
+}
+
+export function stripPlanCommentFromContent(content: string): string {
+  if (!content || !content.includes('SNAPBUILD_PLAN_JSON:')) return content;
+  return content.replace(/<!--\s*SNAPBUILD_PLAN_JSON:[\s\S]*?-->/g, '').trim();
+}
+
+function extractPlansByMessage(messages: Message[]): Record<string, AgentPlanSummary> {
+  const map: Record<string, AgentPlanSummary> = {};
+  for (const msg of messages) {
+    if (msg.role !== 'assistant' || !msg.content) continue;
+    const plan = extractPlanFromMessageContent(msg.content);
+    if (plan) {
+      map[msg.id] = plan;
+    }
+  }
+  return map;
+}
+
+function readInitialAutoHealEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const saved = window.localStorage.getItem(AUTO_HEAL_STORAGE_KEY);
+    if (saved === '0' || saved === 'false') return false;
+    if (saved === '1' || saved === 'true') return true;
+  } catch {
+    // ignore storage error
+  }
+  return true;
+}
+
+function persistAutoHealEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTO_HEAL_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore storage error
+  }
+}
+
+function readInitialAutoHealedVersionIds(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(AUTO_HEALED_VERSIONS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    const map: Record<string, boolean> = {};
+    if (Array.isArray(parsed)) {
+      const recent = parsed
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(-MAX_PERSISTED_AUTO_HEALED_VERSIONS);
+      for (const id of recent) {
+        map[id] = true;
+      }
+      return map;
+    }
+    if (parsed && typeof parsed === 'object') {
+      const keys = Object.keys(parsed as Record<string, unknown>)
+        .filter((key) => Boolean((parsed as Record<string, unknown>)[key]) && key.trim().length > 0)
+        .slice(-MAX_PERSISTED_AUTO_HEALED_VERSIONS);
+      for (const id of keys) {
+        map[id] = true;
+      }
+      return map;
+    }
+  } catch {
+    // ignore sessionStorage error
+  }
+  return {};
+}
+
+function persistAutoHealedVersionIds(idsMap: Record<string, boolean>): Record<string, boolean> {
+  // 仅保留最近 100 条已自愈版本记录，防止刷新后重复自愈且避免 sessionStorage 无限增长
+  const keys = Object.keys(idsMap).filter((key) => Boolean(idsMap[key]) && key.trim().length > 0);
+  const recentKeys = keys.slice(-MAX_PERSISTED_AUTO_HEALED_VERSIONS);
+  const nextMap: Record<string, boolean> = {};
+  for (const id of recentKeys) {
+    nextMap[id] = true;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(AUTO_HEALED_VERSIONS_STORAGE_KEY, JSON.stringify(recentKeys));
+    } catch {
+      // ignore sessionStorage error
+    }
+  }
+  return nextMap;
+}
+
+function collectEffectiveDraftPaths(
+  baseFiles: VersionFile[],
+  draftFiles: Record<string, string>,
+  draftDeletedPaths: string[],
+): Set<string> {
+  const deletedSet = new Set(draftDeletedPaths);
+  const effectivePaths = new Set<string>();
+  for (const f of baseFiles) {
+    if (!deletedSet.has(f.path)) {
+      effectivePaths.add(f.path);
+    }
+  }
+  for (const p of Object.keys(draftFiles)) {
+    if (!deletedSet.has(p)) {
+      effectivePaths.add(p);
+    }
+  }
+  return effectivePaths;
+}
+
+function findPathPrefixConflict(
+  cleanPath: string,
+  effectivePaths: Iterable<string>,
+): { conflictPath: string; relation: 'is_ancestor_of' | 'is_descendant_of' } | null {
+  for (const p of effectivePaths) {
+    if (p.startsWith(`${cleanPath}/`)) {
+      return { conflictPath: p, relation: 'is_ancestor_of' };
+    }
+    if (cleanPath.startsWith(`${p}/`)) {
+      return { conflictPath: p, relation: 'is_descendant_of' };
+    }
+  }
+  return null;
+}
+
+function hasUnsavedCodeDraftState(
+  draftFiles: Record<string, string>,
+  draftDeletedPaths: string[],
+): boolean {
+  return Object.keys(draftFiles).length > 0 || draftDeletedPaths.length > 0;
+}
+
+function confirmDiscardUnsavedDrafts(message: string): boolean {
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
+    return true;
+  }
+  return window.confirm(message);
+}
+
+function normalizeDraftPath(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\/{2,}/g, '/');
+  if (!cleaned || cleaned.length > 260) return null;
+  const parts = cleaned.split('/');
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+  return cleaned;
+}
+
+function sanitizeInspectAnchorsForApi(
+  anchors: VisualInspectAnchor[] | undefined,
+): VisualInspectAnchor[] | undefined {
+  if (!anchors || anchors.length === 0) return undefined;
+  const sanitized: VisualInspectAnchor[] = [];
+  const seen = new Set<string>();
+  for (const item of anchors) {
+    if (sanitized.length >= MAX_INSPECT_ANCHORS) break;
+    const id = (item.id || `anchor-${sanitized.length + 1}`).trim().slice(0, 64);
+    const tagName = (item.tagName || 'div').trim().slice(0, 32);
+    if (!id || !tagName || seen.has(id)) continue;
+    seen.add(id);
+    sanitized.push({
+      id,
+      tagName,
+      ...(item.sourceLoc !== undefined
+        ? { sourceLoc: item.sourceLoc ? item.sourceLoc.slice(0, 260) : null }
+        : {}),
+      ...(item.textPreview ? { textPreview: item.textPreview.slice(0, 160) } : {}),
+      ...(item.selectorHint ? { selectorHint: item.selectorHint.slice(0, 200) } : {}),
+      ...(item.classPreview ? { classPreview: item.classPreview.slice(0, 160) } : {}),
+    });
+  }
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
+function sanitizeMentionedFilesForApi(files: string[] | undefined): string[] | undefined {
+  if (!files || files.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of files) {
+    const clean = raw.trim().slice(0, 260);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 10) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function formatApprovedPlanText(plan: AgentPlanSummary): string {
+  const lines: string[] = [`计划标题：${plan.title}`, `改造目标：${plan.goal}`];
+  if (plan.files.length > 0) {
+    lines.push('涉及文件：');
+    for (const f of plan.files) {
+      const act = f.action === 'create' ? '新增' : f.action === 'delete' ? '删除' : '修改';
+      lines.push(`- [${act}] ${f.path}：${f.description}`);
+    }
+  }
+  if (plan.steps.length > 0) {
+    lines.push('实施步骤：');
+    plan.steps.forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${step}`);
+    });
+  }
+  if (plan.risks && plan.risks.length > 0) {
+    lines.push('风险与注意事项：');
+    for (const risk of plan.risks) {
+      lines.push(`- ${risk}`);
+    }
+  }
+  return lines.join('\n').slice(0, 3900);
+}
 
 function readDismissedAnnouncement(): string | null {
   if (typeof window === 'undefined') return null;
@@ -78,7 +335,7 @@ function readInitialAgentMode(): AgentMode {
   if (typeof window === 'undefined') return 'agent';
   try {
     const saved = window.localStorage.getItem(AGENT_MODE_STORAGE_KEY);
-    if (saved === 'agent' || saved === 'fast') return saved;
+    if (saved === 'agent' || saved === 'fast' || saved === 'plan') return saved;
   } catch {
     // ignore storage error
   }
@@ -109,12 +366,19 @@ export interface PreviewErrorState {
   versionId: string | null;
 }
 
-interface SendPromptOptions {
+export interface SendPromptOptions {
   baseVersionId?: string | null;
   ignoreDraftAttachments?: boolean;
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  approvedPlanText?: string;
+  modeOverride?: AgentMode;
+  confirmOverwriteDrafts?: boolean;
   errorContext?: {
     message: string;
     stack?: string;
+    consoleLogs?: string[];
+    autoHeal?: boolean;
   };
 }
 
@@ -220,6 +484,28 @@ interface WorkspaceState {
   previewError: PreviewErrorState | null;
   sandboxRestartKey: number;
 
+  // M4.2: 视觉点选、沙箱控制台与首渲自愈
+  inspectMode: boolean;
+  inspectAnchors: VisualInspectAnchor[];
+  hoveredInspectAnchor: VisualInspectAnchor | null;
+  focusComposerSignal: number;
+  consoleLogs: SandboxConsoleEntry[];
+  autoHealEnabled: boolean;
+  autoHealedVersionIds: Record<string, boolean>;
+  // 仅记录实时 SSE version_created 到达的 AI 版本客户端时间戳，避免客户端与服务端时钟偏移影响首渲自愈判断
+  freshAiVersionAtById: Record<string, number>;
+
+  // M4.2: 代码视图内存草稿（跨 Tab 持久）
+  draftFiles: Record<string, string>;
+  draftDeletedPaths: string[];
+
+  // M4.2: Plan 规划模式、实时任务清单与上下文压缩
+  liveTasks: AgentTaskItem[];
+  completedTasksByRunId: Record<string, AgentTaskItem[]>;
+  planByMessageId: Record<string, AgentPlanSummary>;
+  contextStatus: ContextCompactionStatus | null;
+  compactingContext: boolean;
+
   // Actions
   bootstrap: () => Promise<void>;
   resetWorkspaceForAuthChange: () => void;
@@ -297,6 +583,9 @@ interface WorkspaceState {
     backendStack: BackendStack;
     title?: string;
     ignoreDraftAttachments?: boolean;
+    inspectAnchors?: VisualInspectAnchor[];
+    mentionedFiles?: string[];
+    approvedPlanText?: string;
   }) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   updateCurrentSessionStack: (
@@ -315,9 +604,48 @@ interface WorkspaceState {
     files: Array<{ path: string; content: string }>,
     summary?: string,
   ) => Promise<boolean>;
-  fixPreviewError: () => Promise<void>;
+  fixPreviewError: (overrideError?: {
+    message: string;
+    stack?: string;
+    consoleLogs?: string[];
+    autoHeal?: boolean;
+  }) => Promise<void>;
   rollbackToPreviousVersion: () => Promise<void>;
   applyProviderUpdate: (provider: ProviderSettingsItem, activeProviderId: string) => void;
+
+  // M4.2 Actions: 视觉点选、Console、自愈、内存草稿、单文件撤回、Plan 与上下文压缩
+  setInspectMode: (enabled: boolean) => void;
+  toggleInspectMode: () => void;
+  addInspectAnchor: (anchor: VisualInspectAnchor) => void;
+  removeInspectAnchor: (id: string) => void;
+  clearInspectAnchors: () => void;
+  setHoveredInspectAnchor: (anchor: VisualInspectAnchor | null) => void;
+  requestFocusComposer: () => void;
+
+  appendConsoleLog: (entry: {
+    id?: string;
+    level: 'log' | 'warn' | 'error';
+    args: string[];
+    timestamp?: number;
+  }) => void;
+  clearConsoleLogs: () => void;
+  setAutoHealEnabled: (enabled: boolean) => void;
+  markVersionAutoHealed: (versionId: string) => void;
+
+  setDraftFile: (path: string, content: string) => void;
+  createDraftFile: (path: string, initialContent?: string) => boolean;
+  renameDraftFile: (oldPath: string, newPath: string) => boolean;
+  deleteDraftFile: (path: string) => void;
+  discardDraftFiles: () => void;
+  commitDraftFiles: (verifyBuild?: boolean) => Promise<boolean>;
+
+  revertSingleFileFromVersion: (
+    path: string,
+    baselineContent: string | undefined,
+  ) => Promise<boolean>;
+
+  compactCurrentSession: () => Promise<void>;
+  executeApprovedPlan: (plan: AgentPlanSummary) => Promise<void>;
 }
 
 function countLines(content: string): number {
@@ -561,6 +889,7 @@ function createRunStreamProcessor(params: {
   let createdVersionId: string | null = null;
   let receivedTerminalEvent = false;
   let receivedRunStarted = false;
+  let sawContextCompacted = false;
 
   const isStillActiveRun = () =>
     !abortController.signal.aborted &&
@@ -587,6 +916,7 @@ function createRunStreamProcessor(params: {
     if (
       steps.length === 0 &&
       runMeta.mode !== 'agent' &&
+      runMeta.mode !== 'plan' &&
       runMeta.activeSkills.length === 0 &&
       !hasMetrics
     ) {
@@ -651,11 +981,17 @@ function createRunStreamProcessor(params: {
             nextRunsMap[nextId] = { ...nextRunsMap[assistantMsgId], messageId: nextId };
             delete nextRunsMap[assistantMsgId];
           }
+          const nextPlansMap = { ...state.planByMessageId };
+          if (nextId !== assistantMsgId && nextPlansMap[assistantMsgId]) {
+            nextPlansMap[nextId] = nextPlansMap[assistantMsgId];
+            delete nextPlansMap[assistantMsgId];
+          }
           const resolvedRunId = evt.data.runId ?? state.activeRunId ?? state.liveRunId;
           return {
             streamingMessageId: nextId,
             reasoningByMessage: nextReasoningMap,
             runsByMessageId: nextRunsMap,
+            planByMessageId: nextPlansMap,
             liveRunId: resolvedRunId,
             activeRunId: resolvedRunId,
             liveRunMode: evt.data.mode ?? state.liveRunMode,
@@ -1153,11 +1489,21 @@ function createRunStreamProcessor(params: {
               ...state.versionFilesCache,
               [version.id]: files,
             },
+            ...(version.source === 'ai'
+              ? {
+                  freshAiVersionAtById: {
+                    ...state.freshAiVersionAtById,
+                    [version.id]: Date.now(),
+                  },
+                }
+              : {}),
             fileChangesByMessage: {
               ...state.fileChangesByMessage,
               [assistantMsgId]: changeSummaries,
             },
             selectedFilePath: pickInitialFilePath(files, version.entryFile),
+            draftFiles: {},
+            draftDeletedPaths: [],
             previewError: null,
             messages: state.messages.map((m) =>
               m.id === assistantMsgId ? { ...m, resultVersionId: version.id } : m,
@@ -1170,6 +1516,53 @@ function createRunStreamProcessor(params: {
               : state.sessions,
           };
         });
+        break;
+      }
+      case 'plan_ready': {
+        const { runId, plan } = evt.data;
+        if (runId) runMeta.runId = runId;
+        set((state) => ({
+          liveRunId: runId || state.liveRunId,
+          activeRunId: runId || state.activeRunId,
+          planByMessageId: {
+            ...state.planByMessageId,
+            [assistantMsgId]: plan,
+          },
+        }));
+        break;
+      }
+      case 'task_list_update': {
+        const { runId, tasks } = evt.data;
+        if (runId) runMeta.runId = runId;
+        set((state) => ({
+          liveRunId: runId || state.liveRunId,
+          activeRunId: runId || state.activeRunId,
+          liveTasks: Array.isArray(tasks) ? tasks : [],
+        }));
+        break;
+      }
+      case 'context_compacted': {
+        sawContextCompacted = true;
+        const { compactedCount, summaryPreview, usagePercentBefore, usagePercentAfter } = evt.data;
+        set((state) => {
+          const prev = state.contextStatus;
+          const budget = prev?.contextBudgetTokens ?? 100_000;
+          return {
+            contextStatus: {
+              hasSummary: Boolean(summaryPreview || prev?.summaryText),
+              summaryText: summaryPreview || prev?.summaryText || null,
+              compactedMessageCount: compactedCount,
+              estimatedTokens: Math.round((budget * usagePercentAfter) / 100),
+              contextBudgetTokens: budget,
+              usagePercent: usagePercentAfter,
+              updatedAt: Date.now(),
+            },
+          };
+        });
+        toast.info(
+          '已自动压缩长对话上下文',
+          `已归档 ${compactedCount} 条早期消息（上下文占比 ${usagePercentBefore}% → ${usagePercentAfter}%）`,
+        );
         break;
       }
       case 'done': {
@@ -1215,6 +1608,15 @@ function createRunStreamProcessor(params: {
 
         set((state) => {
           const finalizedRun = buildFinalizedRun(state, 'completed', finalVersionId);
+          const resolvedRunId =
+            evt.data.runId ?? finalizedRun?.id ?? state.activeRunId ?? state.liveRunId ?? runMeta.runId;
+          const nextCompletedTasks =
+            state.liveTasks.length > 0 && resolvedRunId
+              ? {
+                  ...state.completedTasksByRunId,
+                  [resolvedRunId]: [...state.liveTasks],
+                }
+              : state.completedTasksByRunId;
           return {
             isGenerating: false,
             abortController: null,
@@ -1225,6 +1627,8 @@ function createRunStreamProcessor(params: {
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveTasks: [],
+            completedTasksByRunId: nextCompletedTasks,
             liveRunId: null,
             activeRunId: null,
             lastRunDurationMs: resolvedDurationMs,
@@ -1247,6 +1651,30 @@ function createRunStreamProcessor(params: {
             ),
           };
         });
+
+        // 静默同步最新上下文占比（以及本轮触发自动压缩时落库的系统分隔消息）
+        const shouldSyncCompactMessages = sawContextCompacted;
+        void api
+          .getSessionDetail(sessionId)
+          .then((detail) => {
+            if (get().currentSession?.id !== sessionId || get().isGenerating) return;
+            set((state) => {
+              const patch: Partial<WorkspaceState> = {
+                contextStatus: detail.contextStatus ?? state.contextStatus,
+              };
+              if (shouldSyncCompactMessages) {
+                patch.messages = detail.messages;
+                patch.planByMessageId = {
+                  ...extractPlansByMessage(detail.messages),
+                  ...state.planByMessageId,
+                };
+              }
+              return patch;
+            });
+          })
+          .catch(() => {
+            // 静默忽略非关键上下文状态同步失败
+          });
 
         // 生成结束后同步刷新登录用户额度或游客剩余试玩次数
         const authState = useAuthStore.getState();
@@ -1278,6 +1706,7 @@ function createRunStreamProcessor(params: {
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveTasks: [],
             liveRunId: null,
             activeRunId: null,
             pendingApproval: null,
@@ -1423,6 +1852,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   previewError: null,
   sandboxRestartKey: 0,
 
+  inspectMode: false,
+  inspectAnchors: [],
+  hoveredInspectAnchor: null,
+  focusComposerSignal: 0,
+  consoleLogs: [],
+  autoHealEnabled: readInitialAutoHealEnabled(),
+  autoHealedVersionIds: readInitialAutoHealedVersionIds(),
+  freshAiVersionAtById: {},
+
+  draftFiles: {},
+  draftDeletedPaths: [],
+
+  liveTasks: [],
+  completedTasksByRunId: {},
+  planByMessageId: {},
+  contextStatus: null,
+  compactingContext: false,
+
   bootstrap: async () => {
     const authState = useAuthStore.getState();
     const isGuestRestricted =
@@ -1519,6 +1966,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       streamingFileOrder: [],
       streamingActiveFilePath: null,
       streamingBaseVersionId: null,
+      inspectMode: false,
+      inspectAnchors: [],
+      hoveredInspectAnchor: null,
+      consoleLogs: [],
+      freshAiVersionAtById: {},
+      draftFiles: {},
+      draftDeletedPaths: [],
+      liveTasks: [],
+      completedTasksByRunId: {},
+      planByMessageId: {},
+      contextStatus: null,
+      compactingContext: false,
     });
   },
 
@@ -1543,6 +2002,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveTasks: [],
       liveRunId: null,
       activeRunId: null,
       pendingApproval: null,
@@ -2117,6 +2577,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       sharePopoverOpen: false,
       draftAttachments: [],
       attachmentNotice: null,
+      inspectMode: false,
+      inspectAnchors: [],
+      hoveredInspectAnchor: null,
+      consoleLogs: [],
+      freshAiVersionAtById: {},
+      draftFiles: {},
+      draftDeletedPaths: [],
+      liveTasks: [],
+      completedTasksByRunId: {},
+      planByMessageId: {},
+      contextStatus: null,
+      compactingContext: false,
     });
   },
 
@@ -2140,6 +2612,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: [],
+      liveTasks: [],
+      completedTasksByRunId: {},
+      planByMessageId: {},
+      contextStatus: null,
+      compactingContext: false,
+      draftFiles: {},
+      draftDeletedPaths: [],
+      inspectMode: false,
+      inspectAnchors: [],
+      hoveredInspectAnchor: null,
+      consoleLogs: [],
+      freshAiVersionAtById: {},
       liveRunId: null,
       activeRunId: null,
       pendingApproval: null,
@@ -2160,6 +2644,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
 
       const runsMap = indexRunsByMessage(detail.runs, detail.messages);
+      const plansMap = extractPlansByMessage(detail.messages);
 
       syncSessionUrl(detail.session.id);
       set({
@@ -2170,6 +2655,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         viewingVersionId: activeId,
         versionFilesCache: nextCache,
         runsByMessageId: runsMap,
+        planByMessageId: plansMap,
+        contextStatus: detail.contextStatus ?? null,
         selectedFilePath: pickInitialFilePath(
           detail.activeVersionFiles ?? [],
           activeVersion?.entryFile,
@@ -2276,6 +2763,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveTasks: [],
         liveRunId: snapshot.runId,
         activeRunId: snapshot.runId,
         liveRunMode: snapshot.mode,
@@ -2326,6 +2814,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveTasks: [],
           liveRunId: null,
           activeRunId: null,
           pendingApproval: null,
@@ -2347,6 +2836,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             viewingVersionId: activeId,
             versionFilesCache: nextCache,
             runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+            planByMessageId: extractPlansByMessage(refreshed.messages),
+            contextStatus: refreshed.contextStatus ?? null,
           });
         }
       }
@@ -2367,6 +2858,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveTasks: [],
           liveRunId: null,
           activeRunId: null,
           pendingApproval: null,
@@ -2394,6 +2886,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveTasks: [],
         liveRunId: null,
         activeRunId: null,
         pendingApproval: null,
@@ -2417,6 +2910,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             viewingVersionId: activeId,
             versionFilesCache: nextCache,
             runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+            planByMessageId: extractPlansByMessage(refreshed.messages),
+            contextStatus: refreshed.contextStatus ?? null,
           });
         })
         .catch(() => {});
@@ -2429,6 +2924,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     backendStack,
     title,
     ignoreDraftAttachments,
+    inspectAnchors,
+    mentionedFiles,
+    approvedPlanText,
   }) => {
     const trimmed = prompt.trim();
     const hasDraftAttachments = !ignoreDraftAttachments && get().draftAttachments.length > 0;
@@ -2477,11 +2975,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         submittingApprovalId: null,
         sessionShares: [],
         sharePopoverOpen: false,
+        inspectMode: false,
+        inspectAnchors: [],
+        hoveredInspectAnchor: null,
+        consoleLogs: [],
+        freshAiVersionAtById: {},
+        draftFiles: {},
+        draftDeletedPaths: [],
+        liveTasks: [],
+        completedTasksByRunId: {},
+        planByMessageId: {},
+        contextStatus: null,
+        compactingContext: false,
         sidebarOpen:
           typeof window !== 'undefined' && window.innerWidth < 1180 ? false : state.sidebarOpen,
       }));
 
-      await get().sendPrompt(trimmed, { ignoreDraftAttachments });
+      await get().sendPrompt(trimmed, {
+        ignoreDraftAttachments,
+        ...(inspectAnchors ? { inspectAnchors } : {}),
+        ...(mentionedFiles ? { mentionedFiles } : {}),
+        ...(approvedPlanText ? { approvedPlanText } : {}),
+      });
     } catch (err) {
       if (isAuthBlockingError(err)) {
         if (
@@ -2589,9 +3104,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const targetVersion = get().versions.find((v) => v.id === versionId);
     const cached = get().versionFilesCache[versionId];
 
+    const isSwitchingVersion = get().viewingVersionId !== versionId;
+
     set((state) => ({
       viewingVersionId: versionId,
       previewError: null,
+      ...(isSwitchingVersion
+        ? {
+            draftFiles: {},
+            draftDeletedPaths: [],
+            consoleLogs: [],
+            inspectAnchors: [],
+            hoveredInspectAnchor: null,
+          }
+        : {}),
       selectedFilePath: cached
         ? pickInitialFilePath(cached, targetVersion?.entryFile, state.selectedFilePath)
         : state.selectedFilePath,
@@ -2664,6 +3190,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           sessions: nextSessions,
           restoreTargetVersionId: null,
           previewError: null,
+          draftFiles: {},
+          draftDeletedPaths: [],
+          consoleLogs: [],
+          inspectAnchors: [],
+          hoveredInspectAnchor: null,
         };
       });
 
@@ -2682,6 +3213,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const attachedDrafts = options?.ignoreDraftAttachments ? [] : [...get().draftAttachments];
     if ((!trimmed && attachedDrafts.length === 0) || !current || get().isGenerating) return;
 
+    const isAutoHeal = Boolean(options?.errorContext?.autoHeal);
+    const { draftFiles, draftDeletedPaths } = get();
+    if (hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths)) {
+      if (isAutoHeal) {
+        return;
+      }
+      if (!options?.confirmOverwriteDrafts) {
+        const confirmed = confirmDiscardUnsavedDrafts(
+          '代码视图中还有未保存的本地草稿，直接发起 AI 生成将基于已保存版本执行并可能覆盖未保存改动，确定继续吗？',
+        );
+        if (!confirmed) {
+          toast.info('已保留本地草稿', '你可以先在代码视图点击「保存为新版本」后再继续生成');
+          return;
+        }
+      }
+    }
+
     const attachmentIds = attachedDrafts.map((a) => a.id);
 
     const baseVersionId =
@@ -2689,12 +3237,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ? options.baseVersionId
         : (get().viewingVersionId ?? get().activeVersionId);
 
-    const requestMode = get().agentMode;
+    const requestMode: AgentMode = options?.modeOverride ?? get().agentMode;
     const pinnedSkills = [...get().selectedSkillSlugs];
     const shouldClearTurnSkills = get().skillPinScope === 'turn' && pinnedSkills.length > 0;
     const hasExplicitMcpFilter =
       get().mcpSelectionCustomized || get().selectedMcpSlugs.length > 0;
     const enabledMcpSlugs = hasExplicitMcpFilter ? [...get().selectedMcpSlugs] : undefined;
+
+    const consumedStoreAnchors =
+      options?.inspectAnchors === undefined && !options?.ignoreDraftAttachments
+        ? [...get().inspectAnchors]
+        : [];
+    const rawAnchors =
+      options?.inspectAnchors !== undefined ? options.inspectAnchors : consumedStoreAnchors;
+    const sanitizedAnchors = sanitizeInspectAnchorsForApi(rawAnchors);
+    const sanitizedMentionedFiles = sanitizeMentionedFilesForApi(options?.mentionedFiles);
+    const sanitizedApprovedPlanText = options?.approvedPlanText?.trim()
+      ? options.approvedPlanText.trim().slice(0, 4000)
+      : undefined;
 
     const now = Date.now();
     const tempUserId = `temp-user-${now}`;
@@ -2755,12 +3315,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       liveStepIndex: 0,
       liveMaxSteps: 0,
       liveActiveSkills: pinnedSkills,
+      liveTasks: [],
       liveRunId: null,
       activeRunId: null,
       liveRunMode: requestMode,
       pendingApproval: null,
       submittingApprovalId: null,
       selectedSkillSlugs: shouldClearTurnSkills ? [] : state.selectedSkillSlugs,
+      ...(consumedStoreAnchors.length > 0
+        ? { inspectAnchors: [], hoveredInspectAnchor: null, inspectMode: false }
+        : {}),
       ...(options?.ignoreDraftAttachments
         ? {}
         : { draftAttachments: [], attachmentNotice: null }),
@@ -2819,6 +3383,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ...(pinnedSkills.length > 0 ? { skillSlugs: pinnedSkills } : {}),
           ...(enabledMcpSlugs !== undefined ? { enabledMcpSlugs } : {}),
           ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+          ...(sanitizedAnchors ? { inspectAnchors: sanitizedAnchors } : {}),
+          ...(sanitizedMentionedFiles ? { mentionedFiles: sanitizedMentionedFiles } : {}),
+          ...(sanitizedApprovedPlanText ? { approvedPlanText: sanitizedApprovedPlanText } : {}),
           errorContext: options?.errorContext,
         },
         processor.handleEvent,
@@ -2832,6 +3399,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!processor.hasReceivedTerminal() && processor.isStillActiveRun()) {
         set((state) => {
           const finalizedRun = processor.buildFinalizedRun(state, 'completed', createdVerId);
+          const resolvedRunId =
+            finalizedRun?.id ?? state.activeRunId ?? state.liveRunId ?? runMeta.runId;
+          const nextCompletedTasks =
+            state.liveTasks.length > 0 && resolvedRunId
+              ? {
+                  ...state.completedTasksByRunId,
+                  [resolvedRunId]: [...state.liveTasks],
+                }
+              : state.completedTasksByRunId;
           return {
             isGenerating: false,
             abortController: null,
@@ -2842,6 +3418,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveTasks: [],
+            completedTasksByRunId: nextCompletedTasks,
             liveRunId: null,
             activeRunId: null,
             pendingApproval: null,
@@ -2911,6 +3489,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               liveStepIndex: 0,
               liveMaxSteps: 0,
               liveActiveSkills: [],
+              liveTasks: [],
               liveRunId: null,
               activeRunId: null,
               pendingApproval: null,
@@ -2946,6 +3525,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
                 ...state.draftAttachments,
               ]
             : state.draftAttachments;
+          const nextInspectAnchors =
+            !receivedRunStarted && consumedStoreAnchors.length > 0 && state.inspectAnchors.length === 0
+              ? consumedStoreAnchors
+              : state.inspectAnchors;
 
           // 未落库的乐观消息直接移除；若服务端已进入 run_started 落库，则收敛终态避免气泡永久停留在生成中
           const nextMessages = receivedRunStarted
@@ -2974,11 +3557,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             liveStepIndex: 0,
             liveMaxSteps: 0,
             liveActiveSkills: [],
+            liveTasks: [],
             liveRunId: null,
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
             draftAttachments: nextDraftAttachments,
+            inspectAnchors: nextInspectAnchors,
             selectedSkillSlugs:
               !receivedRunStarted && shouldClearTurnSkills && state.selectedSkillSlugs.length === 0
                 ? pinnedSkills
@@ -3034,6 +3619,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               ...state.draftAttachments,
             ]
           : state.draftAttachments;
+        const nextInspectAnchors =
+          !processor.hasReceivedRunStarted() &&
+          consumedStoreAnchors.length > 0 &&
+          state.inspectAnchors.length === 0
+            ? consumedStoreAnchors
+            : state.inspectAnchors;
         return {
           isGenerating: false,
           abortController: null,
@@ -3044,11 +3635,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           liveStepIndex: 0,
           liveMaxSteps: 0,
           liveActiveSkills: [],
+          liveTasks: [],
           liveRunId: null,
           activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
           draftAttachments: nextDraftAttachments,
+          inspectAnchors: nextInspectAnchors,
           runsByMessageId: finalizedRun
             ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
             : state.runsByMessageId,
@@ -3098,7 +3691,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (
         streamingMessageId &&
         currentSession &&
-        (liveTraceSteps.length > 0 || liveRunMode === 'agent')
+        (liveTraceSteps.length > 0 || liveRunMode === 'agent' || liveRunMode === 'plan')
       ) {
         const now = Date.now();
         const started = streamingStartedAt ?? now;
@@ -3137,6 +3730,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         liveStepIndex: 0,
         liveMaxSteps: 0,
         liveActiveSkills: [],
+        liveTasks: [],
         liveRunId: null,
         activeRunId: null,
         pendingApproval: null,
@@ -3182,12 +3776,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         if (state.currentSession?.id !== currentSession.id) {
           return { versionFilesCache: nextCache, sessions: nextSessions };
         }
+        const nextMessages =
+          res.systemMessage && !state.messages.some((m) => m.id === res.systemMessage!.id)
+            ? [...state.messages, res.systemMessage]
+            : state.messages;
         return {
           currentSession: res.session,
           versions: upsertVersion(state.versions, res.version),
+          messages: nextMessages,
           activeVersionId: res.version.id,
           viewingVersionId: res.version.id,
           versionFilesCache: nextCache,
+          draftFiles: {},
+          draftDeletedPaths: [],
           selectedFilePath: pickInitialFilePath(
             res.files,
             res.version.entryFile,
@@ -3208,21 +3809,77 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  fixPreviewError: async () => {
-    const { previewError, isGenerating } = get();
-    if (!previewError || isGenerating) return;
+  fixPreviewError: async (overrideError) => {
+    const {
+      previewError,
+      isGenerating,
+      viewingVersionId,
+      activeVersionId,
+      consoleLogs,
+      agentMode,
+      draftFiles,
+      draftDeletedPaths,
+    } = get();
+    if (isGenerating) return;
+    if (!overrideError && !previewError) return;
 
-    const phaseLabel = previewError.phase === 'compile' ? '编译' : '运行时';
-    const safeMsg = (previewError.message || '未知预览异常').slice(0, 3800);
-    const safeStack = previewError.stack ? previewError.stack.slice(0, 7800) : undefined;
-    const prompt = `请修复当前预览的${phaseLabel}报错，保持原有页面功能与风格不变。\n报错摘要：${safeMsg}`;
+    const hasUnsavedDrafts = hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths);
+    if (hasUnsavedDrafts) {
+      if (overrideError?.autoHeal) {
+        // 首渲自愈不在存在未保存本地草稿时自动介入，防止覆盖用户手改代码
+        return;
+      }
+      const confirmed = confirmDiscardUnsavedDrafts(
+        '当前代码视图存在未保存的手改草稿，AI 修复将基于已保存版本执行并在生成新版本后覆盖这些未保存改动（建议先保存草稿再修复）。确定仍要继续吗？',
+      );
+      if (!confirmed) {
+        toast.info('已保留本地草稿', '请先点击「保存为新版本」，再交由 AI 针对最新改动修复');
+        return;
+      }
+    }
+
+    const targetVersionId = previewError?.versionId ?? viewingVersionId ?? activeVersionId ?? null;
+    if (overrideError?.autoHeal && targetVersionId) {
+      get().markVersionAutoHealed(targetVersionId);
+    }
+
+    const rawMsg = overrideError?.message || previewError?.message || '未知预览异常';
+    const safeMsg = rawMsg.slice(0, 3800);
+    const rawStack = overrideError ? overrideError.stack : previewError?.stack;
+    const safeStack = rawStack ? rawStack.slice(0, 7800) : undefined;
+
+    const rawConsoleLogs =
+      overrideError?.consoleLogs && overrideError.consoleLogs.length > 0
+        ? overrideError.consoleLogs
+        : consoleLogs
+            .filter((l) => l.level === 'error' || l.level === 'warn')
+            .slice(-12)
+            .map((l) => `[${l.level.toUpperCase()}] ${l.args.join(' ')}`);
+    const safeConsoleLogs = rawConsoleLogs
+      .map((line) => line.trim().slice(0, 390))
+      .filter(Boolean)
+      .slice(-20);
+
+    const phaseLabel = previewError?.phase === 'compile' ? '编译' : '运行时';
+    const prompt = overrideError?.autoHeal
+      ? `检测到新版本首渲发生运行时异常，请自动诊断并修复报错，保持原有页面功能与风格不变。\n报错摘要：${safeMsg}`
+      : overrideError
+        ? `请修复当前预览的控制台与运行时报错，保持原有页面功能与风格不变。\n报错摘要：${safeMsg}`
+        : `请修复当前预览的${phaseLabel}报错，保持原有页面功能与风格不变。\n报错摘要：${safeMsg}`;
+
+    // 规划模式下触发修复报错时强制按构建模式执行，确保真正改码落库
+    const modeOverride: AgentMode | undefined = agentMode === 'plan' ? 'agent' : undefined;
 
     await get().sendPrompt(prompt, {
-      baseVersionId: previewError.versionId ?? undefined,
+      baseVersionId: targetVersionId ?? undefined,
       ignoreDraftAttachments: true,
+      ...(hasUnsavedDrafts ? { confirmOverwriteDrafts: true } : {}),
+      ...(modeOverride ? { modeOverride } : {}),
       errorContext: {
         message: safeMsg,
         ...(safeStack ? { stack: safeStack } : {}),
+        ...(safeConsoleLogs.length > 0 ? { consoleLogs: safeConsoleLogs } : {}),
+        ...(overrideError?.autoHeal ? { autoHeal: true } : {}),
       },
     });
   },
@@ -3249,5 +3906,599 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           : { ...item, isActive: item.meta.id === activeProviderId },
       ),
     }));
+  },
+
+  // M4.2: 视觉点选
+  setInspectMode: (enabled) =>
+    set((state) => ({
+      inspectMode: enabled,
+      hoveredInspectAnchor: enabled ? state.hoveredInspectAnchor : null,
+    })),
+
+  toggleInspectMode: () =>
+    set((state) => ({
+      inspectMode: !state.inspectMode,
+      hoveredInspectAnchor: !state.inspectMode ? state.hoveredInspectAnchor : null,
+    })),
+
+  addInspectAnchor: (anchor) => {
+    const cleanId = (anchor.id || `anchor-${Date.now()}`).trim().slice(0, 64);
+    const normalized: VisualInspectAnchor = {
+      ...anchor,
+      id: cleanId,
+      tagName: (anchor.tagName || 'div').trim().slice(0, 32),
+    };
+    const existing = get().inspectAnchors;
+    const dupIdx = existing.findIndex(
+      (item) =>
+        item.id === normalized.id ||
+        (Boolean(normalized.sourceLoc) && item.sourceLoc === normalized.sourceLoc) ||
+        (!normalized.sourceLoc &&
+          Boolean(normalized.selectorHint) &&
+          item.selectorHint === normalized.selectorHint &&
+          item.tagName === normalized.tagName),
+    );
+    if (dupIdx !== -1) {
+      const next = [...existing];
+      next[dupIdx] = normalized;
+      set({ inspectAnchors: next });
+      return;
+    }
+    if (existing.length >= MAX_INSPECT_ANCHORS) {
+      toast.warning(`单次最多定位 ${MAX_INSPECT_ANCHORS} 个页面元素，请先移除已有锚点`);
+      return;
+    }
+    set({ inspectAnchors: [...existing, normalized] });
+  },
+
+  removeInspectAnchor: (id) =>
+    set((state) => ({
+      inspectAnchors: state.inspectAnchors.filter((item) => item.id !== id),
+      hoveredInspectAnchor:
+        state.hoveredInspectAnchor?.id === id ? null : state.hoveredInspectAnchor,
+    })),
+
+  clearInspectAnchors: () => set({ inspectAnchors: [], hoveredInspectAnchor: null }),
+
+  setHoveredInspectAnchor: (anchor) => set({ hoveredInspectAnchor: anchor }),
+
+  requestFocusComposer: () =>
+    set((state) => ({ focusComposerSignal: state.focusComposerSignal + 1 })),
+
+  // M4.2: 沙箱 Console 与首渲自愈
+  appendConsoleLog: (entry) => {
+    const item: SandboxConsoleEntry = {
+      id: entry.id || `log-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      level: entry.level,
+      args: Array.isArray(entry.args) ? entry.args.map((a) => String(a)) : [String(entry.args)],
+      timestamp: typeof entry.timestamp === 'number' ? entry.timestamp : Date.now(),
+    };
+    set((state) => {
+      const next = [...state.consoleLogs, item];
+      return {
+        consoleLogs: next.length > MAX_CONSOLE_LOGS ? next.slice(-MAX_CONSOLE_LOGS) : next,
+      };
+    });
+  },
+
+  clearConsoleLogs: () => set({ consoleLogs: [] }),
+
+  setAutoHealEnabled: (enabled) => {
+    persistAutoHealEnabled(enabled);
+    set({ autoHealEnabled: enabled });
+  },
+
+  markVersionAutoHealed: (versionId) => {
+    if (!versionId) return;
+    set((state) => {
+      const merged: Record<string, boolean> = { ...state.autoHealedVersionIds };
+      // 若已存在则先删后插，确保该条目位于最近 100 条末尾
+      delete merged[versionId];
+      merged[versionId] = true;
+      return {
+        autoHealedVersionIds: persistAutoHealedVersionIds(merged),
+      };
+    });
+  },
+
+  // M4.2: 跨 Tab 持久内存草稿与文件增删改名
+  setDraftFile: (path, content) => {
+    const cleanPath = normalizeDraftPath(path);
+    if (!cleanPath) return;
+    const { viewingVersionId, versionFilesCache } = get();
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const baseFile = baseFiles.find((f) => f.path === cleanPath);
+
+    set((state) => {
+      const nextDrafts = { ...state.draftFiles };
+      const nextDeleted = state.draftDeletedPaths.filter((p) => p !== cleanPath);
+      if (baseFile && baseFile.content === content) {
+        delete nextDrafts[cleanPath];
+      } else {
+        nextDrafts[cleanPath] = content;
+      }
+      return {
+        draftFiles: nextDrafts,
+        draftDeletedPaths: nextDeleted,
+      };
+    });
+  },
+
+  createDraftFile: (path, initialContent = '') => {
+    const cleanPath = normalizeDraftPath(path);
+    if (!cleanPath) {
+      toast.error('文件路径不合法', '请使用相对路径（如 src/components/Card.tsx），不可包含 ..');
+      return false;
+    }
+
+    const { viewingVersionId, versionFilesCache, draftFiles, draftDeletedPaths } = get();
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const effectivePaths = collectEffectiveDraftPaths(baseFiles, draftFiles, draftDeletedPaths);
+
+    if (effectivePaths.has(cleanPath)) {
+      toast.warning(`文件 ${cleanPath} 已存在`);
+      set({ selectedFilePath: cleanPath });
+      return false;
+    }
+
+    const conflict = findPathPrefixConflict(cleanPath, effectivePaths);
+    if (conflict) {
+      toast.warning(
+        '文件路径冲突，无法创建',
+        conflict.relation === 'is_ancestor_of'
+          ? `「${cleanPath}」与已有目录冲突（包含 ${conflict.conflictPath}），请更换文件名或路径`
+          : `父路径「${conflict.conflictPath}」已是文件而非目录，请更换路径`,
+      );
+      return false;
+    }
+
+    set((state) => ({
+      draftFiles: {
+        ...state.draftFiles,
+        [cleanPath]: initialContent,
+      },
+      draftDeletedPaths: state.draftDeletedPaths.filter((p) => p !== cleanPath),
+      selectedFilePath: cleanPath,
+    }));
+    return true;
+  },
+
+  renameDraftFile: (oldPath, newPath) => {
+    const cleanOld = normalizeDraftPath(oldPath);
+    const cleanNew = normalizeDraftPath(newPath);
+    if (!cleanOld || !cleanNew) {
+      toast.error('文件路径不合法', '请使用相对路径，不可包含 ..');
+      return false;
+    }
+    if (cleanOld === cleanNew) return true;
+
+    const { viewingVersionId, versionFilesCache, draftFiles, draftDeletedPaths } = get();
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const baseMap = new Map(baseFiles.map((f) => [f.path, f.content]));
+    const effectivePaths = collectEffectiveDraftPaths(baseFiles, draftFiles, draftDeletedPaths);
+
+    if (!effectivePaths.has(cleanOld)) return false;
+
+    if (effectivePaths.has(cleanNew)) {
+      toast.warning(`目标路径 ${cleanNew} 已存在`);
+      return false;
+    }
+
+    const conflict = findPathPrefixConflict(cleanNew, effectivePaths);
+    if (conflict) {
+      toast.warning(
+        '目标路径冲突，无法重命名',
+        conflict.relation === 'is_ancestor_of'
+          ? `「${cleanNew}」与已有目录冲突（包含 ${conflict.conflictPath}），请更换路径`
+          : `父路径「${conflict.conflictPath}」已是文件而非目录，请更换路径`,
+      );
+      return false;
+    }
+
+    const currentContent = cleanOld in draftFiles ? draftFiles[cleanOld] : baseMap.get(cleanOld);
+    if (currentContent === undefined) return false;
+
+    set((state) => {
+      const nextDrafts = { ...state.draftFiles };
+      delete nextDrafts[cleanOld];
+
+      let nextDeleted = state.draftDeletedPaths.filter((p) => p !== cleanNew);
+      if (baseMap.has(cleanOld) && !nextDeleted.includes(cleanOld)) {
+        nextDeleted = [...nextDeleted, cleanOld];
+      }
+
+      if (baseMap.get(cleanNew) === currentContent) {
+        delete nextDrafts[cleanNew];
+      } else {
+        nextDrafts[cleanNew] = currentContent;
+      }
+
+      return {
+        draftFiles: nextDrafts,
+        draftDeletedPaths: nextDeleted,
+        selectedFilePath:
+          state.selectedFilePath === cleanOld ? cleanNew : state.selectedFilePath,
+      };
+    });
+    return true;
+  },
+
+  deleteDraftFile: (path) => {
+    const cleanPath = normalizeDraftPath(path);
+    if (!cleanPath) return;
+
+    const { viewingVersionId, versionFilesCache, draftFiles, draftDeletedPaths } = get();
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const baseMap = new Map(baseFiles.map((f) => [f.path, f.content]));
+    const deletedSet = new Set(draftDeletedPaths);
+
+    const effectivePaths = new Set<string>();
+    for (const f of baseFiles) {
+      if (!deletedSet.has(f.path)) effectivePaths.add(f.path);
+    }
+    for (const p of Object.keys(draftFiles)) {
+      effectivePaths.add(p);
+    }
+
+    if (!effectivePaths.has(cleanPath)) return;
+    if (effectivePaths.size <= 1) {
+      toast.warning('项目至少需要保留一个源码文件');
+      return;
+    }
+
+    effectivePaths.delete(cleanPath);
+    const fallbackPath = Array.from(effectivePaths)[0] ?? null;
+
+    set((state) => {
+      const nextDrafts = { ...state.draftFiles };
+      delete nextDrafts[cleanPath];
+      const nextDeleted =
+        baseMap.has(cleanPath) && !state.draftDeletedPaths.includes(cleanPath)
+          ? [...state.draftDeletedPaths, cleanPath]
+          : state.draftDeletedPaths;
+      return {
+        draftFiles: nextDrafts,
+        draftDeletedPaths: nextDeleted,
+        selectedFilePath:
+          state.selectedFilePath === cleanPath ? fallbackPath : state.selectedFilePath,
+      };
+    });
+  },
+
+  discardDraftFiles: () => {
+    const { viewingVersionId, versionFilesCache, versions, selectedFilePath } = get();
+    const baseFiles = viewingVersionId ? (versionFilesCache[viewingVersionId] ?? []) : [];
+    const viewingVersion = versions.find((v) => v.id === viewingVersionId) ?? null;
+    set({
+      draftFiles: {},
+      draftDeletedPaths: [],
+      selectedFilePath: pickInitialFilePath(
+        baseFiles,
+        viewingVersion?.entryFile,
+        selectedFilePath,
+      ),
+    });
+  },
+
+  commitDraftFiles: async (verifyBuild = true) => {
+    const {
+      currentSession,
+      viewingVersionId,
+      versions,
+      versionFilesCache,
+      draftFiles,
+      draftDeletedPaths,
+      isGenerating,
+    } = get();
+    if (!currentSession || !viewingVersionId || isGenerating) return false;
+
+    const baseVersion = versions.find((v) => v.id === viewingVersionId) ?? null;
+    const baseFiles = versionFilesCache[viewingVersionId] ?? [];
+    const baseMap = new Map(baseFiles.map((f) => [f.path, f.content]));
+
+    const mergedMap = new Map<string, string>(baseMap);
+    for (const delPath of draftDeletedPaths) {
+      mergedMap.delete(delPath);
+    }
+    for (const [p, content] of Object.entries(draftFiles)) {
+      mergedMap.set(p, content);
+    }
+
+    if (mergedMap.size === 0) {
+      toast.error('无法保存空项目', '请至少保留一个源码文件');
+      return false;
+    }
+
+    const changedPaths: string[] = [];
+    for (const [p, content] of Object.entries(draftFiles)) {
+      if (!baseMap.has(p) || baseMap.get(p) !== content) {
+        changedPaths.push(p);
+      }
+    }
+    for (const p of draftDeletedPaths) {
+      if (baseMap.has(p) && !mergedMap.has(p)) {
+        changedPaths.push(p);
+      }
+    }
+
+    const filesPayload = Array.from(mergedMap.entries()).map(([path, content]) => ({
+      path,
+      content,
+    }));
+    const entryFile =
+      baseVersion?.entryFile && mergedMap.has(baseVersion.entryFile)
+        ? baseVersion.entryFile
+        : undefined;
+    const summaryText =
+      changedPaths.length > 0
+        ? `手动编辑 ${changedPaths.slice(0, 2).join(', ')}${changedPaths.length > 2 ? ` 等 ${changedPaths.length} 个文件` : ''}`
+        : '手动保存代码快照';
+
+    try {
+      const res = await api.saveManualVersion(currentSession.id, {
+        parentVersionId: viewingVersionId,
+        files: filesPayload,
+        ...(entryFile ? { entryFile } : {}),
+        title: summaryText.slice(0, 60),
+        summary: summaryText.slice(0, 280),
+        verifyBuild,
+      });
+
+      set((state) => {
+        const nextCache = {
+          ...state.versionFilesCache,
+          [res.version.id]: res.files,
+        };
+        const nextSessions = upsertSessionSummary(
+          state.sessions,
+          toSessionSummary(res.session, res.version.versionNumber),
+        );
+        if (state.currentSession?.id !== currentSession.id) {
+          return { versionFilesCache: nextCache, sessions: nextSessions };
+        }
+        const nextMessages =
+          res.systemMessage && !state.messages.some((m) => m.id === res.systemMessage!.id)
+            ? [...state.messages, res.systemMessage]
+            : state.messages;
+        return {
+          currentSession: res.session,
+          versions: upsertVersion(state.versions, res.version),
+          messages: nextMessages,
+          activeVersionId: res.version.id,
+          viewingVersionId: res.version.id,
+          versionFilesCache: nextCache,
+          draftFiles: {},
+          draftDeletedPaths: [],
+          selectedFilePath: pickInitialFilePath(
+            res.files,
+            res.version.entryFile,
+            state.selectedFilePath,
+          ),
+          sessions: nextSessions,
+          previewError: null,
+        };
+      });
+
+      const warningHint =
+        res.verifyWarnings && res.verifyWarnings.length > 0
+          ? `存在提示：${res.verifyWarnings[0]}`
+          : undefined;
+      toast.success(`已保存为新版本 v${res.version.versionNumber}`, warningHint);
+      return true;
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) return false;
+      const msg = err instanceof Error ? err.message : '保存手动版本失败';
+      if (err instanceof ApiClientError && err.code === 'MANUAL_BUILD_ERROR') {
+        toast.error('编译预检未通过，草稿已保留', msg);
+      } else {
+        toast.error('保存代码失败，草稿已保留', msg);
+      }
+      return false;
+    }
+  },
+
+  // M4.2: Diff 单文件撤回
+  revertSingleFileFromVersion: async (path, baselineContent) => {
+    const {
+      currentSession,
+      viewingVersionId,
+      versions,
+      versionFilesCache,
+      isGenerating,
+      draftFiles,
+      draftDeletedPaths,
+    } = get();
+    if (!currentSession) {
+      toast.warning('当前没有活动会话，无法撤回单文件');
+      return false;
+    }
+    if (isGenerating) {
+      toast.warning('正在生成中，暂不可撤回单文件修改');
+      return false;
+    }
+    if (!viewingVersionId || viewingVersionId !== currentSession.activeVersionId) {
+      toast.warning('仅支持在最新版本执行单文件撤回', '请先切回最新版本后再撤回单文件修改');
+      return false;
+    }
+
+    const baseVersion = versions.find((v) => v.id === viewingVersionId) ?? null;
+    const currentFiles = versionFilesCache[viewingVersionId] ?? [];
+    const fileMap = new Map(currentFiles.map((f) => [f.path, f.content]));
+
+    if (fileMap.size === 0) {
+      toast.warning('当前版本文件尚未加载完成');
+      return false;
+    }
+
+    if (baselineContent === undefined) {
+      if (fileMap.has(path) && fileMap.size <= 1) {
+        toast.warning('无法撤回删除项目唯一文件');
+        return false;
+      }
+      fileMap.delete(path);
+      if (fileMap.size === 0) {
+        toast.warning('无法撤回删除项目唯一文件');
+        return false;
+      }
+    } else {
+      fileMap.set(path, baselineContent);
+    }
+
+    if (hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths)) {
+      const confirmed = confirmDiscardUnsavedDrafts(
+        '代码视图中还有未保存的本地草稿，撤回单文件将基于已保存版本创建新快照并清空未保存草稿，确定继续吗？',
+      );
+      if (!confirmed) {
+        toast.info('已保留本地草稿', '请先保存或放弃代码视图草稿后再执行单文件撤回');
+        return false;
+      }
+    }
+
+    const filesPayload = Array.from(fileMap.entries()).map(([p, content]) => ({
+      path: p,
+      content,
+    }));
+    const entryFile =
+      baseVersion?.entryFile && fileMap.has(baseVersion.entryFile)
+        ? baseVersion.entryFile
+        : undefined;
+    const fileName = path.split('/').pop() || path;
+    const actionLabel = baselineContent === undefined ? '移除新增文件' : '撤回单文件修改';
+
+    try {
+      const res = await api.saveManualVersion(currentSession.id, {
+        parentVersionId: viewingVersionId,
+        files: filesPayload,
+        ...(entryFile ? { entryFile } : {}),
+        title: `撤回 ${fileName}`.slice(0, 80),
+        summary: `${actionLabel}：${path}`.slice(0, 280),
+        verifyBuild: false,
+      });
+
+      set((state) => {
+        const nextCache = {
+          ...state.versionFilesCache,
+          [res.version.id]: res.files,
+        };
+        const nextSessions = upsertSessionSummary(
+          state.sessions,
+          toSessionSummary(res.session, res.version.versionNumber),
+        );
+        if (state.currentSession?.id !== currentSession.id) {
+          return { versionFilesCache: nextCache, sessions: nextSessions };
+        }
+        const nextMessages =
+          res.systemMessage && !state.messages.some((m) => m.id === res.systemMessage!.id)
+            ? [...state.messages, res.systemMessage]
+            : state.messages;
+        return {
+          currentSession: res.session,
+          versions: upsertVersion(state.versions, res.version),
+          messages: nextMessages,
+          activeVersionId: res.version.id,
+          viewingVersionId: res.version.id,
+          versionFilesCache: nextCache,
+          draftFiles: {},
+          draftDeletedPaths: [],
+          selectedFilePath: pickInitialFilePath(
+            res.files,
+            res.version.entryFile,
+            fileMap.has(path) ? path : state.selectedFilePath,
+          ),
+          sessions: nextSessions,
+          previewError: null,
+        };
+      });
+
+      toast.success(`已撤回 ${path} 并创建新快照 v${res.version.versionNumber}`);
+      return true;
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) return false;
+      const msg = err instanceof Error ? err.message : '单文件撤回失败';
+      toast.error('撤回文件失败', msg);
+      return false;
+    }
+  },
+
+  // M4.2: 手动压缩上下文与按计划执行构建
+  compactCurrentSession: async () => {
+    const { currentSession, isGenerating, compactingContext } = get();
+    if (!currentSession || isGenerating || compactingContext) return;
+    const targetSessionId = currentSession.id;
+
+    set({ compactingContext: true });
+    try {
+      const res = await api.compactSession(targetSessionId);
+      if (get().currentSession?.id !== targetSessionId) return;
+
+      set((state) => {
+        const prev = state.contextStatus;
+        const budget = prev?.contextBudgetTokens ?? 100_000;
+        return {
+          contextStatus: {
+            hasSummary: Boolean(res.summary.trim()),
+            summaryText: res.summary.trim() ? res.summary : null,
+            compactedMessageCount: res.compactedMessageCount,
+            estimatedTokens: Math.round((budget * res.usagePercent) / 100),
+            contextBudgetTokens: budget,
+            usagePercent: res.usagePercent,
+            updatedAt: Date.now(),
+          },
+        };
+      });
+
+      toast.success(
+        '已完成上下文压缩',
+        `已归档早期 ${res.compactedMessageCount} 条记录，当前上下文占比 ${res.usagePercent}%`,
+      );
+
+      // 静默拉取最新会话详情，补齐落库的 [CONTEXT_COMPACTED] 系统胶囊与精确估算值
+      void api
+        .getSessionDetail(targetSessionId)
+        .then((detail) => {
+          if (get().currentSession?.id !== targetSessionId || get().isGenerating) return;
+          set((state) => ({
+            messages: detail.messages,
+            contextStatus: detail.contextStatus ?? state.contextStatus,
+            planByMessageId: {
+              ...extractPlansByMessage(detail.messages),
+              ...state.planByMessageId,
+            },
+          }));
+        })
+        .catch(() => {});
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) return;
+      const msg = err instanceof Error ? err.message : '上下文压缩失败';
+      toast.error('压缩上下文失败', msg);
+    } finally {
+      set({ compactingContext: false });
+    }
+  },
+
+  executeApprovedPlan: async (plan) => {
+    const { currentSession, isGenerating, draftFiles, draftDeletedPaths } = get();
+    if (!currentSession || isGenerating) return;
+    const hasUnsavedDrafts = hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths);
+    if (hasUnsavedDrafts) {
+      const confirmed = confirmDiscardUnsavedDrafts(
+        '代码视图中还有未保存的本地草稿，执行计划生成新版本将基于已保存版本执行并覆盖这些未保存改动，确定继续吗？',
+      );
+      if (!confirmed) {
+        toast.info('已保留本地草稿', '你可以先在代码视图点击「保存为新版本」，再执行该计划');
+        return;
+      }
+    }
+    const approvedPlanText = formatApprovedPlanText(plan);
+    get().setAgentMode('agent');
+    await get().sendPrompt(
+      `请严格按照已确认的计划「${plan.title}」开始执行代码实现与构建验证。`,
+      {
+        modeOverride: 'agent',
+        approvedPlanText,
+        ignoreDraftAttachments: true,
+        ...(hasUnsavedDrafts ? { confirmOverwriteDrafts: true } : {}),
+      },
+    );
   },
 }));

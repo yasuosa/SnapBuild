@@ -41,7 +41,11 @@ function formatCompactTokens(value: number): string {
   return String(Math.round(value));
 }
 
-export function TopHeader() {
+export interface TopHeaderProps {
+  onNavigate?: (path: string) => void;
+}
+
+export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const versions = useWorkspaceStore((s) => s.versions);
   const sessionShares = useWorkspaceStore((s) => s.sessionShares);
@@ -207,6 +211,17 @@ export function TopHeader() {
     }
   };
 
+  const navigateToExplore = () => {
+    if (onNavigate) {
+      onNavigate('/explore');
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', '/explore');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  };
+
   return (
     <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 select-none">
       {/* 左侧：侧栏开关、品牌标识、会话标题与技术栈切换 */}
@@ -243,6 +258,32 @@ export function TopHeader() {
             SnapBuild
           </span>
         </button>
+
+        <nav
+          aria-label="主导航"
+          className="inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5"
+        >
+          <button
+            type="button"
+            onClick={goHome}
+            aria-current="page"
+            className="inline-flex h-6 items-center rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11.5px] font-medium text-[var(--text-primary)] shadow-xs cursor-pointer"
+          >
+            工作台
+          </button>
+          <a
+            href="/explore"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                e.preventDefault();
+                navigateToExplore();
+              }
+            }}
+            className="inline-flex h-6 items-center rounded-[4px] border border-transparent px-2 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            作品广场
+          </a>
+        </nav>
 
         {currentSession && (
           <>

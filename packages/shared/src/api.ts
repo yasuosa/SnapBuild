@@ -1,4 +1,10 @@
-import type { AgentMode, GenerationRun, GenerationStep } from './agent.js';
+import type {
+  AgentMode,
+  ContextCompactionStatus,
+  GenerationRun,
+  GenerationStep,
+  VisualInspectAnchor,
+} from './agent.js';
 import type {
   CustomTemplateItem,
   InstalledPluginItem,
@@ -65,6 +71,7 @@ export interface SessionDetailResponse {
   versions: Version[];
   activeVersionFiles: VersionFile[];
   runs?: GenerationRun[];
+  contextStatus?: ContextCompactionStatus;
 }
 
 export interface GenerateRequest {
@@ -78,9 +85,14 @@ export interface GenerateRequest {
   skillSlugs?: string[];
   enabledMcpSlugs?: string[];
   attachmentIds?: string[];
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  approvedPlanText?: string;
   errorContext?: {
     message: string;
     stack?: string;
+    consoleLogs?: string[];
+    autoHeal?: boolean;
   };
 }
 
@@ -95,12 +107,23 @@ export interface SaveManualVersionRequest {
   entryFile?: string;
   title?: string;
   summary?: string;
+  verifyBuild?: boolean;
 }
 
 export interface SaveManualVersionResponse {
   session: Session;
   version: Version;
   files: VersionFile[];
+  systemMessage?: Message;
+  verifyWarnings?: string[];
+}
+
+export interface CompactSessionResponse {
+  ok: true;
+  sessionId: string;
+  summary: string;
+  compactedMessageCount: number;
+  usagePercent: number;
 }
 
 export interface RestoreVersionResponse {

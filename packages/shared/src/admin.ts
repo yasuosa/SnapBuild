@@ -2,7 +2,12 @@ import type { AgentMode, GenerationRunStatus } from './agent.js';
 import type { MailDeliveryMode, OAuthProviderId, UserRole, UserStatus } from './auth.js';
 import type { PluginKind, PluginSourceType } from './marketplace.js';
 import type { McpServerStatus, McpTransportType } from './mcp.js';
-import type { PublicShareFile, ShareStatus } from './shares.js';
+import type {
+  ExploreCategory,
+  ExploreReviewStatus,
+  PublicShareFile,
+  ShareStatus,
+} from './shares.js';
 import type { BackendStack, FrontendStack } from './stacks.js';
 
 export type AnnouncementType = 'info' | 'warning';
@@ -108,6 +113,11 @@ export interface AdminShareItem {
   viewCount: number;
   forkCount: number;
   reportCount: number;
+  likeCount?: number;
+  exploreStatus?: ExploreReviewStatus;
+  exploreCategory?: ExploreCategory;
+  exploreTags?: string[];
+  exploreRejectReason?: string | null;
   expiresAt: number | null;
   createdAt: number;
   updatedAt: number;
@@ -117,6 +127,9 @@ export interface AdminShareUpdateRequest {
   status?: ShareStatus;
   disableReason?: string | null;
   featured?: boolean;
+  exploreStatus?: ExploreReviewStatus;
+  exploreCategory?: ExploreCategory;
+  exploreRejectReason?: string | null;
 }
 
 export interface AdminSharePreviewResponse {

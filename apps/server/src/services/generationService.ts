@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   getDefaultEntryFile,
   type AgentMode,
+  type AgentPlanSummary,
   type BackendStack,
   type FrontendStack,
   type GenerateRequest,
@@ -12,6 +13,7 @@ import {
   type TokenUsage,
   type Version,
   type VersionFile,
+  type VisualInspectAnchor,
 } from '@snapbuild/shared';
 import { approvalCoordinator } from '../agent/approvalCoordinator.js';
 import {
@@ -20,7 +22,9 @@ import {
 } from '../agent/skillScriptRunner.js';
 import {
   AGENT_TOOLS,
+  PLAN_MODE_READONLY_TOOLS,
   executeAgentTool,
+  getPlanModeTools,
   getToolSource,
   sanitizeArgsPreview,
   type AgentToolExecutionResult,
@@ -35,6 +39,7 @@ import {
   createGenerationMessagesAtomic,
   createGenerationStep,
   getSession,
+  getSessionContextSummary,
   getVersion,
   getVersionFiles,
   listMessages,
@@ -55,6 +60,7 @@ import {
   buildAgentInitialMessages,
   buildAgentSystemPrompt,
   buildLLMMessages,
+  buildPlanSystemPrompt,
   buildSystemPrompt,
 } from '../llm/prompts.js';
 import { ProviderRequestError } from '../llm/providers/streamHelpers.js';
@@ -80,6 +86,13 @@ import {
   resolveAndValidateGenerationAttachments,
 } from './attachmentService.js';
 import { assertSafeByokUrls, resolveRuntimeProviderForOwner } from './byokService.js';
+import {
+  AUTO_COMPACT_MESSAGE_THRESHOLD,
+  AUTO_COMPACT_USAGE_PERCENT_THRESHOLD,
+  COMPACT_SYSTEM_PREFIX,
+  compactSessionContext,
+  computeSessionContextStatus,
+} from './contextCompactionService.js';
 import { ProtocolStreamParser } from './protocolParser.js';
 import {
   assertAndReserveDailyQuota,
@@ -218,8 +231,132 @@ export interface PreparedGenerationContext {
   attachmentTextFiles: LLMAttachmentTextFile[];
   baseVersion: Version | null;
   baseFiles: VersionFile[];
+  inspectAnchors: VisualInspectAnchor[];
+  mentionedFiles: string[];
+  approvedPlanText?: string;
   abortController: AbortController;
   request: GenerateRequest;
+}
+
+function sanitizeSourceLoc(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 260);
+  if (!trimmed) return null;
+  const match = /^(.+?):(\d+)(?::(\d+))?$/.exec(trimmed);
+  const rawPath = match ? match[1] : trimmed;
+  const line = match ? Number(match[2]) : null;
+  try {
+    const safePath = sanitizeFilePath(rawPath);
+    return line && Number.isFinite(line) && line > 0 ? `${safePath}:${line}` : safePath;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeInspectAnchors(raw: VisualInspectAnchor[] | undefined): VisualInspectAnchor[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: VisualInspectAnchor[] = [];
+  for (const item of raw) {
+    if (out.length >= 3) break;
+    if (!item || typeof item !== 'object') continue;
+    const tagName =
+      String(item.tagName ?? 'element')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 32) || 'element';
+    const id = String(item.id ?? `anchor_${out.length + 1}`).slice(0, 48);
+    const sourceLoc = sanitizeSourceLoc(item.sourceLoc);
+    const textPreview =
+      typeof item.textPreview === 'string'
+        ? item.textPreview.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
+        : undefined;
+    const selectorHint =
+      typeof item.selectorHint === 'string'
+        ? item.selectorHint.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160)
+        : undefined;
+    const classPreview =
+      typeof item.classPreview === 'string'
+        ? item.classPreview.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
+        : undefined;
+    out.push({
+      id,
+      tagName,
+      sourceLoc,
+      ...(textPreview ? { textPreview } : {}),
+      ...(selectorHint ? { selectorHint } : {}),
+      ...(classPreview ? { classPreview } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeMentionedFiles(raw: string[] | undefined): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= 10) break;
+    if (typeof item !== 'string') continue;
+    try {
+      const safe = sanitizeFilePath(item.trim());
+      if (!seen.has(safe)) {
+        seen.add(safe);
+        out.push(safe);
+      }
+    } catch {
+      // 忽略非法路径穿越或越界文件名
+    }
+  }
+  return out;
+}
+
+function serializePlanComment(plan: AgentPlanSummary): string {
+  // 转义 < 与 >，防止计划文本包含 "-->" 时提前截断 HTML 注释导致持久化计划解析失败
+  const escapedJson = JSON.stringify(plan).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+  return `<!-- SNAPBUILD_PLAN_JSON:${escapedJson} -->`;
+}
+
+function buildFallbackPlanFromText(
+  prompt: string,
+  text: string,
+  baseFiles: Array<{ path: string }>,
+  defaultEntry: string,
+): AgentPlanSummary {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const bulletSteps = lines
+    .filter((l) => /^(\d+[.、)]|[-*•])\s+/.test(l))
+    .map((l) => l.replace(/^(\d+[.、)]|[-*•])\s+/, '').trim().slice(0, 200))
+    .slice(0, 8);
+  const goalLine =
+    lines.find((l) => !/^(\d+[.、)]|[-*•#])/.test(l))?.slice(0, 320) ||
+    `围绕「${prompt.slice(0, 120)}」完成分步设计与代码实现`;
+
+  const files =
+    baseFiles.length > 0
+      ? baseFiles.slice(0, 6).map((f) => ({
+          path: f.path,
+          action: 'modify' as const,
+          description: '按本轮需求调整结构与交互实现',
+        }))
+      : [
+          {
+            path: defaultEntry,
+            action: 'create' as const,
+            description: '构建核心页面布局与主交互逻辑',
+          },
+        ];
+
+  return {
+    title: prompt.trim().slice(0, 36) || '实现执行计划',
+    goal: goalLine,
+    files,
+    steps:
+      bulletSteps.length > 0
+        ? bulletSteps
+        : ['梳理页面结构与核心数据模型', '拆分并实现前端组件与交互状态', '执行服务端编译预检并交付预览'],
+  };
 }
 
 function buildAutoSessionTitle(prompt: string): string {
@@ -419,7 +556,14 @@ export function prepareGeneration(
   const model = request.model?.trim() || sessionScopedModel || runtime.model;
   const frontendStack = request.frontendStack ?? session.frontendStack;
   const backendStack = request.backendStack ?? session.backendStack;
-  const mode: AgentMode = request.mode === 'fast' ? 'fast' : 'agent';
+  const mode: AgentMode =
+    request.mode === 'fast' ? 'fast' : request.mode === 'plan' ? 'plan' : 'agent';
+  const inspectAnchors = sanitizeInspectAnchors(request.inspectAnchors);
+  const mentionedFiles = sanitizeMentionedFiles(request.mentionedFiles);
+  const approvedPlanText =
+    typeof request.approvedPlanText === 'string' && request.approvedPlanText.trim()
+      ? request.approvedPlanText.trim().slice(0, 4000)
+      : undefined;
   const skillSlugs = Array.isArray(request.skillSlugs)
     ? Array.from(
         new Set(request.skillSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean)),
@@ -500,6 +644,9 @@ export function prepareGeneration(
     attachmentTextFiles: sessionAttachmentCtx.textFiles,
     baseVersion,
     baseFiles,
+    inspectAnchors,
+    mentionedFiles,
+    approvedPlanText,
     abortController,
     request,
   };
@@ -535,6 +682,9 @@ export async function executeGenerationStream(
     attachmentTextFiles,
     baseVersion,
     baseFiles,
+    inspectAnchors,
+    mentionedFiles,
+    approvedPlanText,
     abortController,
     request,
   } = prepared;
@@ -659,7 +809,51 @@ export async function executeGenerationStream(
       usedSkills.add(s.slug);
     }
 
-    // 降级层 1：插件未实现 streamAgentTurn 时自动降级为 M1 fast 模式
+    // 长对话滚动摘要：超过 10 条历史消息或上下文估算超 75% 时自动执行增量压缩
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    let contextSummaryText = getSessionContextSummary(db, session.id).summary;
+    const preCompactEffectiveCount = historyRows.filter(
+      (m) =>
+        m.status === 'completed' &&
+        m.content.trim().length > 0 &&
+        !(m.role === 'system' && m.content.startsWith(COMPACT_SYSTEM_PREFIX)),
+    ).length;
+    const preCompactStatus = computeSessionContextStatus(db, session.id);
+    let autoCompactedEvent:
+      | {
+          compactedCount: number;
+          summaryPreview: string;
+          usagePercentBefore: number;
+          usagePercentAfter: number;
+        }
+      | null = null;
+
+    if (
+      preCompactEffectiveCount > AUTO_COMPACT_MESSAGE_THRESHOLD ||
+      preCompactStatus.usagePercent >= AUTO_COMPACT_USAGE_PERCENT_THRESHOLD
+    ) {
+      const compactRes = compactSessionContext(db, session.id, ownerId, {
+        force: false,
+        strictOwnerMatch: strictOwner,
+        insertSystemRecord: true,
+      });
+      if (compactRes.didCompact) {
+        contextSummaryText = compactRes.summary;
+        autoCompactedEvent = {
+          compactedCount: compactRes.compactedMessageCount,
+          summaryPreview: compactRes.summary.slice(0, 300),
+          usagePercentBefore: compactRes.usagePercentBefore,
+          usagePercentAfter: compactRes.usagePercent,
+        };
+      }
+    }
+
+    const latestSummaryState = getSessionContextSummary(db, session.id);
+    if (latestSummaryState.summary) {
+      contextSummaryText = latestSummaryState.summary;
+    }
+
+    // 降级层 1：插件未实现 streamAgentTurn 时，agent 自动降级为 fast（plan 模式保持只读规划兜底不写版本）
     const supportsAgentTurn = typeof runtime.plugin.streamAgentTurn === 'function';
     if (activeMode === 'agent' && !supportsAgentTurn) {
       activeMode = 'fast';
@@ -699,13 +893,32 @@ export async function executeGenerationStream(
       },
     });
 
-    const historyForLlm = historyRows
-      .filter((m) => m.status === 'completed')
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-        hasResultVersion: Boolean(m.resultVersionId),
-      }));
+    if (autoCompactedEvent) {
+      await emit({
+        event: 'context_compacted',
+        data: {
+          sessionId: session.id,
+          ...autoCompactedEvent,
+        },
+      });
+    }
+
+    const completedHistory = historyRows.filter(
+      (m) =>
+        m.status === 'completed' &&
+        !(m.role === 'system' && m.content.startsWith(COMPACT_SYSTEM_PREFIX)),
+    );
+    const unsummarizedHistory =
+      latestSummaryState.compactedCount > 0 && latestSummaryState.summary.trim().length > 0
+        ? completedHistory.slice(
+            Math.max(0, Math.min(latestSummaryState.compactedCount, completedHistory.length)),
+          )
+        : completedHistory;
+    const historyForLlm = unsummarizedHistory.map((m) => ({
+      role: m.role,
+      content: m.content,
+      hasResultVersion: Boolean(m.resultVersionId),
+    }));
 
     // 串行排空事件回调，避免流式推送顺序错乱
     let eventQueue: Promise<void> = Promise.resolve();
@@ -736,6 +949,10 @@ export async function executeGenerationStream(
           language: f.language,
         })),
         history: historyForLlm,
+        contextSummary: contextSummaryText || undefined,
+        inspectAnchors,
+        mentionedFiles,
+        approvedPlanText,
         attachments: attachmentsPayload,
         errorContext: request.errorContext,
       });
@@ -982,38 +1199,84 @@ export async function executeGenerationStream(
       return;
     }
 
-    // ==================== Agent Harness 2.0 多步工具循环（含 Skill Script / MCP / 插件 / 人工审批） ====================
+    const isPlanMode = activeMode === 'plan';
+
+    // Plan 模式遇不支持工具调用的提供方（如内置演示插件）：直接输出只读计划卡，绝不写入新版本
+    if (isPlanMode && !supportsAgentTurn) {
+      const fallbackPlan = buildFallbackPlanFromText(
+        request.prompt,
+        '',
+        baseFiles,
+        defaultEntry,
+      );
+      const replyText = `已根据你的需求与当前工作区结构整理好只读执行计划（共涉及 ${fallbackPlan.files.length} 个文件、${fallbackPlan.steps.length} 个步骤）。确认无误后点击下方「按计划开始构建」即可进入代码实现。`;
+      await emit({ event: 'text_delta', data: { delta: replyText } });
+      await emit({ event: 'plan_ready', data: { runId, plan: fallbackPlan } });
+      const storedContent = `${replyText}\n\n${serializePlanComment(fallbackPlan)}`;
+      updateMessageStatus(db, assistantMessage.id, {
+        content: storedContent,
+        status: 'completed',
+        tokenUsage: null,
+      });
+      const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+      await emit({
+        event: 'done',
+        data: {
+          messageId: assistantMessage.id,
+          versionId: null,
+          usage: null,
+          runId,
+          durationMs,
+          isByok,
+        },
+      });
+      return;
+    }
+
+    // ==================== Agent Harness 2.0 多步工具循环（含 Plan 只读规划 / Skill / MCP / 插件 / 人工审批） ====================
     const workspaceSeedFiles = stackChanged
       ? []
       : baseFiles.map((f) => ({ path: f.path, content: f.content, language: f.language }));
     const workspace = new VirtualWorkspace(workspaceSeedFiles);
 
-    const mcpResolved = await mcpManager.resolveAgentTools(
-      db,
-      enabledMcpSlugs,
-      abortController.signal,
-    );
-    const pluginResolved = await pluginWorkerRunner.resolveAgentTools(db);
+    const mcpResolved = isPlanMode
+      ? { toolDefinitions: [] as LLMToolDefinition[], routeMap: new Map() }
+      : await mcpManager.resolveAgentTools(db, enabledMcpSlugs, abortController.signal);
+    const pluginResolved = isPlanMode
+      ? { toolDefinitions: [] as LLMToolDefinition[], routeMap: new Map() }
+      : await pluginWorkerRunner.resolveAgentTools(db);
 
     const {
       activeTurnTools,
       externalToolsForPrompt,
       activeMcpRouteMap,
       activePluginRouteMap,
-    } = mergeAgentTurnTools(
-      AGENT_TOOLS,
-      mcpResolved.toolDefinitions,
-      mcpResolved.routeMap,
-      pluginResolved.toolDefinitions,
-      pluginResolved.routeMap,
-    );
+    } = isPlanMode
+      ? {
+          activeTurnTools: getPlanModeTools(),
+          externalToolsForPrompt: [],
+          activeMcpRouteMap: new Map(),
+          activePluginRouteMap: new Map(),
+        }
+      : mergeAgentTurnTools(
+          AGENT_TOOLS,
+          mcpResolved.toolDefinitions,
+          mcpResolved.routeMap,
+          pluginResolved.toolDefinitions,
+          pluginResolved.routeMap,
+        );
 
-    const agentSystemPrompt = buildAgentSystemPrompt(frontendStack, backendStack, {
-      explicitSkills,
-      catalogSkills,
-      hasTextAttachments: attachmentTextFiles.length > 0,
-      externalTools: externalToolsForPrompt,
-    });
+    const agentSystemPrompt = isPlanMode
+      ? buildPlanSystemPrompt(frontendStack, backendStack, {
+          explicitSkills,
+          catalogSkills,
+        })
+      : buildAgentSystemPrompt(frontendStack, backendStack, {
+          explicitSkills,
+          catalogSkills,
+          hasTextAttachments: attachmentTextFiles.length > 0,
+          externalTools: externalToolsForPrompt,
+        });
     const catalogSlugs = catalogSkills.map((s) => s.slug);
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
@@ -1022,6 +1285,10 @@ export async function executeGenerationStream(
       baseFiles: workspaceSeedFiles,
       history: historyForLlm,
       stackChanged,
+      contextSummary: contextSummaryText || undefined,
+      inspectAnchors,
+      mentionedFiles,
+      approvedPlanText,
       attachments: attachmentsPayload,
       errorContext: request.errorContext,
     });
@@ -1034,8 +1301,10 @@ export async function executeGenerationStream(
     let hasEmittedAnyProse = false;
     let budgetReminderInjected = false;
     let lastStepInputTokens = 0;
+    let submittedPlan: AgentPlanSummary | null = null;
+    const effectiveMaxSteps = isPlanMode ? Math.min(maxAgentSteps, 6) : maxAgentSteps;
 
-    for (let stepIndex = 1; stepIndex <= maxAgentSteps; stepIndex++) {
+    for (let stepIndex = 1; stepIndex <= effectiveMaxSteps; stepIndex++) {
       if (abortController.signal.aborted) {
         break;
       }
@@ -1048,7 +1317,7 @@ export async function executeGenerationStream(
       totalSteps = stepIndex;
       await emit({
         event: 'step_start',
-        data: { runId, stepIndex, maxSteps: maxAgentSteps },
+        data: { runId, stepIndex, maxSteps: effectiveMaxSteps },
       });
 
       const cumulativeTokens = (mergedUsage.inputTokens ?? 0) + (mergedUsage.outputTokens ?? 0);
@@ -1134,9 +1403,9 @@ export async function executeGenerationStream(
         enqueueEvent({ event: 'text_delta', data: { delta } });
       };
 
-      // 第 1 步借用 ProtocolStreamParser 防止不支持 tools 而直接吐 <snap_artifact> 的模型将 XML 裸露到对话流
+      // 第 1 步借用 ProtocolStreamParser 防止不支持 tools 而直接吐 <snap_artifact> 的模型将 XML 裸露到对话流；Plan 模式纯只读，严禁走协议提取
       const step1Parser =
-        stepIndex === 1
+        stepIndex === 1 && !isPlanMode
           ? new ProtocolStreamParser(defaultEntry, {
               onTextDelta: (delta) => emitAgentProseDelta(delta),
             })
@@ -1196,9 +1465,10 @@ export async function executeGenerationStream(
         stepStreamedFiles = stepToolTracker.finishStep();
         await eventQueue;
       } catch (turnErr) {
-        // 降级层 2：第 1 步上游返回 400/422 提示不支持 tools/function 且工作区无改动 -> 无缝降级 fast
+        // 降级层 2：第 1 步上游返回 400/422 提示不支持 tools/function 且工作区无改动 -> 仅非 Plan 模式无缝降级 fast
         if (
           stepIndex === 1 &&
+          !isPlanMode &&
           !workspace.hasChanges() &&
           !abortController.signal.aborted &&
           isToolCallingUnsupportedError(turnErr)
@@ -1254,6 +1524,18 @@ export async function executeGenerationStream(
           updateGenerationRun(db, runId, { mode: 'fast' });
           break;
         }
+        // Plan 模式遇工具调用不支持：保持 activeMode = 'plan' 绝不改写为 fast，直接跳出走只读兜底计划卡
+        if (
+          isPlanMode &&
+          !abortController.signal.aborted &&
+          isToolCallingUnsupportedError(turnErr)
+        ) {
+          await emit({
+            event: 'step_end',
+            data: { runId, stepIndex, usage: null },
+          });
+          break;
+        }
         throw turnErr;
       }
 
@@ -1267,8 +1549,8 @@ export async function executeGenerationStream(
           const parsedStep1 = step1Parser.finish();
           await eventQueue;
 
-          // 降级层 3：第 1 步模型未调用工具但直接输出了 <snap_artifact> 或 Markdown 代码块
-          if (parsedStep1.fileOps.length > 0) {
+          // 降级层 3：第 1 步模型未调用工具但直接输出了 <snap_artifact> 或 Markdown 代码块（Plan 模式严禁提取写入）
+          if (parsedStep1.fileOps.length > 0 && !isPlanMode) {
             const fallbackStart = Date.now();
             const extractCallId = `protocol_extract_${stepIndex}`;
             let appliedCount = 0;
@@ -1476,6 +1758,7 @@ export async function executeGenerationStream(
                 attachments: attachmentTextFiles,
                 imageAttachments: sessionImageAssets,
                 signal: abortController.signal,
+                planModeOnly: isPlanMode,
               });
               return { ...item, toolRes };
             }),
@@ -1557,8 +1840,18 @@ export async function executeGenerationStream(
           let toolRes: AgentToolExecutionResult | null = null;
           let approvalBlocked = false;
 
-          // 统一高风险操作人工审批拦截：Skill 脚本执行 / 需审批 MCP 工具 / 非只读插件工具
-          if (call.name === 'run_skill_script') {
+          // Plan 模式只读强拦截：先于脚本预检、MCP、插件与审批弹窗阻断所有非只读工具
+          if (isPlanMode && !PLAN_MODE_READONLY_TOOLS.has(call.name)) {
+            toolRes = {
+              ok: false,
+              toolName: call.name,
+              toolSource,
+              summary: `规划模式已拦截写工具：${call.name}`,
+              llmOutput: `当前处于只读规划模式（Plan Mode），严禁调用 "${call.name}"。请仅使用只读工具分析并调用 submit_plan 提交计划。`,
+              durationMs: 0,
+            };
+            approvalBlocked = true;
+          } else if (call.name === 'run_skill_script') {
             const slug = typeof call.arguments.slug === 'string' ? call.arguments.slug.trim().toLowerCase() : '';
             const script = typeof call.arguments.script === 'string' ? call.arguments.script.trim() : '';
             let scriptPreview: { resolved: { slug: string; skillName: string; scriptPath: string }; codePreview: string } | null = null;
@@ -1758,6 +2051,7 @@ export async function executeGenerationStream(
                 attachments: attachmentTextFiles,
                 imageAttachments: sessionImageAssets,
                 signal: abortController.signal,
+                planModeOnly: isPlanMode,
               });
             }
           }
@@ -1768,6 +2062,27 @@ export async function executeGenerationStream(
 
           if (toolRes.loadedSkillSlug) {
             usedSkills.add(toolRes.loadedSkillSlug);
+          }
+
+          if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
+            await emit({
+              event: 'task_list_update',
+              data: {
+                runId,
+                tasks: toolRes.tasksUpdate,
+              },
+            });
+          }
+
+          if (toolRes.submittedPlan) {
+            submittedPlan = toolRes.submittedPlan;
+            await emit({
+              event: 'plan_ready',
+              data: {
+                runId,
+                plan: toolRes.submittedPlan,
+              },
+            });
           }
 
           if (toolRes.fileEvent) {
@@ -1880,12 +2195,47 @@ export async function executeGenerationStream(
       return;
     }
 
-    if (shouldFallbackToFast) {
+    if (shouldFallbackToFast && !isPlanMode) {
       await runFastPipeline();
       return;
     }
 
     const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
+
+    if (isPlanMode) {
+      const prose = getAccumulatedExplanation();
+      const finalPlan =
+        submittedPlan ??
+        buildFallbackPlanFromText(request.prompt, prose, workspaceSeedFiles, defaultEntry);
+      if (!submittedPlan) {
+        await emit({
+          event: 'plan_ready',
+          data: { runId, plan: finalPlan },
+        });
+      }
+      const displayProse =
+        prose ||
+        `已完成需求分析并生成只读执行计划（涉及 ${finalPlan.files.length} 个文件、${finalPlan.steps.length} 个步骤）。确认无误后点击「按计划开始构建」即可执行。`;
+      const storedContent = `${displayProse}\n\n${serializePlanComment(finalPlan)}`;
+      updateMessageStatus(db, assistantMessage.id, {
+        content: storedContent,
+        status: 'completed',
+        tokenUsage,
+      });
+      const durationMs = finalizeRunRecord('completed', { resultVersionId: null });
+      await emit({
+        event: 'done',
+        data: {
+          messageId: assistantMessage.id,
+          versionId: null,
+          usage: tokenUsage,
+          runId,
+          durationMs,
+          isByok,
+        },
+      });
+      return;
+    }
 
     if (!workspace.hasChanges()) {
       updateMessageStatus(db, assistantMessage.id, {

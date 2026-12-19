@@ -1,5 +1,7 @@
 import type {
   AgentMode,
+  AgentPlanSummary,
+  AgentTaskItem,
   AgentToolSource,
   ApprovalDecision,
   ApprovalRiskLevel,
@@ -89,6 +91,30 @@ export type GenerateSSEEvent =
   | { event: 'file_delta'; data: { path: string; delta: string } }
   | { event: 'file_end'; data: { path: string } }
   | { event: 'version_created'; data: { version: Version; files: VersionFile[] } }
+  | {
+      event: 'plan_ready';
+      data: {
+        runId: string;
+        plan: AgentPlanSummary;
+      };
+    }
+  | {
+      event: 'task_list_update';
+      data: {
+        runId: string;
+        tasks: AgentTaskItem[];
+      };
+    }
+  | {
+      event: 'context_compacted';
+      data: {
+        sessionId: string;
+        compactedCount: number;
+        summaryPreview: string;
+        usagePercentBefore: number;
+        usagePercentAfter: number;
+      };
+    }
   | {
       event: 'done';
       data: {

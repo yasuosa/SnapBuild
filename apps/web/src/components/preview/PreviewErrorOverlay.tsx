@@ -10,14 +10,24 @@ import {
   RotateCw,
   Sparkles,
 } from 'lucide-react';
-import type { PreviewErrorState } from '../../stores/useWorkspaceStore';
+import {
+  useWorkspaceStore,
+  type PreviewErrorState,
+} from '../../stores/useWorkspaceStore';
 import { toast } from '../../stores/useToastStore';
+
+export interface FixPreviewErrorPayload {
+  message: string;
+  stack?: string;
+  consoleLogs?: string[];
+  autoHeal?: boolean;
+}
 
 interface PreviewErrorOverlayProps {
   error: PreviewErrorState;
   isGenerating: boolean;
   hasPreviousVersion: boolean;
-  onFixWithAI: () => void;
+  onFixWithAI?: (overrideError: FixPreviewErrorPayload) => void;
   onRetryCompile: () => void;
   onJumpToCode: (fileHint?: string) => void;
   onRollbackPrevious: () => void;
@@ -38,11 +48,31 @@ export function PreviewErrorOverlay({
   onJumpToCode,
   onRollbackPrevious,
 }: PreviewErrorOverlayProps) {
+  const consoleLogs = useWorkspaceStore((s) => s.consoleLogs);
+  const fixPreviewError = useWorkspaceStore((s) => s.fixPreviewError);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const fileHint = extractFileHint(error);
   const fullText = error.stack ? `${error.message}\n\n${error.stack}` : error.message;
+  const attachedLogCount = Math.min(consoleLogs.length, 15);
+
+  const handleFixWithAI = () => {
+    if (isGenerating) return;
+    const recentLogs = consoleLogs
+      .slice(-15)
+      .map((entry) => `[${entry.level.toUpperCase()}] ${entry.args.join(' ')}`);
+    const payload: FixPreviewErrorPayload = {
+      message: error.message,
+      ...(error.stack ? { stack: error.stack } : {}),
+      ...(recentLogs.length > 0 ? { consoleLogs: recentLogs } : {}),
+    };
+    if (onFixWithAI) {
+      onFixWithAI(payload);
+    } else {
+      void fixPreviewError(payload);
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -110,13 +140,23 @@ export function PreviewErrorOverlay({
             </div>
           )}
 
+          {attachedLogCount > 0 && (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              一键修复时将自动附带最近{' '}
+              <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                {attachedLogCount}
+              </span>{' '}
+              条控制台日志上下文。
+            </p>
+          )}
+
           {/* 主操作区 */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={onFixWithAI}
+                onClick={handleFixWithAI}
                 className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5" />

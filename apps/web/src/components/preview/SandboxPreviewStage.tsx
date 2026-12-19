@@ -1,11 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Loader2, Minimize2, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Code2,
+  Crosshair,
+  Loader2,
+  Minimize2,
+  PencilLine,
+  Save,
+  Sparkles,
+  Undo2,
+  X,
+} from 'lucide-react';
+import type { VisualInspectAnchor } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { useThemeStore } from '../../stores/useThemeStore';
+import { toast } from '../../stores/useToastStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { compileSandboxHtml } from './sandboxCompiler';
 import { LiveGenerationStage } from './LiveGenerationStage';
 import { PreviewErrorOverlay } from './PreviewErrorOverlay';
+import { SandboxConsoleDrawer } from './SandboxConsoleDrawer';
+
+const DRAFT_DEBOUNCE_MS = 400;
+const AUTO_HEAL_RENDER_WINDOW_MS = 3_000;
+const AUTO_HEAL_VERSION_FRESH_MS = 30_000;
 
 function createRenderToken(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -14,12 +31,20 @@ function createRenderToken(): string {
   return `tok-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+interface RenderStartMeta {
+  versionId: string;
+  token: string;
+  startedAt: number;
+}
+
 export function SandboxPreviewStage() {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const versions = useWorkspaceStore((s) => s.versions);
+  const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
   const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
   const loadingVersionId = useWorkspaceStore((s) => s.loadingVersionId);
+  const rightTab = useWorkspaceStore((s) => s.rightTab);
   const viewport = useWorkspaceStore((s) => s.viewport);
   const isFullscreenPreview = useWorkspaceStore((s) => s.isFullscreenPreview);
   const setFullscreenPreview = useWorkspaceStore((s) => s.setFullscreenPreview);
@@ -40,12 +65,33 @@ export function SandboxPreviewStage() {
   const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
   const setRightTab = useWorkspaceStore((s) => s.setRightTab);
   const setSelectedFilePath = useWorkspaceStore((s) => s.setSelectedFilePath);
+
+  // M4.2: 视觉点选、Console 日志、内存草稿与受控首渲自愈
+  const inspectMode = useWorkspaceStore((s) => s.inspectMode);
+  const setInspectMode = useWorkspaceStore((s) => s.setInspectMode);
+  const toggleInspectMode = useWorkspaceStore((s) => s.toggleInspectMode);
+  const inspectAnchors = useWorkspaceStore((s) => s.inspectAnchors);
+  const hoveredInspectAnchor = useWorkspaceStore((s) => s.hoveredInspectAnchor);
+  const addInspectAnchor = useWorkspaceStore((s) => s.addInspectAnchor);
+  const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
+  const clearConsoleLogs = useWorkspaceStore((s) => s.clearConsoleLogs);
+  const draftFiles = useWorkspaceStore((s) => s.draftFiles);
+  const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
+  const discardDraftFiles = useWorkspaceStore((s) => s.discardDraftFiles);
+  const commitDraftFiles = useWorkspaceStore((s) => s.commitDraftFiles);
+  const requestFocusComposer = useWorkspaceStore((s) => s.requestFocusComposer);
   const theme = useThemeStore((s) => s.theme);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const activeTokenRef = useRef<string>('');
+  const renderStartedAtRef = useRef<RenderStartMeta | null>(null);
+  const autoHealDispatchedRef = useRef<Set<string>>(new Set());
+  const prevImmediateCompileKeyRef = useRef<string>('');
+  const unsavedFileCountRef = useRef<number>(0);
+
   const [srcdoc, setSrcdoc] = useState<string>('');
   const [iframeKey, setIframeKey] = useState<number>(0);
+  const [committingDraft, setCommittingDraft] = useState<boolean>(false);
 
   const viewingVersion = useMemo(
     () => versions.find((v) => v.id === viewingVersionId) ?? null,
@@ -54,22 +100,161 @@ export function SandboxPreviewStage() {
 
   const viewingFiles = viewingVersionId ? versionFilesCache[viewingVersionId] : undefined;
 
+  const isViewingHistory = Boolean(
+    activeVersionId && viewingVersionId && viewingVersionId !== activeVersionId,
+  );
+
+  // 合并当前版本快照与编辑器内存草稿，计算热预览文件集与未保存文件数
+  const { effectiveFiles, unsavedFileCount } = useMemo(() => {
+    if (!viewingFiles) {
+      return {
+        effectiveFiles: [] as Array<{ path: string; content: string }>,
+        unsavedFileCount: 0,
+      };
+    }
+
+    const baseMap = new Map<string, string>();
+    for (const file of viewingFiles) {
+      baseMap.set(file.path, file.content);
+    }
+
+    const deletedSet = new Set(draftDeletedPaths);
+    const mergedMap = new Map<string, string>(baseMap);
+    let dirtyCount = 0;
+
+    for (const deletedPath of deletedSet) {
+      if (mergedMap.has(deletedPath)) {
+        mergedMap.delete(deletedPath);
+        dirtyCount++;
+      }
+    }
+
+    for (const [path, content] of Object.entries(draftFiles)) {
+      if (deletedSet.has(path)) continue;
+      const original = baseMap.get(path);
+      mergedMap.set(path, content);
+      if (original === undefined || original !== content) {
+        dirtyCount++;
+      }
+    }
+
+    return {
+      effectiveFiles: Array.from(mergedMap.entries()).map(([path, content]) => ({
+        path,
+        content,
+      })),
+      unsavedFileCount: dirtyCount,
+    };
+  }, [viewingFiles, draftFiles, draftDeletedPaths]);
+
+  unsavedFileCountRef.current = unsavedFileCount;
+
   const hasPreviousVersion = useMemo(() => {
     if (!viewingVersion) return false;
     return versions.some((v) => v.versionNumber < viewingVersion.versionNumber);
   }, [versions, viewingVersion]);
 
-  // 全屏模式下按 Esc 退出
+  const postToSandbox = useCallback((type: string, payload: Record<string, unknown>) => {
+    const iframeWindow = iframeRef.current?.contentWindow;
+    const token = activeTokenRef.current;
+    if (!iframeWindow || !token) return;
+    // 无 allow-same-origin 的 srcdoc iframe 源为 null，必须用 '*' 投递并在沙箱内严校 source 与 renderToken
+    iframeWindow.postMessage(
+      {
+        source: 'snapbuild-host',
+        renderToken: token,
+        type,
+        payload,
+      },
+      '*',
+    );
+  }, []);
+
+  // 全局快捷键：Alt+I 切换视觉点选，Esc 优先退出点选再退出全屏
   useEffect(() => {
-    if (!isFullscreenPreview) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setFullscreenPreview(false);
+        if (inspectMode) {
+          e.preventDefault();
+          setInspectMode(false);
+          return;
+        }
+        if (isFullscreenPreview) {
+          setFullscreenPreview(false);
+        }
+        return;
+      }
+
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.key === 'i' || e.key === 'I' || e.code === 'KeyI')
+      ) {
+        if (
+          rightTab === 'preview' &&
+          !isFullscreenPreview &&
+          previewStatus === 'ready' &&
+          !isGenerating &&
+          Boolean(viewingVersionId)
+        ) {
+          e.preventDefault();
+          toggleInspectMode();
+        }
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreenPreview, setFullscreenPreview]);
+  }, [
+    inspectMode,
+    isFullscreenPreview,
+    isGenerating,
+    previewStatus,
+    rightTab,
+    setFullscreenPreview,
+    setInspectMode,
+    toggleInspectMode,
+    viewingVersionId,
+  ]);
+
+  // 切走预览 Tab、进入生成/全屏或切换版本时自动退出点选模式
+  useEffect(() => {
+    if (
+      inspectMode &&
+      (isGenerating || isFullscreenPreview || rightTab !== 'preview' || previewStatus !== 'ready')
+    ) {
+      setInspectMode(false);
+    }
+  }, [inspectMode, isFullscreenPreview, isGenerating, previewStatus, rightTab, setInspectMode]);
+
+  useEffect(() => {
+    if (inspectMode) {
+      setInspectMode(false);
+    }
+    // 仅在切换查看版本时重置点选
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewingVersionId]);
+
+  // 同步宿主点选状态到沙箱 iframe
+  useEffect(() => {
+    if (previewStatus !== 'ready') return;
+    const enabled = inspectMode && !isGenerating && !isFullscreenPreview && rightTab === 'preview';
+    postToSandbox('toggle_inspect', { enabled });
+  }, [inspectMode, isFullscreenPreview, isGenerating, iframeKey, postToSandbox, previewStatus, rightTab]);
+
+  // 同步悬浮锚点高亮指令到沙箱 iframe
+  useEffect(() => {
+    if (previewStatus !== 'ready') return;
+    if (hoveredInspectAnchor) {
+      postToSandbox('highlight_anchor', {
+        sourceLoc: hoveredInspectAnchor.sourceLoc ?? null,
+        selectorHint: hoveredInspectAnchor.selectorHint ?? null,
+      });
+    } else {
+      postToSandbox('highlight_anchor', {});
+    }
+  }, [hoveredInspectAnchor, iframeKey, postToSandbox, previewStatus]);
 
   // 严格校验 event.source 与当前 renderToken 后接收沙箱消息
   useEffect(() => {
@@ -80,8 +265,14 @@ export function SandboxPreviewStage() {
         | {
             source?: string;
             renderToken?: string;
-            type?: 'ready' | 'runtime_error' | 'console';
-            payload?: { message?: string; stack?: string };
+            type?:
+              | 'ready'
+              | 'runtime_error'
+              | 'console'
+              | 'inspect_select'
+              | 'inspect_escape'
+              | 'inspect_toggle_shortcut';
+            payload?: Record<string, unknown>;
           }
         | null
         | undefined;
@@ -91,83 +282,286 @@ export function SandboxPreviewStage() {
 
       if (data.type === 'ready') {
         setPreviewStatus('ready');
-      } else if (data.type === 'runtime_error') {
+        return;
+      }
+
+      if (data.type === 'console') {
+        const level = data.payload?.level;
+        const rawArgs = data.payload?.args;
+        const timestamp =
+          typeof data.payload?.timestamp === 'number' ? data.payload.timestamp : undefined;
+        if (
+          (level === 'log' || level === 'warn' || level === 'error') &&
+          Array.isArray(rawArgs)
+        ) {
+          appendConsoleLog({
+            level,
+            args: rawArgs.map((item) => String(item)),
+            ...(timestamp !== undefined ? { timestamp } : {}),
+          });
+        }
+        return;
+      }
+
+      if (data.type === 'inspect_select') {
+        const p = data.payload ?? {};
+        const tagName =
+          typeof p.tagName === 'string' && p.tagName.trim() ? p.tagName.trim() : 'element';
+        const sourceLoc =
+          typeof p.sourceLoc === 'string' && p.sourceLoc.trim() ? p.sourceLoc.trim() : null;
+        const textPreview =
+          typeof p.textPreview === 'string' && p.textPreview.trim()
+            ? p.textPreview.trim()
+            : undefined;
+        const selectorHint =
+          typeof p.selectorHint === 'string' && p.selectorHint.trim()
+            ? p.selectorHint.trim()
+            : undefined;
+        const classPreview =
+          typeof p.classPreview === 'string' && p.classPreview.trim()
+            ? p.classPreview.trim()
+            : undefined;
+        const shiftKey = Boolean(p.shiftKey);
+
+        const anchor: VisualInspectAnchor = {
+          id: createRenderToken(),
+          tagName,
+          sourceLoc,
+          ...(textPreview ? { textPreview } : {}),
+          ...(selectorHint ? { selectorHint } : {}),
+          ...(classPreview ? { classPreview } : {}),
+        };
+        addInspectAnchor(anchor);
+
+        if (!shiftKey) {
+          setInspectMode(false);
+          requestFocusComposer();
+        }
+        return;
+      }
+
+      if (data.type === 'inspect_escape') {
+        setInspectMode(false);
+        return;
+      }
+
+      if (data.type === 'inspect_toggle_shortcut') {
+        const st = useWorkspaceStore.getState();
+        if (
+          st.rightTab === 'preview' &&
+          !st.isFullscreenPreview &&
+          st.previewStatus === 'ready' &&
+          !st.isGenerating &&
+          Boolean(st.viewingVersionId)
+        ) {
+          st.toggleInspectMode();
+        }
+        return;
+      }
+
+      if (data.type === 'runtime_error') {
+        const message =
+          typeof data.payload?.message === 'string' && data.payload.message.trim()
+            ? data.payload.message
+            : '页面运行过程中出现异常';
+        const stack =
+          typeof data.payload?.stack === 'string' && data.payload.stack.trim()
+            ? data.payload.stack
+            : undefined;
+
         setPreviewStatus('error');
         setPreviewError({
           phase: 'runtime',
-          message: data.payload?.message || '页面运行过程中出现异常',
-          stack: data.payload?.stack,
+          message,
+          stack,
           versionId: viewingVersionId,
         });
+
+        // 首渲 3 秒内崩溃 1 次受控自愈（仅针对最新 AI 生成、非草稿、非历史只读、30 秒内产出的版本，且不级联二次自愈）
+        const state = useWorkspaceStore.getState();
+        const currentVer = state.versions.find((v) => v.id === state.viewingVersionId);
+        const renderMeta = renderStartedAtRef.current;
+        const now = Date.now();
+        const hasUnsavedDraft =
+          unsavedFileCountRef.current > 0 ||
+          Object.keys(state.draftFiles).length > 0 ||
+          state.draftDeletedPaths.length > 0;
+        const isLatestAiVersion = Boolean(
+          currentVer &&
+            state.activeVersionId &&
+            currentVer.id === state.activeVersionId &&
+            currentVer.source === 'ai',
+        );
+        const receivedAt = currentVer
+          ? useWorkspaceStore.getState().freshAiVersionAtById[currentVer.id]
+          : undefined;
+        const isWithinFreshVersionWindow =
+          typeof receivedAt === 'number' &&
+          now - receivedAt >= 0 &&
+          now - receivedAt <= AUTO_HEAL_VERSION_FRESH_MS;
+        const isWithinFirstRenderWindow = Boolean(
+          currentVer &&
+            renderMeta &&
+            renderMeta.versionId === currentVer.id &&
+            renderMeta.token === data.renderToken &&
+            now - renderMeta.startedAt >= 0 &&
+            now - renderMeta.startedAt <= AUTO_HEAL_RENDER_WINDOW_MS,
+        );
+        const parentAlreadyAutoHealed = Boolean(
+          currentVer?.parentVersionId && state.autoHealedVersionIds[currentVer.parentVersionId],
+        );
+
+        if (
+          currentVer &&
+          isLatestAiVersion &&
+          !hasUnsavedDraft &&
+          isWithinFreshVersionWindow &&
+          isWithinFirstRenderWindow &&
+          state.autoHealEnabled &&
+          !state.isGenerating &&
+          !state.autoHealedVersionIds[currentVer.id] &&
+          !parentAlreadyAutoHealed &&
+          !autoHealDispatchedRef.current.has(currentVer.id)
+        ) {
+          autoHealDispatchedRef.current.add(currentVer.id);
+          state.markVersionAutoHealed(currentVer.id);
+          const recentLines = state.consoleLogs
+            .slice(-15)
+            .map((entry) => `[${entry.level.toUpperCase()}] ${entry.args.join(' ')}`);
+          toast.info('检测到首渲运行时崩溃，正在自动交由 AI 修复…', message.slice(0, 120));
+          void state.fixPreviewError({
+            message,
+            ...(stack ? { stack } : {}),
+            ...(recentLines.length > 0 ? { consoleLogs: recentLines } : {}),
+            autoHeal: true,
+          });
+        }
       }
     };
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [setPreviewError, setPreviewStatus, viewingVersionId]);
+  }, [
+    addInspectAnchor,
+    appendConsoleLog,
+    requestFocusComposer,
+    setInspectMode,
+    setPreviewError,
+    setPreviewStatus,
+    viewingVersionId,
+  ]);
 
-  // 当查看版本、文件列表、手动重启计数或主题变化时编译新沙箱 srcdoc
+  // 当查看版本、草稿文件、重启计数或主题变化时编译新沙箱 srcdoc（草稿改动 400ms 防抖，版本切换立即编译）
   useEffect(() => {
     if (!currentSession || !viewingVersionId) {
       setSrcdoc('');
       setPreviewStatus('idle');
+      renderStartedAtRef.current = null;
       return;
     }
 
-    if (!viewingVersion || !viewingFiles || viewingFiles.length === 0) {
+    if (!viewingVersion || !viewingFiles) {
       return;
     }
+
+    if (effectiveFiles.length === 0) {
+      setSrcdoc('');
+      setPreviewStatus('error');
+      setPreviewError({
+        phase: 'compile',
+        message: '当前草稿已移除全部前端文件，请恢复或新增入口文件后预览',
+        versionId: viewingVersion.id,
+      });
+      renderStartedAtRef.current = null;
+      return;
+    }
+
+    const immediateKey = `${currentSession.id}|${viewingVersionId}|${sandboxRestartKey}|${theme}|${viewingFiles.length}`;
+    const shouldDebounce =
+      unsavedFileCount > 0 && immediateKey === prevImmediateCompileKeyRef.current;
+    prevImmediateCompileKeyRef.current = immediateKey;
 
     let cancelled = false;
-    const nextToken = createRenderToken();
-    activeTokenRef.current = nextToken;
-    setPreviewStatus('compiling');
-    setPreviewError(null);
+    let timerId: number | null = null;
 
-    void compileSandboxHtml({
-      frontendStack: viewingVersion.frontendStack,
-      backendStack: viewingVersion.backendStack,
-      entryFile: viewingVersion.entryFile,
-      files: viewingFiles.map((f) => ({ path: f.path, content: f.content })),
-      renderToken: nextToken,
-      theme,
-    })
-      .then((result) => {
-        if (cancelled) return;
-        setSrcdoc(result.srcdoc);
-        setIframeKey((k) => k + 1);
+    const runCompile = () => {
+      if (cancelled) return;
+      const nextToken = createRenderToken();
+      activeTokenRef.current = nextToken;
+      renderStartedAtRef.current = null;
+      clearConsoleLogs();
+      setPreviewStatus('compiling');
+      setPreviewError(null);
+
+      void compileSandboxHtml({
+        frontendStack: viewingVersion.frontendStack,
+        backendStack: viewingVersion.backendStack,
+        entryFile: viewingVersion.entryFile,
+        files: effectiveFiles,
+        renderToken: nextToken,
+        theme,
+        enableInspect: true,
       })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : String(err);
-        const stack = err instanceof Error ? err.stack : undefined;
-        setPreviewStatus('error');
-        setPreviewError({
-          phase: 'compile',
-          message,
-          stack,
-          versionId: viewingVersion.id,
+        .then((result) => {
+          if (cancelled) return;
+          if (unsavedFileCount === 0 && !isViewingHistory && viewingVersion.source === 'ai') {
+            renderStartedAtRef.current = {
+              versionId: viewingVersion.id,
+              token: nextToken,
+              startedAt: Date.now(),
+            };
+          } else {
+            renderStartedAtRef.current = null;
+          }
+          setSrcdoc(result.srcdoc);
+          setIframeKey((k) => k + 1);
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          renderStartedAtRef.current = null;
+          const message = err instanceof Error ? err.message : String(err);
+          const stack = err instanceof Error ? err.stack : undefined;
+          setPreviewStatus('error');
+          setPreviewError({
+            phase: 'compile',
+            message,
+            stack,
+            versionId: viewingVersion.id,
+          });
         });
-      });
+    };
+
+    if (shouldDebounce) {
+      timerId = window.setTimeout(runCompile, DRAFT_DEBOUNCE_MS);
+    } else {
+      runCompile();
+    }
 
     return () => {
       cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
     };
   }, [
+    clearConsoleLogs,
     currentSession?.id,
-    viewingVersion,
-    viewingFiles,
+    effectiveFiles,
+    isViewingHistory,
     sandboxRestartKey,
-    theme,
-    viewingVersionId,
     setPreviewError,
     setPreviewStatus,
+    theme,
+    unsavedFileCount,
+    viewingFiles,
+    viewingVersion,
+    viewingVersionId,
   ]);
 
   const handleJumpToCode = (fileHint?: string) => {
-    if (fileHint && viewingFiles) {
+    if (fileHint && effectiveFiles.length > 0) {
       const normalizedHint = fileHint.replace(/^\.\/+/, '');
-      const matched = viewingFiles.find(
+      const matched = effectiveFiles.find(
         (f) => f.path === normalizedHint || f.path.endsWith(`/${normalizedHint}`),
       );
       if (matched) {
@@ -175,6 +569,16 @@ export function SandboxPreviewStage() {
       }
     }
     setRightTab('code');
+  };
+
+  const handleCommitDraft = async () => {
+    if (committingDraft || isGenerating) return;
+    setCommittingDraft(true);
+    try {
+      await commitDraftFiles();
+    } finally {
+      setCommittingDraft(false);
+    }
   };
 
   const showEmptyPlaceholder = !srcdoc && !previewError;
@@ -204,60 +608,132 @@ export function SandboxPreviewStage() {
         </div>
       ) : (
         <>
-          {/* 全屏退出悬浮条 */}
-          {isFullscreenPreview && (
-            <div className="absolute right-4 top-3 z-40 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 shadow-lg backdrop-blur">
-              <span className="text-[11.5px] text-[var(--text-secondary)]">
-                全屏预览 · 按 <kbd className="rounded border border-[var(--border-default)] px-1 font-mono text-[10.5px]">Esc</kbd> 退出
-              </span>
-              <button
-                type="button"
-                onClick={() => setFullscreenPreview(false)}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                <Minimize2 className="h-3 w-3" />
-                <span>退出</span>
-              </button>
-            </div>
-          )}
+          {/* 未保存草稿琥珀色热预览横幅（与 HistoryReadonlyBanner 视觉一致） */}
+          {unsavedFileCount > 0 && !isFullscreenPreview && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-[var(--status-warning-soft)] px-4 py-2 text-[12px]">
+              <div className="flex items-center gap-2 text-[var(--text-primary)]">
+                <PencilLine className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+                <span>
+                  正在热预览未保存的本地草稿（
+                  <strong className="font-mono tabular-nums font-semibold">
+                    {unsavedFileCount}
+                  </strong>{' '}
+                  个文件已修改）
+                </span>
+              </div>
 
-          {/* 多轮生成期间保留旧画布时，右上角提供一键切入实时写码直播 */}
-          {isGenerating && srcdoc && (
-            <div className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
-              <span>
-                {streamingActiveFilePath
-                  ? `正在写入 ${streamingActiveFilePath}`
-                  : streamingReasoning
-                    ? `深度思考中 (${streamingReasoning.length.toLocaleString()} 字)`
-                    : '正在生成新版本'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setLiveBuildOverlayMode('live')}
-                className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
-              >
-                <Code2 className="h-3 w-3" />
-                <span>实时看写码</span>
-              </button>
-            </div>
-          )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={committingDraft || isGenerating}
+                  onClick={discardDraftFiles}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <Undo2 className="h-3 w-3" />
+                  <span>放弃草稿</span>
+                </button>
 
-          {/* 编译或历史版本切换加载胶囊 */}
-          {!isGenerating && (previewStatus === 'compiling' || Boolean(loadingVersionId)) && srcdoc && !previewError && (
-            <div className="pointer-events-none absolute right-4 top-3 z-30 flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/90 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] shadow-sm backdrop-blur">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>{loadingVersionId ? '加载版本快照…' : '正在编译沙箱…'}</span>
+                <button
+                  type="button"
+                  disabled={committingDraft || isGenerating}
+                  onClick={() => void handleCommitDraft()}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--action-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {committingDraft ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Save className="h-3 w-3" />
+                  )}
+                  <span>保存为新版本</span>
+                </button>
+              </div>
             </div>
           )}
 
           {/* 主预览容器：支持桌面 / 平板 / 手机三端视口切换 */}
           <div
             className={cn(
-              'relative flex flex-1 items-center justify-center overflow-auto',
+              'relative flex min-h-0 flex-1 items-center justify-center overflow-auto',
               viewport === 'desktop' ? 'p-0' : 'p-6',
             )}
           >
+            {/* 全屏退出悬浮条 */}
+            {isFullscreenPreview && (
+              <div className="absolute right-4 top-3 z-40 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 shadow-lg backdrop-blur">
+                <span className="text-[11.5px] text-[var(--text-secondary)]">
+                  全屏预览 · 按{' '}
+                  <kbd className="rounded border border-[var(--border-default)] px-1 font-mono text-[10.5px]">
+                    Esc
+                  </kbd>{' '}
+                  退出
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFullscreenPreview(false)}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Minimize2 className="h-3 w-3" />
+                  <span>退出</span>
+                </button>
+              </div>
+            )}
+
+            {/* 视觉点选激活提示胶囊（全屏时隐藏） */}
+            {!isFullscreenPreview && inspectMode && previewStatus === 'ready' && !isGenerating && (
+              <div className="absolute left-1/2 top-2.5 z-30 flex h-7 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--accent-focus)]/40 bg-[var(--bg-surface)]/95 px-3 text-[11.5px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur select-none">
+                <Crosshair className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                <span className="whitespace-nowrap">
+                  点击元素定位修改 · Shift 多选(最多3个) · Esc 退出
+                </span>
+                {inspectAnchors.length > 0 && (
+                  <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] text-[var(--accent-focus)]">
+                    {inspectAnchors.length}/3
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setInspectMode(false)}
+                  aria-label="退出视觉点选"
+                  className="flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {/* 多轮生成期间保留旧画布时，右上角提供一键切入实时写码直播 */}
+            {isGenerating && srcdoc && (
+              <div className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
+                <span>
+                  {streamingActiveFilePath
+                    ? `正在写入 ${streamingActiveFilePath}`
+                    : streamingReasoning
+                      ? `深度思考中 (${streamingReasoning.length.toLocaleString()} 字)`
+                      : '正在生成新版本'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLiveBuildOverlayMode('live')}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  <Code2 className="h-3 w-3" />
+                  <span>实时看写码</span>
+                </button>
+              </div>
+            )}
+
+            {/* 编译或历史版本切换加载胶囊 */}
+            {!isGenerating &&
+              (previewStatus === 'compiling' || Boolean(loadingVersionId)) &&
+              srcdoc &&
+              !previewError && (
+                <div className="pointer-events-none absolute right-4 top-3 z-30 flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/90 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] shadow-sm backdrop-blur">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>{loadingVersionId ? '加载版本快照…' : '正在编译沙箱…'}</span>
+                </div>
+              )}
+
             {showEmptyPlaceholder ? (
               <div className="flex max-w-sm flex-col items-center justify-center gap-3 text-center px-6">
                 <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
@@ -301,7 +777,9 @@ export function SandboxPreviewStage() {
             )}
 
             {/* 拖拽双栏时覆盖透明遮罩，防止鼠标滑入 iframe 导致事件丢失卡顿 */}
-            {isResizingPane && <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" />}
+            {isResizingPane && (
+              <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" />
+            )}
 
             {/* 编译或运行时错误诊断浮层 */}
             {previewError && (
@@ -309,13 +787,16 @@ export function SandboxPreviewStage() {
                 error={previewError}
                 isGenerating={isGenerating}
                 hasPreviousVersion={hasPreviousVersion}
-                onFixWithAI={() => void fixPreviewError()}
+                onFixWithAI={(overrideError) => void fixPreviewError(overrideError)}
                 onRetryCompile={restartSandbox}
                 onJumpToCode={handleJumpToCode}
                 onRollbackPrevious={() => void rollbackToPreviousVersion()}
               />
             )}
           </div>
+
+          {/* 底部沙箱控制台抽屉（全屏预览时隐藏） */}
+          {!isFullscreenPreview && <SandboxConsoleDrawer />}
         </>
       )}
     </div>

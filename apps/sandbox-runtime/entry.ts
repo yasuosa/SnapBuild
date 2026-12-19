@@ -9,6 +9,9 @@ import * as Clsx from 'clsx';
 import * as TailwindMerge from 'tailwind-merge';
 // 使用带模板编译器的完整浏览器运行时，确保 Vue 3 template 字符串可离线渲染
 import * as Vue from 'vue/dist/vue.esm-browser.prod.js';
+import * as FramerMotion from 'framer-motion';
+import * as DateFns from 'date-fns';
+import * as Zod from 'zod';
 
 declare global {
   interface Window {
@@ -27,4 +30,7 @@ window.__SNAP_VENDOR__ = {
   clsx: Clsx,
   'tailwind-merge': TailwindMerge,
   vue: Vue,
+  'framer-motion': FramerMotion,
+  'date-fns': DateFns,
+  zod: Zod,
 };

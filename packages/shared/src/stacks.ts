@@ -13,6 +13,9 @@ export const SANDBOX_VENDOR_PACKAGES = [
   'clsx',
   'tailwind-merge',
   'vue',
+  'framer-motion',
+  'date-fns',
+  'zod',
 ] as const;
 
 export interface StackOption<T extends string> {

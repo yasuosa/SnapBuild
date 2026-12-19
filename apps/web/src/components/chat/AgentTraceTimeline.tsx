@@ -5,10 +5,13 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
+  ClipboardList,
   Clock,
   ExternalLink,
   FileCode2,
   FolderSearch,
+  ListChecks,
   Loader2,
   Plug,
   Puzzle,
@@ -21,6 +24,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AgentMode,
+  AgentTaskItem,
   ApprovalDecision,
   GenerationRunStatus,
   GenerationStep,
@@ -47,6 +52,8 @@ interface AgentTraceTimelineProps {
   versionNumber?: number;
   isNoCodeCompleted?: boolean;
   defaultCollapsed?: boolean;
+  archivedTasks?: AgentTaskItem[];
+  runMode?: AgentMode;
   onSelectFile?: (path: string, preferDiff?: boolean) => void;
   onRetryGenerateCode?: () => void;
 }
@@ -179,6 +186,8 @@ export function AgentTraceTimeline({
   versionNumber,
   isNoCodeCompleted = false,
   defaultCollapsed,
+  archivedTasks,
+  runMode,
   onSelectFile,
   onRetryGenerateCode,
 }: AgentTraceTimelineProps) {
@@ -204,6 +213,19 @@ export function AgentTraceTimeline({
 
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [archivedTasksOpen, setArchivedTasksOpen] = useState(false);
+
+  const archivedTaskStats = useMemo(() => {
+    if (!archivedTasks || archivedTasks.length === 0) return null;
+    const completed = archivedTasks.filter((t) => t.status === 'completed').length;
+    return {
+      completed,
+      total: archivedTasks.length,
+      allDone: completed === archivedTasks.length,
+    };
+  }, [archivedTasks]);
+
+  const isPlanMode = runMode === 'plan';
 
   // 流式完成后若步数 > 4 且用户未手动切换折叠态，智能收拢为摘要胶囊
   useEffect(() => {
@@ -409,6 +431,10 @@ export function AgentTraceTimeline({
       !isFallback &&
       step.kind === 'tool_call' &&
       step.toolName === 'run_skill_script';
+    const isTaskUpdate =
+      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'update_task_list';
+    const isSubmitPlan =
+      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'submit_plan';
     const isMcpTool = !isApproval && !isFallback && step.toolSource === 'mcp';
     const isPluginTool = !isApproval && !isFallback && step.toolSource === 'plugin';
 
@@ -454,6 +480,7 @@ export function AgentTraceTimeline({
       : isSkillScript
         ? getStringArg(step.argsPreview, ['script', 'path', 'file'])
         : null;
+    const planTitleArg = isSubmitPlan ? getStringArg(step.argsPreview, ['title']) : null;
 
     const approvalDecision = isApproval ? getApprovalDecision(step) : null;
     const approvalApproved =
@@ -492,6 +519,14 @@ export function AgentTraceTimeline({
     } else if (step.toolName === 'delete_file') {
       verbLabel = 'Delete';
       verbClass = 'bg-[var(--status-danger-soft)] font-semibold text-[var(--status-danger)]';
+    } else if (isTaskUpdate) {
+      verbLabel = '更新任务清单';
+      verbClass =
+        'border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]';
+    } else if (isSubmitPlan) {
+      verbLabel = '提交执行计划';
+      verbClass =
+        'border border-[var(--status-success)]/35 bg-[var(--status-success-soft)] font-medium text-[var(--status-success)]';
     } else if (isSkillLoad) {
       verbLabel = 'Skill';
       verbClass =
@@ -553,6 +588,12 @@ export function AgentTraceTimeline({
       }
       if (isSkillScript) {
         return <Terminal className="h-3 w-3 shrink-0 text-[var(--status-warning)]" />;
+      }
+      if (isTaskUpdate) {
+        return <ListChecks className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />;
+      }
+      if (isSubmitPlan) {
+        return <ClipboardList className="h-3 w-3 shrink-0 text-[var(--status-success)]" />;
       }
       if (isSkillResource) {
         return <FileCode2 className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />;
@@ -736,6 +777,14 @@ export function AgentTraceTimeline({
                       </span>
                     )}
                   </span>
+                ) : isSubmitPlan ? (
+                  <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                    {planTitleArg ?? (step.resultSummary ? step.resultSummary.split('\n')[0] : '只读执行计划')}
+                  </span>
+                ) : isTaskUpdate ? (
+                  <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                    {step.resultSummary ? step.resultSummary.split('\n')[0] : '同步当前任务进度'}
+                  </span>
                 ) : isMcpTool || isPluginTool ? (
                   <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
                     {step.toolName}
@@ -839,13 +888,30 @@ export function AgentTraceTimeline({
             )}
 
             <span className="truncate font-medium text-[var(--text-primary)]">
-              Agent 模式 · 完成{' '}
-              <span className="font-mono tabular-nums">{summaryInfo.toolCount}</span> 步工具调用
+              {isPlanMode ? '规划模式' : 'Agent 模式'} · 完成{' '}
+              <span className="font-mono tabular-nums">{summaryInfo.toolCount}</span> 步
+              {isPlanMode ? '分析' : '工具调用'}
               {summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''}
             </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {archivedTaskStats && (
+              <span
+                title={`本轮任务清单：已完成 ${archivedTaskStats.completed}/${archivedTaskStats.total} 项`}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium leading-none',
+                  archivedTaskStats.allDone
+                    ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]',
+                )}
+              >
+                <ListChecks className="h-2.5 w-2.5" />
+                <span>
+                  {archivedTaskStats.completed}/{archivedTaskStats.total}
+                </span>
+              </span>
+            )}
             {activeSkills.length > 0 && (
               <span className="hidden lg:inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                 ✦ {activeSkills.length} Skill
@@ -902,9 +968,11 @@ export function AgentTraceTimeline({
           <span className="truncate font-medium text-[var(--text-primary)]">
             {isStreaming
               ? stepIndex > 0 && maxSteps > 0
-                ? `Agent 执行中 · 第 ${stepIndex}/${maxSteps} 轮`
-                : 'Agent 正在规划与调用工具…'
-              : `Agent 轨迹 · ${summaryInfo.toolCount} 步调用${
+                ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
+                : isPlanMode
+                  ? '正在只读分析项目并制定执行计划…'
+                  : 'Agent 正在规划与调用工具…'
+              : `${isPlanMode ? '规划轨迹' : 'Agent 轨迹'} · ${summaryInfo.toolCount} 步${isPlanMode ? '分析' : '调用'}${
                   summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''
                 }`}
           </span>
@@ -955,6 +1023,80 @@ export function AgentTraceTimeline({
           )}
         </div>
       </div>
+
+      {/* 已归档任务完成摘要条（存在 completedTasksByRunId 时展示） */}
+      {!isStreaming && archivedTasks && archivedTasks.length > 0 && archivedTaskStats && (
+        <div className="border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45">
+          <button
+            type="button"
+            onClick={() => setArchivedTasksOpen((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] hover:bg-[var(--bg-hover)]/60 transition-colors cursor-pointer"
+          >
+            <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+              <ListChecks
+                className={cn(
+                  'h-3.5 w-3.5 shrink-0',
+                  archivedTaskStats.allDone
+                    ? 'text-[var(--status-success)]'
+                    : 'text-[var(--accent-focus)]',
+                )}
+              />
+              <span className="truncate">
+                任务清单归档 · 已完成 {archivedTaskStats.completed}/{archivedTaskStats.total} 项
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1.5">
+              <span className="h-1 w-12 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                <span
+                  style={{
+                    width: `${Math.round((archivedTaskStats.completed / archivedTaskStats.total) * 100)}%`,
+                  }}
+                  className={cn(
+                    'block h-full rounded-full transition-all',
+                    archivedTaskStats.allDone
+                      ? 'bg-[var(--status-success)]'
+                      : 'bg-[var(--accent-focus)]',
+                  )}
+                />
+              </span>
+              {archivedTasksOpen ? (
+                <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronRight className="h-3 w-3 text-[var(--text-muted)]" />
+              )}
+            </span>
+          </button>
+
+          {archivedTasksOpen && (
+            <div className="space-y-1 border-t border-[var(--border-subtle)]/60 px-3 py-2">
+              {archivedTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="flex items-start gap-2 text-[11.5px] leading-snug"
+                >
+                  {task.status === 'completed' ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+                  ) : task.status === 'in_progress' ? (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                  ) : (
+                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  )}
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 break-words',
+                      task.status === 'completed'
+                        ? 'text-[var(--text-muted)] line-through decoration-[var(--border-strong)]'
+                        : 'text-[var(--text-secondary)]',
+                    )}
+                  >
+                    {task.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 顶部激活技能微标行 */}
       {activeSkills.length > 0 && (

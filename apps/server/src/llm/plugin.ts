@@ -70,6 +70,8 @@ export interface LLMGenerateContext {
   errorContext?: {
     message: string;
     stack?: string;
+    consoleLogs?: string[];
+    autoHeal?: boolean;
   };
 }
 

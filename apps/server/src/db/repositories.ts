@@ -18,6 +18,8 @@ import {
   type ClaimedAssetsSummary,
   type CustomTemplateItem,
   type EmailCodePurpose,
+  type ExploreCategory,
+  type ExploreReviewStatus,
   type FrontendStack,
   type GenerationRun,
   type GenerationRunStatus,
@@ -40,6 +42,7 @@ import {
   type PluginPermission,
   type PluginRuntimeToolSummary,
   type PluginSourceType,
+  type PublicExploreResponse,
   type PublicShareFile,
   type PublicShareMeta,
   type PublicShowcaseItem,
@@ -355,7 +358,7 @@ function mapGenerationRunRow(row: Row): GenerationRun {
     messageId: row.message_id == null ? null : String(row.message_id),
     baseVersionId: row.base_version_id == null ? null : String(row.base_version_id),
     resultVersionId: row.result_version_id == null ? null : String(row.result_version_id),
-    mode: String(row.mode) === 'fast' ? 'fast' : 'agent',
+    mode: String(row.mode) === 'fast' ? 'fast' : String(row.mode) === 'plan' ? 'plan' : 'agent',
     providerId: String(row.provider_id),
     modelName: String(row.model_name),
     activeSkills,
@@ -620,6 +623,55 @@ function mapCustomTemplateRow(row: Row): CustomTemplateItem {
   };
 }
 
+const EXPLORE_CATEGORY_LABELS: Record<ExploreCategory, string> = {
+  landing: '落地页',
+  dashboard: '数据看板',
+  saas: 'SaaS',
+  tool: '效率工具',
+  ai: 'AI 应用',
+  ecommerce: '电商',
+  other: '其他',
+};
+
+const VALID_EXPLORE_CATEGORIES = new Set<ExploreCategory>([
+  'landing',
+  'dashboard',
+  'saas',
+  'tool',
+  'ai',
+  'ecommerce',
+  'other',
+]);
+
+function normalizeExploreReviewStatus(raw: unknown): ExploreReviewStatus {
+  const val = String(raw ?? 'none');
+  if (val === 'pending' || val === 'approved' || val === 'rejected') {
+    return val;
+  }
+  return 'none';
+}
+
+function normalizeExploreCategory(raw: unknown): ExploreCategory {
+  const val = String(raw ?? 'other') as ExploreCategory;
+  return VALID_EXPLORE_CATEGORIES.has(val) ? val : 'other';
+}
+
+function normalizeExploreTags(raw: unknown): string[] {
+  const arr = Array.isArray(raw) ? raw : parseJsonSafe<unknown>(raw, []);
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const tag = item.trim().slice(0, 24);
+    if (!tag || seen.has(tag.toLowerCase())) continue;
+    seen.add(tag.toLowerCase());
+    out.push(tag);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
 function mapShareRow(row: Row): ShareRecord {
   const slug = String(row.slug);
   const passwordHash = row.password_hash == null ? null : String(row.password_hash);
@@ -663,6 +715,11 @@ function mapShareRow(row: Row): ShareRecord {
     viewCount: Number(row.view_count),
     forkCount: Number(row.fork_count),
     reportCount: Number(row.report_count),
+    likeCount: Number(row.like_count ?? 0),
+    exploreStatus: normalizeExploreReviewStatus(row.explore_status),
+    exploreCategory: normalizeExploreCategory(row.explore_category),
+    exploreTags: normalizeExploreTags(row.explore_tags_json),
+    exploreRejectReason: row.explore_reject_reason == null ? null : String(row.explore_reject_reason),
     expiresAt: row.expires_at == null ? null : Number(row.expires_at),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
@@ -702,13 +759,18 @@ export function toAdminShareItem(record: ShareRecord): AdminShareItem {
     viewCount: record.viewCount,
     forkCount: record.forkCount,
     reportCount: record.reportCount,
+    likeCount: record.likeCount ?? 0,
+    exploreStatus: record.exploreStatus ?? 'none',
+    exploreCategory: record.exploreCategory ?? 'other',
+    exploreTags: record.exploreTags ?? [],
+    exploreRejectReason: record.exploreRejectReason ?? null,
     expiresAt: record.expiresAt,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
 }
 
-export function toPublicShareMeta(record: ShareRecord): PublicShareMeta {
+export function toPublicShareMeta(record: ShareRecord, likedByMe?: boolean): PublicShareMeta {
   return {
     slug: record.slug,
     title: record.title,
@@ -722,6 +784,11 @@ export function toPublicShareMeta(record: ShareRecord): PublicShareMeta {
     hasPassword: record.hasPassword,
     viewCount: record.viewCount,
     forkCount: record.forkCount,
+    likeCount: record.likeCount ?? 0,
+    ...(likedByMe !== undefined ? { likedByMe } : {}),
+    exploreStatus: record.exploreStatus ?? 'none',
+    exploreCategory: record.exploreCategory ?? 'other',
+    exploreTags: record.exploreTags ?? [],
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -1302,7 +1369,7 @@ export function saveManualVersionAtomic(
   },
   ownerId?: string,
   strictOwnerMatch?: boolean,
-): { session: Session; version: Version; files: VersionFile[] } {
+): { session: Session; version: Version; files: VersionFile[]; systemMessage: Message } {
   const validatedFiles = validateVersionFiles(input.files);
 
   return withTransaction(db, () => {
@@ -1316,6 +1383,25 @@ export function saveManualVersionAtomic(
       parentVersion = getVersion(db, sessionId, input.parentVersionId);
       if (!parentVersion) {
         throw new AppError(404, 'VERSION_NOT_FOUND', '指定的父版本不存在');
+      }
+    }
+
+    const parentFiles = parentVersion ? getVersionFiles(db, parentVersion.id) : [];
+    const oldMap = new Map<string, string>(parentFiles.map((f) => [f.path, f.content]));
+    const newMap = new Map<string, string>(validatedFiles.map((f) => [f.path, f.content]));
+    const addedPaths: string[] = [];
+    const modifiedPaths: string[] = [];
+    const deletedPaths: string[] = [];
+    for (const [p, content] of newMap.entries()) {
+      if (!oldMap.has(p)) {
+        addedPaths.push(p);
+      } else if (oldMap.get(p) !== content) {
+        modifiedPaths.push(p);
+      }
+    }
+    for (const p of oldMap.keys()) {
+      if (!newMap.has(p)) {
+        deletedPaths.push(p);
       }
     }
 
@@ -1339,20 +1425,38 @@ export function saveManualVersionAtomic(
 
     const now = Date.now();
     const newVersionId = crypto.randomUUID();
+    const systemMsgId = crypto.randomUUID();
     const nextVersionNumber = session.latestVersionNumber + 1;
     const title = input.title?.trim() || parentVersion?.title || `手动保存 v${nextVersionNumber}`;
     const summary = input.summary?.trim() || '在代码编辑器中手动修改并保存';
+
+    const formatPathList = (items: string[]) =>
+      items.length <= 4 ? items.join('、') : `${items.slice(0, 4).join('、')} 等 ${items.length} 个`;
+    const diffParts: string[] = [];
+    if (modifiedPaths.length > 0) {
+      diffParts.push(`修改 ${modifiedPaths.length} 个文件（${formatPathList(modifiedPaths)}）`);
+    }
+    if (addedPaths.length > 0) {
+      diffParts.push(`新增 ${addedPaths.length} 个文件（${formatPathList(addedPaths)}）`);
+    }
+    if (deletedPaths.length > 0) {
+      diffParts.push(`删除 ${deletedPaths.length} 个文件（${formatPathList(deletedPaths)}）`);
+    }
+    const diffSummaryText =
+      diffParts.length > 0 ? diffParts.join('，') : summary;
+    const systemContent = `用户手动编辑并保存了版本 v${nextVersionNumber}：${diffSummaryText}。`;
 
     db.prepare(
       `INSERT INTO versions (
         id, session_id, version_number, parent_version_id, trigger_message_id,
         source, frontend_stack, backend_stack, entry_file, title, summary, created_at
-      ) VALUES (?, ?, ?, ?, NULL, 'manual', ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?, ?, ?)`,
     ).run(
       newVersionId,
       sessionId,
       nextVersionNumber,
       parentVersion?.id ?? null,
+      systemMsgId,
       frontendStack,
       backendStack,
       entryFile,
@@ -1364,6 +1468,13 @@ export function saveManualVersionAtomic(
     const savedFiles = insertVersionFiles(db, newVersionId, validatedFiles);
 
     db.prepare(
+      `INSERT INTO messages (
+        id, session_id, role, content, base_version_id, result_version_id,
+        run_id, status, error_message, token_usage, created_at
+      ) VALUES (?, ?, 'system', ?, ?, ?, NULL, 'completed', NULL, NULL, ?)`,
+    ).run(systemMsgId, sessionId, systemContent, parentVersion?.id ?? session.activeVersionId, newVersionId, now);
+
+    db.prepare(
       `UPDATE sessions
        SET active_version_id = ?, latest_version_number = ?,
            frontend_stack = ?, backend_stack = ?, updated_at = ?
@@ -1372,7 +1483,13 @@ export function saveManualVersionAtomic(
 
     const updatedSession = getSession(db, sessionId)!;
     const createdVersion = getVersion(db, sessionId, newVersionId)!;
-    return { session: updatedSession, version: createdVersion, files: savedFiles };
+    const msgRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(systemMsgId) as Row;
+    return {
+      session: updatedSession,
+      version: createdVersion,
+      files: savedFiles,
+      systemMessage: mapMessageRow(msgRow),
+    };
   });
 }
 
@@ -1813,19 +1930,27 @@ export function createShareRecord(
     allowFork: boolean;
     passwordHash: string | null;
     expiresAt: number | null;
+    exploreStatus?: ExploreReviewStatus;
+    exploreCategory?: ExploreCategory;
+    exploreTags?: string[];
   },
 ): ShareRecord {
   const id = crypto.randomUUID();
   const now = Date.now();
   const allowFork = input.allowCodeView ? input.allowFork : false;
+  const exploreStatus = normalizeExploreReviewStatus(input.exploreStatus);
+  const exploreCategory = normalizeExploreCategory(input.exploreCategory);
+  const exploreTags = normalizeExploreTags(input.exploreTags ?? []);
 
   db.prepare(
     `INSERT INTO shared_artifacts (
       id, slug, owner_id, source_session_id, source_version_id, version_number,
       title, description, frontend_stack, backend_stack, entry_file, snapshot_files_json,
       status, allow_code_view, allow_fork, password_hash,
-      view_count, fork_count, report_count, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+      view_count, fork_count, report_count, like_count,
+      explore_status, explore_category, explore_tags_json, explore_reject_reason,
+      expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, NULL, ?, ?, ?)`,
   ).run(
     id,
     input.slug,
@@ -1842,6 +1967,9 @@ export function createShareRecord(
     input.allowCodeView ? 1 : 0,
     allowFork ? 1 : 0,
     input.passwordHash,
+    exploreStatus,
+    exploreCategory,
+    JSON.stringify(exploreTags),
     input.expiresAt,
     now,
     now,
@@ -1921,6 +2049,10 @@ export function updateShareRecord(
     status?: ShareStatus;
     disableReason?: string | null;
     featured?: boolean;
+    exploreStatus?: ExploreReviewStatus;
+    exploreCategory?: ExploreCategory;
+    exploreTags?: string[];
+    exploreRejectReason?: string | null;
   },
 ): ShareRecord | null {
   const existing = getShareRecordById(db, shareId, false);
@@ -1938,6 +2070,24 @@ export function updateShareRecord(
         ? null
         : existing.disableReason;
   const nextFeatured = patch.featured ?? existing.featured;
+  const nextExploreStatus =
+    patch.exploreStatus !== undefined
+      ? normalizeExploreReviewStatus(patch.exploreStatus)
+      : (existing.exploreStatus ?? 'none');
+  const nextExploreCategory =
+    patch.exploreCategory !== undefined
+      ? normalizeExploreCategory(patch.exploreCategory)
+      : (existing.exploreCategory ?? 'other');
+  const nextExploreTags =
+    patch.exploreTags !== undefined
+      ? normalizeExploreTags(patch.exploreTags)
+      : (existing.exploreTags ?? []);
+  const nextExploreRejectReason =
+    patch.exploreRejectReason !== undefined
+      ? patch.exploreRejectReason
+      : nextExploreStatus !== 'rejected'
+        ? null
+        : (existing.exploreRejectReason ?? null);
   const now = Date.now();
 
   db.prepare(
@@ -1957,6 +2107,10 @@ export function updateShareRecord(
          status = ?,
          disable_reason = ?,
          featured = ?,
+         explore_status = ?,
+         explore_category = ?,
+         explore_tags_json = ?,
+         explore_reject_reason = ?,
          updated_at = ?
      WHERE id = ?`,
   ).run(
@@ -1975,6 +2129,10 @@ export function updateShareRecord(
     nextStatus,
     nextDisableReason,
     nextFeatured ? 1 : 0,
+    nextExploreStatus,
+    nextExploreCategory,
+    JSON.stringify(nextExploreTags),
+    nextExploreRejectReason,
     now,
     shareId,
   );
@@ -1989,6 +2147,9 @@ export function adminUpdateShareRecord(
     status?: ShareStatus;
     disableReason?: string | null;
     featured?: boolean;
+    exploreStatus?: ExploreReviewStatus;
+    exploreCategory?: ExploreCategory;
+    exploreRejectReason?: string | null;
   },
 ): ShareRecord | null {
   const existing = getShareRecordById(db, shareId, true);
@@ -2004,6 +2165,20 @@ export function adminUpdateShareRecord(
         ? null
         : existing.disableReason;
   const nextFeatured = patch.featured ?? existing.featured;
+  const nextExploreStatus =
+    patch.exploreStatus !== undefined
+      ? normalizeExploreReviewStatus(patch.exploreStatus)
+      : (existing.exploreStatus ?? 'none');
+  const nextExploreCategory =
+    patch.exploreCategory !== undefined
+      ? normalizeExploreCategory(patch.exploreCategory)
+      : (existing.exploreCategory ?? 'other');
+  const nextExploreRejectReason =
+    patch.exploreRejectReason !== undefined
+      ? patch.exploreRejectReason
+      : nextExploreStatus !== 'rejected'
+        ? null
+        : (existing.exploreRejectReason ?? null);
   const now = Date.now();
 
   db.prepare(
@@ -2011,9 +2186,21 @@ export function adminUpdateShareRecord(
      SET status = ?,
          disable_reason = ?,
          featured = ?,
+         explore_status = ?,
+         explore_category = ?,
+         explore_reject_reason = ?,
          updated_at = ?
      WHERE id = ?`,
-  ).run(nextStatus, nextDisableReason, nextFeatured ? 1 : 0, now, shareId);
+  ).run(
+    nextStatus,
+    nextDisableReason,
+    nextFeatured ? 1 : 0,
+    nextExploreStatus,
+    nextExploreCategory,
+    nextExploreRejectReason,
+    now,
+    shareId,
+  );
 
   return getShareRecordById(db, shareId, true);
 }
@@ -2022,6 +2209,7 @@ export function listAdminSharesPaginated(
   db: DatabaseSync,
   filter: {
     status?: ShareStatus;
+    exploreStatus?: ExploreReviewStatus;
     q?: string;
     page: number;
     pageSize: number;
@@ -2035,6 +2223,11 @@ export function listAdminSharesPaginated(
     params.push(filter.status);
   } else {
     whereParts.push("status != 'deleted'");
+  }
+
+  if (filter.exploreStatus) {
+    whereParts.push('explore_status = ?');
+    params.push(filter.exploreStatus);
   }
 
   const q = filter.q?.trim().toLowerCase();
@@ -3134,7 +3327,7 @@ export function listAdminRunsPaginated(
     id: String(row.id),
     sessionId: String(row.session_id),
     sessionTitle: row.session_title == null ? '已删除会话' : String(row.session_title),
-    mode: String(row.mode) === 'fast' ? 'fast' : 'agent',
+    mode: String(row.mode) === 'fast' ? 'fast' : String(row.mode) === 'plan' ? 'plan' : 'agent',
     providerId: String(row.provider_id),
     modelName: String(row.model_name),
     status: String(row.status) as GenerationRunStatus,
@@ -4807,6 +5000,7 @@ export function listPublicShowcaseShares(
   db: DatabaseSync,
   limit = 6,
   now = Date.now(),
+  actorKey?: string,
 ): PublicShowcaseResponse {
   const safeLimit = Math.max(1, Math.min(24, Math.floor(Number(limit) || 6)));
   const totalRow = db
@@ -4823,6 +5017,7 @@ export function listPublicShowcaseShares(
   const rows = db
     .prepare(
       `SELECT
+         sa.id,
          sa.slug,
          sa.title,
          sa.description,
@@ -4831,6 +5026,9 @@ export function listPublicShowcaseShares(
          sa.featured,
          sa.view_count,
          sa.fork_count,
+         sa.like_count,
+         sa.explore_category,
+         sa.explore_tags_json,
          sa.allow_fork,
          sa.allow_code_view,
          sa.created_at,
@@ -4841,10 +5039,12 @@ export function listPublicShowcaseShares(
        WHERE sa.status = 'active'
          AND sa.password_hash IS NULL
          AND (sa.expires_at IS NULL OR sa.expires_at > ?)
-       ORDER BY sa.featured DESC, sa.fork_count DESC, sa.view_count DESC, sa.updated_at DESC
+       ORDER BY sa.featured DESC, (sa.explore_status = 'approved') DESC, sa.like_count DESC, sa.fork_count DESC, sa.view_count DESC, sa.updated_at DESC
        LIMIT ?`,
     )
     .all(now, safeLimit) as Row[];
+
+  const likedIds = actorKey ? getActorLikedShareIds(db, actorKey, rows.map((r) => String(r.id))) : new Set<string>();
 
   const items: PublicShowcaseItem[] = rows.map((row) => ({
     slug: String(row.slug),
@@ -4855,6 +5055,10 @@ export function listPublicShowcaseShares(
     featured: Number(row.featured ?? 0) === 1,
     viewCount: Number(row.view_count ?? 0),
     forkCount: Number(row.fork_count ?? 0),
+    likeCount: Number(row.like_count ?? 0),
+    ...(actorKey ? { likedByMe: likedIds.has(String(row.id)) } : {}),
+    exploreCategory: normalizeExploreCategory(row.explore_category),
+    exploreTags: normalizeExploreTags(row.explore_tags_json),
     allowFork: Number(row.allow_fork ?? 0) === 1,
     allowCodeView: Number(row.allow_code_view ?? 0) === 1,
     authorName: row.author_name == null ? null : String(row.author_name),
@@ -4863,4 +5067,265 @@ export function listPublicShowcaseShares(
   }));
 
   return { items, total };
+}
+
+export interface SessionContextSummaryRow {
+  summary: string;
+  compactedCount: number;
+  updatedAt: number | null;
+}
+
+export function getSessionContextSummary(
+  db: DatabaseSync,
+  sessionId: string,
+): SessionContextSummaryRow {
+  const row = db
+    .prepare(
+      'SELECT context_summary, context_compacted_count, context_summary_updated_at FROM sessions WHERE id = ?',
+    )
+    .get(sessionId) as Row | undefined;
+  return {
+    summary: row ? String(row.context_summary ?? '') : '',
+    compactedCount: row ? Number(row.context_compacted_count ?? 0) : 0,
+    updatedAt: row && row.context_summary_updated_at != null ? Number(row.context_summary_updated_at) : null,
+  };
+}
+
+export function updateSessionContextSummary(
+  db: DatabaseSync,
+  sessionId: string,
+  summary: string,
+  compactedCount: number,
+  updatedAt = Date.now(),
+): void {
+  db.prepare(
+    `UPDATE sessions
+     SET context_summary = ?, context_compacted_count = ?, context_summary_updated_at = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(summary, Math.max(0, Math.floor(compactedCount)), updatedAt, updatedAt, sessionId);
+}
+
+export function insertSystemMessage(
+  db: DatabaseSync,
+  sessionId: string,
+  content: string,
+  baseVersionId: string | null = null,
+  resultVersionId: string | null = null,
+): Message {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO messages (
+      id, session_id, role, content, base_version_id, result_version_id,
+      run_id, status, error_message, token_usage, created_at
+    ) VALUES (?, ?, 'system', ?, ?, ?, NULL, 'completed', NULL, NULL, ?)`,
+  ).run(id, sessionId, content, baseVersionId, resultVersionId, now);
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Row;
+  return mapMessageRow(row);
+}
+
+export function hasActorLikedShare(
+  db: DatabaseSync,
+  shareId: string,
+  actorKey: string,
+): boolean {
+  const row = db
+    .prepare('SELECT 1 AS ok FROM share_likes WHERE share_id = ? AND actor_key = ? LIMIT 1')
+    .get(shareId, actorKey) as Row | undefined;
+  return Boolean(row);
+}
+
+function getActorLikedShareIds(
+  db: DatabaseSync,
+  actorKey: string,
+  shareIds: string[],
+): Set<string> {
+  const result = new Set<string>();
+  if (!actorKey || shareIds.length === 0) {
+    return result;
+  }
+  const placeholders = shareIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT share_id FROM share_likes WHERE actor_key = ? AND share_id IN (${placeholders})`)
+    .all(actorKey, ...shareIds) as Row[];
+  for (const r of rows) {
+    result.add(String(r.share_id));
+  }
+  return result;
+}
+
+export function toggleShareLikeAtomic(
+  db: DatabaseSync,
+  shareId: string,
+  actorKey: string,
+): { liked: boolean; likeCount: number } {
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT 1 AS ok FROM share_likes WHERE share_id = ? AND actor_key = ?')
+      .get(shareId, actorKey) as Row | undefined;
+    let liked: boolean;
+    if (existing) {
+      db.prepare('DELETE FROM share_likes WHERE share_id = ? AND actor_key = ?').run(
+        shareId,
+        actorKey,
+      );
+      db.prepare(
+        'UPDATE shared_artifacts SET like_count = MAX(0, like_count - 1) WHERE id = ?',
+      ).run(shareId);
+      liked = false;
+    } else {
+      db.prepare(
+        'INSERT INTO share_likes (share_id, actor_key, created_at) VALUES (?, ?, ?)',
+      ).run(shareId, actorKey, Date.now());
+      db.prepare('UPDATE shared_artifacts SET like_count = like_count + 1 WHERE id = ?').run(
+        shareId,
+      );
+      liked = true;
+    }
+    const row = db
+      .prepare('SELECT like_count FROM shared_artifacts WHERE id = ?')
+      .get(shareId) as Row | undefined;
+    return {
+      liked,
+      likeCount: Number(row?.like_count ?? 0),
+    };
+  });
+}
+
+export function listPublicExploreShares(
+  db: DatabaseSync,
+  filter: {
+    q?: string;
+    category?: string;
+    stack?: string;
+    sort?: 'featured' | 'popular' | 'newest';
+    page: number;
+    pageSize: number;
+    actorKey?: string;
+    now?: number;
+  },
+): PublicExploreResponse {
+  const now = filter.now ?? Date.now();
+  const baseWhere =
+    "sa.status = 'active' AND sa.password_hash IS NULL AND (sa.expires_at IS NULL OR sa.expires_at > ?) AND sa.explore_status = 'approved'";
+
+  const catCountRows = db
+    .prepare(
+      `SELECT sa.explore_category AS category, COUNT(*) AS c
+       FROM shared_artifacts sa
+       WHERE ${baseWhere}
+       GROUP BY sa.explore_category`,
+    )
+    .all(now) as Row[];
+  const catCountMap = new Map<ExploreCategory, number>();
+  for (const r of catCountRows) {
+    const cat = normalizeExploreCategory(r.category);
+    catCountMap.set(cat, (catCountMap.get(cat) ?? 0) + Number(r.c ?? 0));
+  }
+  const categories = (Object.keys(EXPLORE_CATEGORY_LABELS) as ExploreCategory[]).map((id) => ({
+    id,
+    label: EXPLORE_CATEGORY_LABELS[id],
+    count: catCountMap.get(id) ?? 0,
+  }));
+
+  const whereParts: string[] = [baseWhere];
+  const params: SQLInputValue[] = [now];
+
+  if (filter.category && VALID_EXPLORE_CATEGORIES.has(filter.category as ExploreCategory)) {
+    whereParts.push('sa.explore_category = ?');
+    params.push(filter.category);
+  }
+
+  if (filter.stack && ['react-ts', 'react-js', 'vue-ts', 'html'].includes(filter.stack)) {
+    whereParts.push('sa.frontend_stack = ?');
+    params.push(filter.stack);
+  }
+
+  const q = filter.q?.trim().toLowerCase();
+  if (q) {
+    const escapedQ = q.replace(/[\\%_]/g, '\\$&');
+    whereParts.push(
+      "(LOWER(sa.title) LIKE ? ESCAPE '\\' OR LOWER(sa.description) LIKE ? ESCAPE '\\' OR LOWER(sa.explore_tags_json) LIKE ? ESCAPE '\\' OR LOWER(sa.slug) LIKE ? ESCAPE '\\')",
+    );
+    const pat = `%${escapedQ}%`;
+    params.push(pat, pat, pat, pat);
+  }
+
+  const whereSql = `WHERE ${whereParts.join(' AND ')}`;
+  const totalRow = db
+    .prepare(`SELECT COUNT(*) AS total FROM shared_artifacts sa ${whereSql}`)
+    .get(...params) as Row | undefined;
+  const total = Number(totalRow?.total ?? 0);
+
+  const orderBy =
+    filter.sort === 'newest'
+      ? 'sa.created_at DESC, sa.updated_at DESC'
+      : filter.sort === 'popular'
+        ? '(sa.fork_count * 3 + sa.like_count * 2 + sa.view_count) DESC, sa.updated_at DESC'
+        : 'sa.featured DESC, sa.like_count DESC, sa.fork_count DESC, sa.updated_at DESC';
+
+  const offset = (filter.page - 1) * filter.pageSize;
+  const rows = db
+    .prepare(
+      `SELECT
+         sa.id,
+         sa.slug,
+         sa.title,
+         sa.description,
+         sa.frontend_stack,
+         sa.backend_stack,
+         sa.featured,
+         sa.view_count,
+         sa.fork_count,
+         sa.like_count,
+         sa.explore_category,
+         sa.explore_tags_json,
+         sa.allow_fork,
+         sa.allow_code_view,
+         sa.created_at,
+         sa.updated_at,
+         u.display_name AS author_name
+       FROM shared_artifacts sa
+       LEFT JOIN users u ON sa.owner_id = ('usr_' || u.id)
+       ${whereSql}
+       ORDER BY ${orderBy}
+       LIMIT ? OFFSET ?`,
+    )
+    .all(...params, filter.pageSize, offset) as Row[];
+
+  const likedIds = filter.actorKey
+    ? getActorLikedShareIds(
+        db,
+        filter.actorKey,
+        rows.map((r) => String(r.id)),
+      )
+    : new Set<string>();
+
+  const items: PublicShowcaseItem[] = rows.map((row) => ({
+    slug: String(row.slug),
+    title: String(row.title),
+    description: String(row.description ?? ''),
+    frontendStack: String(row.frontend_stack) as FrontendStack,
+    backendStack: String(row.backend_stack) as BackendStack,
+    featured: Number(row.featured ?? 0) === 1,
+    viewCount: Number(row.view_count ?? 0),
+    forkCount: Number(row.fork_count ?? 0),
+    likeCount: Number(row.like_count ?? 0),
+    ...(filter.actorKey ? { likedByMe: likedIds.has(String(row.id)) } : {}),
+    exploreCategory: normalizeExploreCategory(row.explore_category),
+    exploreTags: normalizeExploreTags(row.explore_tags_json),
+    allowFork: Number(row.allow_fork ?? 0) === 1,
+    allowCodeView: Number(row.allow_code_view ?? 0) === 1,
+    authorName: row.author_name == null ? null : String(row.author_name),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  }));
+
+  return {
+    items,
+    total,
+    page: filter.page,
+    pageSize: filter.pageSize,
+    categories,
+  };
 }

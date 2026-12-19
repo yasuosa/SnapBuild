@@ -5,6 +5,7 @@ import {
   type BackendStack,
   type FrontendStack,
   type SkillItem,
+  type VisualInspectAnchor,
 } from '@snapbuild/shared';
 import type {
   LLMAgentMessage,
@@ -166,7 +167,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
     case 'react-ts':
       return [
         `- 前端栈：React 19 + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件（\`export default function App()\`）。`,
-        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`。禁止引入任何未列出的第三方 npm 包或外部 CSS 文件。',
+        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`framer-motion`、`date-fns`、`zod`。禁止引入任何未列出的第三方 npm 包或外部 CSS 文件。',
         '- 合理拆分多文件（如数据模块、子组件），使用相对路径导入（如 `./data/mockData`、`./components/StatCard`），所有样式使用 Tailwind CSS 实用类编写。',
         '- 若使用 `recharts` 绘制图表，务必为 `ResponsiveContainer` 外层提供明确高度（如 `h-64 w-full`）。',
       ].join('\n');
@@ -175,7 +176,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
       return [
         `- 前端栈：React 19 + JavaScript (JSX) + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件。`,
         '- 不要在 `.jsx`/`.js` 文件中书写 TypeScript 类型标注。',
-        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`。禁止引入外部未打包依赖或 CSS import。',
+        '- 离线沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`framer-motion`、`date-fns`、`zod`。禁止引入外部未打包依赖或 CSS import。',
         '- 合理拆分数据与组件文件，使用 Tailwind CSS 打造精致响应式界面。',
       ].join('\n');
 
@@ -274,16 +275,85 @@ ${getBackendGuidelines(backendStack, frontendStack)}
   return sections.join('\n');
 }
 
+function buildExtraContextSections(params: {
+  contextSummary?: string;
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  approvedPlanText?: string;
+  errorContext?: { message: string; stack?: string; consoleLogs?: string[]; autoHeal?: boolean };
+}): string[] {
+  const sections: string[] = [];
+
+  if (params.contextSummary && params.contextSummary.trim()) {
+    sections.push('【早期对话滚动记忆摘要（请保持一致的架构与视觉约束）】');
+    sections.push(params.contextSummary.trim());
+    sections.push('');
+  }
+
+  if (params.inspectAnchors && params.inspectAnchors.length > 0) {
+    sections.push('【用户画布视觉点选定位目标（请优先精准修改以下元素，避免误改无关布局）】');
+    for (let i = 0; i < params.inspectAnchors.length; i++) {
+      const a = params.inspectAnchors[i];
+      const loc = a.sourceLoc ? `源码位置：\`${a.sourceLoc}\`` : '源码位置未知（按选择器与文案定位）';
+      const txt = a.textPreview ? `，文案：「${a.textPreview}」` : '';
+      const sel = a.selectorHint ? `，选择器：\`${a.selectorHint}\`` : '';
+      sections.push(`${i + 1}. <${a.tagName}> ${loc}${txt}${sel}`);
+    }
+    sections.push('');
+  }
+
+  if (params.mentionedFiles && params.mentionedFiles.length > 0) {
+    sections.push('【用户 @ 显式指定关注文件（请优先阅读与修改这些文件）】');
+    for (const filePath of params.mentionedFiles) {
+      sections.push(`- \`${filePath}\``);
+    }
+    sections.push('');
+  }
+
+  if (params.approvedPlanText && params.approvedPlanText.trim()) {
+    sections.push(
+      '【用户已批准的执行计划（请严格按以下计划分步实现，并适时调用 update_task_list 同步进度）】',
+    );
+    sections.push(params.approvedPlanText.trim().slice(0, 4000));
+    sections.push('');
+  }
+
+  if (params.errorContext) {
+    sections.push(
+      params.errorContext.autoHeal
+        ? '【预览首渲自动捕获运行时异常，请快速定位根因并完成最小精确修复】'
+        : '【预览编译/运行报错上下文，请优先定位并修复】',
+    );
+    sections.push(`错误信息：${params.errorContext.message}`);
+    if (params.errorContext.stack) {
+      sections.push(`调用栈：\n${params.errorContext.stack.slice(0, 2000)}`);
+    }
+    if (params.errorContext.consoleLogs && params.errorContext.consoleLogs.length > 0) {
+      sections.push('最近浏览器 Console 日志：');
+      for (const line of params.errorContext.consoleLogs.slice(-12)) {
+        sections.push(`- ${line.slice(0, 300)}`);
+      }
+    }
+    sections.push('');
+  }
+
+  return sections;
+}
+
 export function buildLLMMessages(params: {
   userPrompt: string;
   baseFiles: LLMBaseFile[];
   history: LLMHistoryMessage[];
+  contextSummary?: string;
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  approvedPlanText?: string;
   attachments?: {
     images?: LLMAttachmentImage[];
     imageAssets?: LLMSessionImageAsset[];
     textFiles?: LLMAttachmentTextFile[];
   };
-  errorContext?: { message: string; stack?: string };
+  errorContext?: { message: string; stack?: string; consoleLogs?: string[]; autoHeal?: boolean };
 }): Array<
   | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
   | { role: 'assistant'; content: string }
@@ -330,14 +400,15 @@ export function buildLLMMessages(params: {
     ),
   );
 
-  if (params.errorContext) {
-    sections.push('【预览编译/运行报错上下文，请优先定位并修复】');
-    sections.push(`错误信息：${params.errorContext.message}`);
-    if (params.errorContext.stack) {
-      sections.push(`调用栈：\n${params.errorContext.stack.slice(0, 2000)}`);
-    }
-    sections.push('');
-  }
+  sections.push(
+    ...buildExtraContextSections({
+      contextSummary: params.contextSummary,
+      inspectAnchors: params.inspectAnchors,
+      mentionedFiles: params.mentionedFiles,
+      approvedPlanText: params.approvedPlanText,
+      errorContext: params.errorContext,
+    }),
+  );
 
   sections.push(`【本轮用户需求】\n${params.userPrompt}`);
   sections.push(
@@ -480,17 +551,77 @@ export function buildAgentSystemPrompt(
   return sections.join('\n');
 }
 
+export function buildPlanSystemPrompt(
+  frontendStack: FrontendStack,
+  backendStack: BackendStack,
+  options: {
+    explicitSkills: SkillItem[];
+    catalogSkills: SkillItem[];
+  },
+): string {
+  const feOpt = getFrontendStackOption(frontendStack);
+  const beOpt = getBackendStackOption(backendStack);
+  const entryFile = getDefaultEntryFile(frontendStack, backendStack);
+
+  const sections: string[] = [
+    '你是 SnapBuild 的资深全栈架构师，当前处于【只读规划模式（Plan Mode）】。你的职责是先摸清现有代码与用户诉求，再提交清晰、可执行的结构化改动计划，供用户确认后再进入构建阶段。',
+    '',
+    '## 当前目标技术栈',
+    `- 前端：${feOpt.label} (\`${frontendStack}\`)`,
+    `- 后端：${beOpt.label} (\`${backendStack}\`)`,
+    `- 默认预览入口：\`${entryFile}\``,
+    '',
+    '## 技术与目录规范',
+    getFrontendGuidelines(frontendStack, entryFile),
+    getBackendGuidelines(backendStack, frontendStack),
+    '',
+    '## 规划模式铁律（必须严格遵守）',
+    '1. **只读探索**：可使用 `list_files`、`read_file`、`search_files`、`load_skill`、`read_skill_resource`、`read_attachment` 了解现有文件与规范；当前模式不提供写文件或执行脚本工具，严禁谎称已经改完代码。',
+    '2. **必须调用 `submit_plan` 交付方案**：完成分析后，必须调用 `submit_plan` 工具提交结构化计划，包含清晰的标题、核心目标、精确的涉及文件清单（create / modify / delete 及改动说明）、3~8 条有序实施步骤与必要风险提示。',
+    '3. **简洁中文收尾**：调用 `submit_plan` 成功后立即停止调用工具，并用 1~3 句简洁中文请用户审阅方案或提出调整意见，不要输出大段源码。',
+  ];
+
+  const sortedCatalogSkills = [...options.catalogSkills].sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
+  if (sortedCatalogSkills.length > 0) {
+    sections.push(
+      '',
+      '## 可用技能目录（按需调用 `load_skill({ slug })` 参考规范）',
+      ...sortedCatalogSkills.map(
+        (skill) => `- \`${skill.slug}\`（${skill.name}）：${skill.triggerHint || skill.description}`,
+      ),
+    );
+  }
+
+  const sortedExplicitSkills = [...options.explicitSkills].sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
+  if (sortedExplicitSkills.length > 0) {
+    sections.push('', DYNAMIC_EXPLICIT_SKILLS_HEADING);
+    for (const skill of sortedExplicitSkills) {
+      sections.push(`\n### ${skill.name} (\`${skill.slug}\`)\n${skill.contentMd}`);
+    }
+  }
+
+  return sections.join('\n');
+}
+
 export function buildAgentInitialMessages(params: {
   userPrompt: string;
   baseFiles: LLMBaseFile[];
   history: LLMHistoryMessage[];
   stackChanged: boolean;
+  contextSummary?: string;
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  approvedPlanText?: string;
   attachments?: {
     images?: LLMAttachmentImage[];
     imageAssets?: LLMSessionImageAsset[];
     textFiles?: LLMAttachmentTextFile[];
   };
-  errorContext?: { message: string; stack?: string };
+  errorContext?: { message: string; stack?: string; consoleLogs?: string[]; autoHeal?: boolean };
 }): LLMAgentMessage[] {
   const messages: Array<
     | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
@@ -537,14 +668,15 @@ export function buildAgentInitialMessages(params: {
     ),
   );
 
-  if (params.errorContext) {
-    sections.push('【预览编译/运行报错上下文，请优先定位并修复】');
-    sections.push(`错误信息：${params.errorContext.message}`);
-    if (params.errorContext.stack) {
-      sections.push(`调用栈：\n${params.errorContext.stack.slice(0, 2000)}`);
-    }
-    sections.push('');
-  }
+  sections.push(
+    ...buildExtraContextSections({
+      contextSummary: params.contextSummary,
+      inspectAnchors: params.inspectAnchors,
+      mentionedFiles: params.mentionedFiles,
+      approvedPlanText: params.approvedPlanText,
+      errorContext: params.errorContext,
+    }),
+  );
 
   sections.push(`【本轮用户需求】\n${params.userPrompt}`);
 

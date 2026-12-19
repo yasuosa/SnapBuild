@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   CreateShareRequest,
+  ExploreReviewStatus,
   ForkShareResponse,
   PublicShareDetail,
   PublicShareFile,
   SharedArtifact,
+  ToggleShareLikeResponse,
   UpdateShareRequest,
 } from '@snapbuild/shared';
 import {
@@ -16,11 +18,13 @@ import {
   getShareRecordBySlug,
   getVersion,
   getVersionFiles,
+  hasActorLikedShare,
   isUserOwnerId,
   listSharesBySession,
   recordShareReportAtomic,
   recordShareViewIfNotRecent,
   softDeleteShare,
+  toggleShareLikeAtomic,
   toPublicShareMeta,
   toSharedArtifact,
   updateShareRecord,
@@ -52,6 +56,29 @@ const FRONTEND_RUNTIME_EXTENSIONS = new Set([
 
 // 按 ip + slug 记录 15 分钟内密码校验失败时间戳，防止在线暴力枚举
 const unlockFailureBuckets = new Map<string, number[]>();
+// 按 ip 记录 1 分钟内点赞次数，防刷赞（每分钟上限 30 次）
+const likeRateBuckets = new Map<string, number[]>();
+const LIKE_RATE_WINDOW_MS = 60_000;
+const LIKE_MAX_PER_MIN = 30;
+
+function assertLikeNotRateLimited(clientIp: string): void {
+  const now = Date.now();
+  if (likeRateBuckets.size > 1000) {
+    for (const [key, list] of likeRateBuckets.entries()) {
+      const valid = list.filter((t) => now - t < LIKE_RATE_WINDOW_MS);
+      if (valid.length === 0) likeRateBuckets.delete(key);
+      else likeRateBuckets.set(key, valid);
+    }
+  }
+  const key = clientIp.trim() || '127.0.0.1';
+  const existing = (likeRateBuckets.get(key) ?? []).filter((t) => now - t < LIKE_RATE_WINDOW_MS);
+  if (existing.length >= LIKE_MAX_PER_MIN) {
+    likeRateBuckets.set(key, existing);
+    throw new AppError(429, 'LIKE_RATE_LIMITED', '点赞操作过于频繁，请稍后再试');
+  }
+  existing.push(now);
+  likeRateBuckets.set(key, existing);
+}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -343,6 +370,7 @@ export function createShareForVersion(
     versionId: string;
     ownerId: string;
     input: CreateShareRequest;
+    isAdmin?: boolean;
   },
 ): SharedArtifact {
   const siteConfig = siteConfigService.getConfig(db);
@@ -369,6 +397,14 @@ export function createShareForVersion(
   const allowFork = allowCodeView ? params.input.allowFork !== false : false;
   const rawPassword = params.input.password?.trim() ?? '';
   const passwordHash = rawPassword ? hashSharePassword(rawPassword) : null;
+  if (params.input.submitToExplore && passwordHash) {
+    throw new AppError(400, 'EXPLORE_PASSWORD_FORBIDDEN', '设置了访问密码的分享暂不支持投稿至作品广场');
+  }
+  const exploreStatus: ExploreReviewStatus = params.input.submitToExplore
+    ? params.isAdmin
+      ? 'approved'
+      : 'pending'
+    : 'none';
   const expiresAt =
     typeof params.input.expiresInDays === 'number' && params.input.expiresInDays > 0
       ? Date.now() + params.input.expiresInDays * MS_PER_DAY
@@ -400,6 +436,9 @@ export function createShareForVersion(
     allowFork,
     passwordHash,
     expiresAt,
+    exploreStatus,
+    exploreCategory: params.input.exploreCategory,
+    exploreTags: params.input.exploreTags,
   });
 
   return toSharedArtifact(created);
@@ -424,6 +463,7 @@ export function updateShareByOwner(
     shareId: string;
     ownerId: string;
     input: UpdateShareRequest;
+    isAdmin?: boolean;
   },
 ): SharedArtifact {
   const existing = getShareRecordById(db, params.shareId, false);
@@ -511,6 +551,43 @@ export function updateShareByOwner(
     patch.status = params.input.status;
   }
 
+  if (params.input.exploreCategory !== undefined) {
+    patch.exploreCategory = params.input.exploreCategory;
+  }
+  if (params.input.exploreTags !== undefined) {
+    patch.exploreTags = params.input.exploreTags;
+  }
+
+  const effectivePasswordHash =
+    patch.passwordHash !== undefined ? patch.passwordHash : existing.passwordHash;
+  if (params.input.submitToExplore === true) {
+    if (effectivePasswordHash) {
+      throw new AppError(
+        400,
+        'EXPLORE_PASSWORD_FORBIDDEN',
+        '设置了访问密码的分享暂不支持投稿至作品广场',
+      );
+    }
+    if (params.isAdmin) {
+      patch.exploreStatus = 'approved';
+    } else if (existing.exploreStatus !== 'approved') {
+      patch.exploreStatus = 'pending';
+    }
+    patch.exploreRejectReason = null;
+  } else if (params.input.submitToExplore === false) {
+    patch.exploreStatus = 'none';
+    patch.exploreRejectReason = null;
+    patch.featured = false;
+  } else if (
+    effectivePasswordHash &&
+    ((existing.exploreStatus && existing.exploreStatus !== 'none') || existing.featured)
+  ) {
+    // 增设访问密码时自动撤出广场并清除精选，防止带密作品出现在广场列表
+    patch.exploreStatus = 'none';
+    patch.exploreRejectReason = null;
+    patch.featured = false;
+  }
+
   const updated = updateShareRecord(db, existing.id, patch);
   if (!updated) {
     throw new AppError(404, 'SHARE_NOT_FOUND', '分享链接不存在');
@@ -542,6 +619,7 @@ export function getPublicShare(
     userAgent: string;
     headerPassword?: string;
     unlockCookieToken?: string;
+    actorKey?: string;
   },
 ): PublicShareDetail {
   const share = assertShareAccessibleForPublic(getShareRecordBySlug(db, params.slug));
@@ -550,18 +628,19 @@ export function getPublicShare(
     headerPassword: params.headerPassword,
     unlockCookieToken: params.unlockCookieToken,
   });
+  const likedByMe = params.actorKey ? hasActorLikedShare(db, share.id, params.actorKey) : undefined;
 
   if (!unlocked) {
     return {
       locked: true,
-      share: toPublicShareMeta(share),
+      share: toPublicShareMeta(share, likedByMe),
     };
   }
 
   const viewerHash = buildPvViewerHash(params.clientIp, params.userAgent);
   const viewCount = recordShareViewIfNotRecent(db, share.id, viewerHash);
   const meta = {
-    ...toPublicShareMeta(share),
+    ...toPublicShareMeta(share, likedByMe),
     viewCount,
   };
   const files = filterShareFilesForViewer(share.snapshotFiles, share.allowCodeView);
@@ -570,6 +649,25 @@ export function getPublicShare(
     locked: false,
     share: meta,
     files,
+  };
+}
+
+export function togglePublicShareLike(
+  db: DatabaseSync,
+  params: {
+    slug: string;
+    actorKey: string;
+    clientIp: string;
+  },
+): ToggleShareLikeResponse {
+  assertLikeNotRateLimited(params.clientIp);
+  const share = assertShareAccessibleForPublic(getShareRecordBySlug(db, params.slug));
+  const res = toggleShareLikeAtomic(db, share.id, params.actorKey);
+  return {
+    ok: true,
+    slug: share.slug,
+    liked: res.liked,
+    likeCount: res.likeCount,
   };
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Compass,
   Copy,
   ExternalLink,
   Eye,
@@ -14,6 +15,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
+import type { ExploreCategory, ExploreReviewStatus } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
@@ -24,6 +26,58 @@ const EXPIRY_OPTIONS: Array<{ label: string; value: number | null }> = [
   { label: '7 天', value: 7 },
   { label: '30 天', value: 30 },
 ];
+
+const EXPLORE_CATEGORY_OPTIONS: Array<{ id: ExploreCategory; label: string }> = [
+  { id: 'landing', label: '落地页' },
+  { id: 'dashboard', label: '数据看板' },
+  { id: 'saas', label: 'SaaS' },
+  { id: 'tool', label: '效率工具' },
+  { id: 'ai', label: 'AI 应用' },
+  { id: 'ecommerce', label: '电商' },
+  { id: 'other', label: '其他' },
+];
+
+function parseExploreTagsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，]/)) {
+    const tag = part.trim().slice(0, 24);
+    if (!tag || seen.has(tag.toLowerCase())) continue;
+    seen.add(tag.toLowerCase());
+    out.push(tag);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function ExploreStatusBadge({ status }: { status?: ExploreReviewStatus }) {
+  if (!status || status === 'none') return null;
+  const styles: Record<Exclude<ExploreReviewStatus, 'none'>, { label: string; cls: string }> = {
+    pending: {
+      label: '审核中',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
+    approved: {
+      label: '已上架广场',
+      cls: 'border-[var(--status-success)]/35 bg-[var(--status-success-soft)] text-[var(--status-success)]',
+    },
+    rejected: {
+      label: '已驳回',
+      cls: 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+    },
+  };
+  const item = styles[status];
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none',
+        item.cls,
+      )}
+    >
+      {item.label}
+    </span>
+  );
+}
 
 function formatExpireDate(ts: number | null): string {
   if (!ts) return '长期有效';
@@ -81,6 +135,9 @@ export function SharePopover() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [expiresInDays, setExpiresInDays] = useState<number | null>(null);
+  const [submitToExplore, setSubmitToExplore] = useState(false);
+  const [exploreCategory, setExploreCategory] = useState<ExploreCategory>('other');
+  const [exploreTagsInput, setExploreTagsInput] = useState('');
   const [creating, setCreating] = useState(false);
 
   // 已发布交互状态
@@ -90,6 +147,8 @@ export function SharePopover() {
   const [editingPassword, setEditingPassword] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
+  const [editExploreCategory, setEditExploreCategory] = useState<ExploreCategory>('other');
+  const [editExploreTagsInput, setEditExploreTagsInput] = useState('');
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [restoring, setRestoring] = useState(false);
@@ -105,8 +164,19 @@ export function SharePopover() {
     setDescription(targetPublishVersion?.summary ?? '');
     setPassword('');
     setShowPassword(false);
+    setSubmitToExplore(false);
+    setExploreCategory('other');
+    setExploreTagsInput('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sharePopoverOpen, currentSession?.id]);
+
+  // 同步已发布分享的广场分类与标签到本地编辑态
+  const activeShareTagsKey = (activeShare?.exploreTags ?? []).join(',');
+  useEffect(() => {
+    if (!activeShare) return;
+    setEditExploreCategory(activeShare.exploreCategory ?? 'other');
+    setEditExploreTagsInput((activeShare.exploreTags ?? []).join(', '));
+  }, [activeShare?.id, activeShare?.exploreCategory, activeShareTagsKey]);
 
   if (!sharePopoverOpen || !currentSession || !targetPublishVersion) return null;
 
@@ -134,6 +204,19 @@ export function SharePopover() {
     }
   };
 
+  const hasDraftPassword = password.trim().length > 0;
+  const effectiveSubmitToExplore = submitToExplore && !hasDraftPassword;
+  const draftParsedTags = parseExploreTagsInput(exploreTagsInput);
+  const editParsedTags = parseExploreTagsInput(editExploreTagsInput);
+  const activeExploreStatus: ExploreReviewStatus = activeShare?.exploreStatus ?? 'none';
+  const isExploreSubmitted =
+    activeExploreStatus === 'pending' || activeExploreStatus === 'approved';
+  const editExploreMetaDirty = Boolean(
+    activeShare &&
+      (editExploreCategory !== (activeShare.exploreCategory ?? 'other') ||
+        editParsedTags.join(',') !== (activeShare.exploreTags ?? []).join(',')),
+  );
+
   const handleCreateShare = async () => {
     if (creating || !publicSharesAllowed) return;
     setCreating(true);
@@ -145,14 +228,27 @@ export function SharePopover() {
         allowFork: allowCodeView ? allowFork : false,
         password: password.trim() || undefined,
         expiresInDays,
+        submitToExplore: effectiveSubmitToExplore,
+        ...(effectiveSubmitToExplore
+          ? {
+              exploreCategory,
+              exploreTags: draftParsedTags,
+            }
+          : {}),
       });
       upsertSessionShare(res.share);
       const url = `${window.location.origin}/s/${res.share.slug}`;
+      const exploreHint =
+        res.share.exploreStatus === 'approved'
+          ? '，并已上架作品广场'
+          : res.share.exploreStatus === 'pending'
+            ? '，已提交作品广场审核'
+            : '';
       try {
         await navigator.clipboard.writeText(url);
-        toast.success('已生成公开预览链接并自动复制');
+        toast.success(`已生成公开预览链接并自动复制${exploreHint}`);
       } catch {
-        toast.success('已生成公开预览链接');
+        toast.success(`已生成公开预览链接${exploreHint}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '生成公开分享链接失败';
@@ -253,6 +349,64 @@ export function SharePopover() {
     }
   };
 
+  const handleToggleExploreSubmission = async () => {
+    if (!activeShare || updatingField || activeShare.hasPassword || isSharePaused) return;
+    const nextSubmit = !isExploreSubmitted;
+    setUpdatingField('explore');
+    try {
+      const res = await api.updateShare(
+        activeShare.id,
+        nextSubmit
+          ? {
+              submitToExplore: true,
+              exploreCategory: editExploreCategory,
+              exploreTags: editParsedTags,
+            }
+          : { submitToExplore: false },
+      );
+      upsertSessionShare(res.share);
+      if (nextSubmit) {
+        toast.success(
+          res.share.exploreStatus === 'approved'
+            ? '已直接上架作品广场'
+            : '已提交作品广场审核，审核通过后将公开展示',
+        );
+      } else {
+        toast.info('已撤回作品广场投稿');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '更新广场投稿状态失败';
+      toast.error('操作失败', msg);
+    } finally {
+      setUpdatingField(null);
+    }
+  };
+
+  const handleSaveExploreMeta = async (resubmit = false) => {
+    if (!activeShare || updatingField || activeShare.hasPassword || isSharePaused) return;
+    setUpdatingField('exploreMeta');
+    try {
+      const res = await api.updateShare(activeShare.id, {
+        ...(resubmit ? { submitToExplore: true } : {}),
+        exploreCategory: editExploreCategory,
+        exploreTags: editParsedTags,
+      });
+      upsertSessionShare(res.share);
+      toast.success(
+        resubmit
+          ? res.share.exploreStatus === 'approved'
+            ? '已重新上架作品广场'
+            : '已更新信息并重新提交广场审核'
+          : '广场分类与标签已保存',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存广场投稿信息失败';
+      toast.error('保存失败', msg);
+    } finally {
+      setUpdatingField(null);
+    }
+  };
+
   const handleRestorePublic = async () => {
     if (!activeShare || restoring) return;
     setRestoring(true);
@@ -285,7 +439,7 @@ export function SharePopover() {
   };
 
   return (
-    <div className="absolute right-0 top-full z-50 mt-1.5 w-[380px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl select-text">
+    <div className="absolute right-0 top-full z-50 mt-1.5 w-[392px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-72px)] overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl select-text">
       {sessionSharesLoading && !activeShare ? (
         <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-[var(--text-muted)]">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -320,9 +474,35 @@ export function SharePopover() {
               </span>
             </div>
             <span className="shrink-0 font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
-              {activeShare.viewCount} 次浏览 · {activeShare.forkCount} 次复刻
+              {activeShare.viewCount} 浏览 · {activeShare.forkCount} 复刻 ·{' '}
+              {activeShare.likeCount ?? 0} 赞
             </span>
           </div>
+
+          {/* 广场审核状态条（审核中 / 已上架 / 已驳回） */}
+          {activeExploreStatus !== 'none' && (
+            <div
+              className={cn(
+                'flex items-start justify-between gap-2 px-4 py-2 text-[11.5px]',
+                activeExploreStatus === 'approved' && 'bg-[var(--status-success-soft)]/70',
+                activeExploreStatus === 'pending' && 'bg-[var(--status-warning-soft)]/70',
+                activeExploreStatus === 'rejected' && 'bg-[var(--status-danger-soft)]/70',
+              )}
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-1.5">
+                  <Compass className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                  <span className="font-medium text-[var(--text-primary)]">作品广场投稿</span>
+                  <ExploreStatusBadge status={activeExploreStatus} />
+                </div>
+                {activeExploreStatus === 'rejected' && (
+                  <p className="text-[11px] leading-relaxed text-[var(--status-danger)]">
+                    驳回原因：{activeShare.exploreRejectReason || '暂不符合作品广场收录标准'}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 举报/暂停状态警示条与一键恢复入口 */}
           {isSharePaused && (
@@ -589,6 +769,129 @@ export function SharePopover() {
                 </div>
               )}
             </div>
+
+            {/* 投稿到作品广场（编辑态） */}
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                    <Compass className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>投稿到作品广场</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {activeShare.hasPassword
+                      ? '密码保护作品不支持投稿'
+                      : isSharePaused
+                        ? '暂停状态的分享不可投稿至广场'
+                        : activeExploreStatus === 'approved'
+                          ? '作品已在广场公开展示'
+                          : activeExploreStatus === 'pending'
+                            ? '审核通过后将展示在作品广场'
+                            : '开启后可被社区成员发现、预览与复刻'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isExploreSubmitted}
+                  disabled={Boolean(updatingField) || activeShare.hasPassword || isSharePaused}
+                  onClick={() => void handleToggleExploreSubmission()}
+                  className={cn(
+                    'relative h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                    isExploreSubmitted
+                      ? 'bg-[var(--action-primary-bg)]'
+                      : 'bg-[var(--border-strong)]',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'absolute top-0.5 left-0.5 h-4 w-4 rounded-full transition-transform',
+                      isExploreSubmitted
+                        ? 'translate-x-4 bg-[var(--action-primary-fg)]'
+                        : 'bg-white',
+                    )}
+                  />
+                </button>
+              </div>
+
+              {!activeShare.hasPassword &&
+                !isSharePaused &&
+                (isExploreSubmitted || activeExploreStatus === 'rejected') && (
+                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                        广场分类
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        {EXPLORE_CATEGORY_OPTIONS.map((opt) => {
+                          const active = editExploreCategory === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setEditExploreCategory(opt.id)}
+                              className={cn(
+                                'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                                active
+                                  ? 'border-[var(--text-primary)] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-[var(--text-secondary)]">
+                          标签（逗号分隔，最多 5 个）
+                        </span>
+                        <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                          {editParsedTags.length}/5
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={editExploreTagsInput}
+                        onChange={(e) => setEditExploreTagsInput(e.target.value)}
+                        placeholder="如：极简, 看板, 深色模式"
+                        className="h-7.5 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                      {activeExploreStatus === 'rejected' ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(updatingField)}
+                          onClick={() => void handleSaveExploreMeta(true)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[11px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 cursor-pointer"
+                        >
+                          {updatingField === 'exploreMeta' && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
+                          <span>重新提交审核</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={Boolean(updatingField) || !editExploreMetaDirty}
+                          onClick={() => void handleSaveExploreMeta(false)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer"
+                        >
+                          {updatingField === 'exploreMeta' && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
+                          <span>保存分类与标签</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+            </div>
           </div>
 
           {/* 底部有效期与撤销分享（内联二次确认） */}
@@ -753,7 +1056,13 @@ export function SharePopover() {
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setPassword(next);
+                      if (next.trim().length > 0 && submitToExplore) {
+                        setSubmitToExplore(false);
+                      }
+                    }}
                     placeholder="留空则免密"
                     className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
                   />
@@ -792,6 +1101,93 @@ export function SharePopover() {
                   })}
                 </div>
               </div>
+            </div>
+
+            {/* 投稿到作品广场（创建态） */}
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                    <Compass className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>投稿到作品广场</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {hasDraftPassword
+                      ? '密码保护作品不支持投稿'
+                      : '审核通过后将在社区作品广场公开展示'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={effectiveSubmitToExplore}
+                  disabled={hasDraftPassword}
+                  onClick={() => setSubmitToExplore((prev) => !prev)}
+                  className={cn(
+                    'relative h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                    effectiveSubmitToExplore
+                      ? 'bg-[var(--action-primary-bg)]'
+                      : 'bg-[var(--border-strong)]',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'absolute top-0.5 left-0.5 h-4 w-4 rounded-full transition-transform',
+                      effectiveSubmitToExplore
+                        ? 'translate-x-4 bg-[var(--action-primary-fg)]'
+                        : 'bg-white',
+                    )}
+                  />
+                </button>
+              </div>
+
+              {effectiveSubmitToExplore && (
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                  <div className="space-y-1">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      选择作品分类
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {EXPLORE_CATEGORY_OPTIONS.map((opt) => {
+                        const active = exploreCategory === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setExploreCategory(opt.id)}
+                            className={cn(
+                              'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--text-primary)] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-medium text-[var(--text-secondary)]">
+                        标签（逗号分隔，最多 5 个）
+                      </span>
+                      <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                        {draftParsedTags.length}/5
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={exploreTagsInput}
+                      onChange={(e) => setExploreTagsInput(e.target.value)}
+                      placeholder="如：深色, 仪表盘, SaaS"
+                      className="h-7.5 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <button

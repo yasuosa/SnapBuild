@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type {
   AdminBackupListResponse,
   AgentMode,
+  ExploreReviewStatus,
   GenerationRunStatus,
   ShareStatus,
   UserRole,
@@ -89,6 +90,11 @@ const updateShareSchema = z.object({
   status: z.enum(['active', 'disabled', 'reported', 'deleted']).optional(),
   disableReason: z.string().max(300, '下架原因不能超过 300 字符').nullable().optional(),
   featured: z.boolean().optional(),
+  exploreStatus: z.enum(['none', 'pending', 'approved', 'rejected']).optional(),
+  exploreCategory: z
+    .enum(['landing', 'dashboard', 'saas', 'tool', 'ai', 'ecommerce', 'other'])
+    .optional(),
+  exploreRejectReason: z.string().max(300, '驳回原因不能超过 300 字符').nullable().optional(),
 });
 
 const siteOpsPatchSchema = z.object({
@@ -208,7 +214,7 @@ const testSmtpSchema = z.object({
 
 const VALID_SHARE_STATUS = new Set<ShareStatus>(['active', 'disabled', 'reported', 'deleted']);
 const VALID_RUN_STATUS = new Set<GenerationRunStatus>(['running', 'completed', 'aborted', 'error']);
-const VALID_RUN_MODE = new Set<AgentMode>(['agent', 'fast']);
+const VALID_RUN_MODE = new Set<AgentMode>(['agent', 'fast', 'plan']);
 const VALID_ACTOR_TYPE = new Set<'admin' | 'system' | 'user'>(['admin', 'system', 'user']);
 const VALID_USER_STATUS = new Set<UserStatus>(['active', 'banned']);
 const VALID_USER_ROLE = new Set<UserRole>(['user', 'admin']);
@@ -297,8 +303,14 @@ export function createAdminRoutes(): Hono {
     const { page, pageSize } = parsePagination(c, 20);
     const rawStatus = (c.req.query('status') ?? '').trim() as ShareStatus;
     const status = VALID_SHARE_STATUS.has(rawStatus) ? rawStatus : undefined;
+    const rawExploreStatus = (c.req.query('exploreStatus') ?? '').trim() as ExploreReviewStatus;
+    const exploreStatus = (['none', 'pending', 'approved', 'rejected'] as string[]).includes(
+      rawExploreStatus,
+    )
+      ? rawExploreStatus
+      : undefined;
     const q = (c.req.query('q') ?? '').trim() || undefined;
-    return c.json(listAdminShares(db, { status, q, page, pageSize }));
+    return c.json(listAdminShares(db, { status, exploreStatus, q, page, pageSize }));
   });
 
   router.get('/admin/shares/:id/files', (c) => {

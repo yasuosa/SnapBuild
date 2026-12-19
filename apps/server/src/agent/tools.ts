@@ -1,11 +1,20 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { AgentToolSource, BackendStack, FrontendStack } from '@snapbuild/shared';
+import type {
+  AgentPlanFileItem,
+  AgentPlanSummary,
+  AgentTaskItem,
+  AgentTaskStatus,
+  AgentToolSource,
+  BackendStack,
+  FrontendStack,
+} from '@snapbuild/shared';
 import type {
   LLMAttachmentTextFile,
   LLMSessionImageAsset,
   LLMToolCall,
   LLMToolDefinition,
 } from '../llm/plugin.js';
+import { sanitizeFilePath } from '../security/pathSanitizer.js';
 import { cleanParsedFileContent } from '../services/protocolParser.js';
 import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
 import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
@@ -251,7 +260,91 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'update_task_list',
+    description:
+      '拆解复杂多步需求时同步当前任务清单与步骤状态（pending / in_progress / completed），向用户实时汇报执行进度（最多 12 项）',
+    parameters: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: '完整任务清单，按执行顺序排列',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '任务唯一短 ID，如 t1' },
+              title: { type: 'string', description: '简短中文步骤说明（4~30字）' },
+              status: {
+                type: 'string',
+                enum: ['pending', 'in_progress', 'completed'],
+                description: '当前状态',
+              },
+            },
+            required: ['id', 'title', 'status'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['tasks'],
+      additionalProperties: false,
+    },
+  },
 ];
+
+export const SUBMIT_PLAN_TOOL: LLMToolDefinition = {
+  name: 'submit_plan',
+  description:
+    '仅在规划模式（Plan Mode）下调用：提交结构化改动计划供用户审阅与一键批准构建，绝不直接写入或修改代码',
+  parameters: {
+    type: 'object',
+    properties: {
+      title: { type: 'string', description: '计划标题（简明中文）' },
+      goal: { type: 'string', description: '本轮核心实现目标（1~3 句）' },
+      files: {
+        type: 'array',
+        description: '预计新增、修改或删除的文件清单',
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: '相对文件路径' },
+            action: { type: 'string', enum: ['create', 'modify', 'delete'] },
+            description: { type: 'string', description: '该文件的具体改动说明' },
+          },
+          required: ['path', 'action', 'description'],
+          additionalProperties: false,
+        },
+      },
+      steps: {
+        type: 'array',
+        description: '有序实施步骤（3~8 条）',
+        items: { type: 'string' },
+      },
+      risks: {
+        type: 'array',
+        description: '可选：需要注意的边界、依赖或兼容性提示',
+        items: { type: 'string' },
+      },
+    },
+    required: ['title', 'goal', 'files', 'steps'],
+    additionalProperties: false,
+  },
+};
+
+export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
+  'list_files',
+  'read_file',
+  'search_files',
+  'load_skill',
+  'read_skill_resource',
+  'read_attachment',
+  'submit_plan',
+]);
+
+export function getPlanModeTools(): LLMToolDefinition[] {
+  const readonlyBuiltin = AGENT_TOOLS.filter((t) => PLAN_MODE_READONLY_TOOLS.has(t.name));
+  return [...readonlyBuiltin, SUBMIT_PLAN_TOOL];
+}
 
 export function getToolSource(toolName: string): AgentToolSource {
   if (
@@ -323,6 +416,7 @@ export interface AgentToolExecutionContext {
   attachments?: LLMAttachmentTextFile[];
   imageAttachments?: LLMSessionImageAsset[];
   signal?: AbortSignal;
+  planModeOnly?: boolean;
 }
 
 export interface AgentToolExecutionResult {
@@ -339,6 +433,8 @@ export interface AgentToolExecutionResult {
   };
   verifyResult?: VerifyBuildResult;
   loadedSkillSlug?: string;
+  tasksUpdate?: AgentTaskItem[];
+  submittedPlan?: AgentPlanSummary;
 }
 
 function asString(val: unknown): string {
@@ -362,6 +458,17 @@ export async function executeAgentTool(
   const start = Date.now();
   const toolSource = getToolSource(call.name);
   const args = call.arguments ?? {};
+
+  if (ctx.planModeOnly && !PLAN_MODE_READONLY_TOOLS.has(call.name)) {
+    return {
+      ok: false,
+      toolName: call.name,
+      toolSource,
+      summary: `规划模式已拦截写工具：${call.name}`,
+      llmOutput: `当前处于只读规划模式（Plan Mode），禁止调用 "${call.name}"。请仅使用只读探测工具并在分析完成后调用 submit_plan 提交计划。`,
+      durationMs: Date.now() - start,
+    };
+  }
 
   try {
     switch (call.name) {
@@ -873,6 +980,94 @@ export async function executeAgentTool(
             action: 'upsert',
             content: matchedText.content,
           },
+        };
+      }
+
+      case 'update_task_list': {
+        const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+        const normalized: AgentTaskItem[] = [];
+        const seenIds = new Set<string>();
+        for (let i = 0; i < rawTasks.length && normalized.length < 12; i++) {
+          const item = rawTasks[i] as Record<string, unknown> | null;
+          if (!item || typeof item !== 'object') continue;
+          const title = asString(item.title).trim().slice(0, 120);
+          if (!title) continue;
+          const rawId = asString(item.id).trim().slice(0, 32) || `t${i + 1}`;
+          const id = seenIds.has(rawId) ? `${rawId}_${i + 1}` : rawId;
+          seenIds.add(id);
+          const rawStatus = asString(item.status).trim();
+          const status: AgentTaskStatus =
+            rawStatus === 'completed' || rawStatus === 'in_progress' ? rawStatus : 'pending';
+          normalized.push({ id, title, status });
+        }
+        if (normalized.length === 0) {
+          throw new Error('tasks 不能为空，请提供至少 1 条包含 title 的任务项');
+        }
+        const doneCount = normalized.filter((t) => t.status === 'completed').length;
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `更新任务清单（${doneCount}/${normalized.length} 已完成）`,
+          llmOutput: `任务清单已同步给用户（已完成 ${doneCount}/${normalized.length}）。请继续推进当前步骤。`,
+          durationMs: Date.now() - start,
+          tasksUpdate: normalized,
+        };
+      }
+
+      case 'submit_plan': {
+        const title = asString(args.title).trim().slice(0, 120) || '实现与改动计划';
+        const goal = asString(args.goal).trim().slice(0, 600);
+        if (!goal) {
+          throw new Error('缺少必填参数 goal（计划目标）');
+        }
+        const rawFiles = Array.isArray(args.files) ? args.files : [];
+        const files: AgentPlanFileItem[] = [];
+        for (const item of rawFiles) {
+          if (files.length >= 25) break;
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          const rawPath = asString(obj.path).trim();
+          if (!rawPath) continue;
+          let safePath = rawPath;
+          try {
+            safePath = sanitizeFilePath(rawPath);
+          } catch {
+            continue;
+          }
+          const rawAction = asString(obj.action).trim();
+          const action: 'create' | 'modify' | 'delete' =
+            rawAction === 'create' || rawAction === 'delete' ? rawAction : 'modify';
+          const description = asString(obj.description).trim().slice(0, 240) || '更新源码实现';
+          files.push({ path: safePath, action, description });
+        }
+        const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+        const steps = rawSteps
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim().slice(0, 240))
+          .slice(0, 12);
+        const rawRisks = Array.isArray(args.risks) ? args.risks : [];
+        const risks = rawRisks
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim().slice(0, 240))
+          .slice(0, 6);
+
+        const plan: AgentPlanSummary = {
+          title,
+          goal,
+          files,
+          steps: steps.length > 0 ? steps : ['按文件清单逐步完成实现并校验编译通过'],
+          ...(risks.length > 0 ? { risks } : {}),
+        };
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `已提交执行计划（涉及 ${files.length} 个文件，${plan.steps.length} 个步骤）`,
+          llmOutput:
+            '结构化执行计划已呈递给用户审阅。现在请停止调用任何工具，用 1~2 句简洁中文请用户确认或提出调整意见。',
+          durationMs: Date.now() - start,
+          submittedPlan: plan,
         };
       }
 

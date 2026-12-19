@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Code2,
+  Crosshair,
   Download,
   Eye,
   FileDiff,
@@ -11,6 +12,7 @@ import {
   Smartphone,
   Tablet,
 } from 'lucide-react';
+import type { VersionFile } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
@@ -44,15 +46,114 @@ export function ArtifactWorkbench() {
   const restartSandbox = useWorkspaceStore((s) => s.restartSandbox);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
   const streamingFileOrder = useWorkspaceStore((s) => s.streamingFileOrder);
+  const previewStatus = useWorkspaceStore((s) => s.previewStatus);
+  const inspectMode = useWorkspaceStore((s) => s.inspectMode);
+  const toggleInspectMode = useWorkspaceStore((s) => s.toggleInspectMode);
+  const draftFiles = useWorkspaceStore((s) => s.draftFiles);
+  const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
 
   const [exporting, setExporting] = useState(false);
+  const [fetchedParentFiles, setFetchedParentFiles] = useState<Record<string, VersionFile[]>>({});
+  const fetchingParentIdsRef = useRef<Set<string>>(new Set());
 
-  const viewingVersion = versions.find((v) => v.id === viewingVersionId) ?? null;
-  const cachedFilesCount = viewingVersionId ? (versionFilesCache[viewingVersionId]?.length ?? 0) : 0;
+  const viewingVersion = useMemo(
+    () => versions.find((v) => v.id === viewingVersionId) ?? null,
+    [versions, viewingVersionId],
+  );
+  const viewingFiles = viewingVersionId ? versionFilesCache[viewingVersionId] : undefined;
+  const cachedFilesCount = viewingFiles?.length ?? 0;
   const fileCount =
     isGenerating && streamingFileOrder.length > 0
       ? Math.max(cachedFilesCount, streamingFileOrder.length)
       : cachedFilesCount;
+
+  // 若存在未保存内存草稿，计算相对当前查看版本的变更文件数
+  const draftChangedCount = useMemo(() => {
+    if (!viewingFiles) return 0;
+    const baseMap = new Map<string, string>();
+    for (const file of viewingFiles) {
+      baseMap.set(file.path, file.content);
+    }
+    const deletedSet = new Set(draftDeletedPaths);
+    let changed = 0;
+    for (const deletedPath of deletedSet) {
+      if (baseMap.has(deletedPath)) {
+        changed++;
+      }
+    }
+    for (const [path, content] of Object.entries(draftFiles)) {
+      if (deletedSet.has(path)) continue;
+      const original = baseMap.get(path);
+      if (original === undefined || original !== content) {
+        changed++;
+      }
+    }
+    return changed;
+  }, [viewingFiles, draftFiles, draftDeletedPaths]);
+
+  // 无草稿且父版本快照尚未命中缓存时，静默预取一次父版本文件以准确计算变更文件数徽标
+  useEffect(() => {
+    const sessionId = currentSession?.id;
+    const parentId = viewingVersion?.parentVersionId;
+    if (!sessionId || !parentId || draftChangedCount > 0) return;
+    if (versionFilesCache[parentId] || fetchedParentFiles[parentId]) return;
+    if (fetchingParentIdsRef.current.has(parentId)) return;
+
+    let cancelled = false;
+    fetchingParentIdsRef.current.add(parentId);
+    void api
+      .getVersionDetail(sessionId, parentId)
+      .then((res) => {
+        if (cancelled) return;
+        setFetchedParentFiles((prev) => ({ ...prev, [parentId]: res.files }));
+      })
+      .catch(() => {})
+      .finally(() => {
+        fetchingParentIdsRef.current.delete(parentId);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentSession?.id,
+    draftChangedCount,
+    fetchedParentFiles,
+    versionFilesCache,
+    viewingVersion?.parentVersionId,
+  ]);
+
+  const parentFiles = viewingVersion?.parentVersionId
+    ? (versionFilesCache[viewingVersion.parentVersionId] ??
+      fetchedParentFiles[viewingVersion.parentVersionId])
+    : undefined;
+
+  const diffFileCount = useMemo(() => {
+    if (!viewingVersion || !viewingFiles) return 0;
+    if (draftChangedCount > 0) return draftChangedCount;
+    if (!viewingVersion.parentVersionId) {
+      return viewingFiles.length;
+    }
+    if (!parentFiles) return 0;
+
+    const oldMap = new Map<string, string>();
+    for (const file of parentFiles) {
+      oldMap.set(file.path, file.content);
+    }
+    const newMap = new Map<string, string>();
+    for (const file of viewingFiles) {
+      newMap.set(file.path, file.content);
+    }
+
+    const allPaths = new Set([...oldMap.keys(), ...newMap.keys()]);
+    let changed = 0;
+    for (const path of allPaths) {
+      if (oldMap.get(path) !== newMap.get(path)) {
+        changed++;
+      }
+    }
+    return changed;
+  }, [draftChangedCount, parentFiles, viewingFiles, viewingVersion]);
 
   const handleExportZip = async () => {
     if (!currentSession || !viewingVersionId || exporting) return;
@@ -125,6 +226,11 @@ export function ArtifactWorkbench() {
           >
             <FileDiff className="h-3.5 w-3.5" />
             <span>变更</span>
+            {diffFileCount > 0 && (
+              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
+                {diffFileCount}
+              </span>
+            )}
           </button>
         </div>
 
@@ -157,10 +263,27 @@ export function ArtifactWorkbench() {
           <div />
         )}
 
-        {/* 右侧工具按钮：重启沙箱 / 全屏预览 / 导出 ZIP */}
+        {/* 右侧工具按钮：视觉点选 / 重启沙箱 / 全屏预览 / 导出 ZIP */}
         <div className="flex items-center gap-1.5">
           {rightTab === 'preview' && (
             <>
+              <button
+                type="button"
+                disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}
+                onClick={toggleInspectMode}
+                title="视觉点选修改 (Alt+I)"
+                aria-label="视觉点选修改 (Alt+I)"
+                aria-pressed={inspectMode}
+                className={cn(
+                  'flex h-7 w-7 items-center justify-center rounded-md border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                  inspectMode
+                    ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+              </button>
+
               <button
                 type="button"
                 disabled={!viewingVersionId}

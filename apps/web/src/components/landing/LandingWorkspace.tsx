@@ -10,6 +10,7 @@ import {
   Eye,
   FolderUp,
   GitFork,
+  Heart,
   KeyRound,
   Layers,
   Loader2,
@@ -40,7 +41,13 @@ import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from '../chat/AttachmentTray';
 import { StackBadge } from '../common/StackBadge';
 
-export function LandingWorkspace() {
+const PREFILL_PROMPT_STORAGE_KEY = 'snapbuild_prefill_prompt';
+
+export interface LandingWorkspaceProps {
+  onNavigate?: (path: string) => void;
+}
+
+export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const draftFrontendStack = useWorkspaceStore((s) => s.draftFrontendStack);
   const draftBackendStack = useWorkspaceStore((s) => s.draftBackendStack);
   const setDraftFrontendStack = useWorkspaceStore((s) => s.setDraftFrontendStack);
@@ -89,8 +96,36 @@ export function LandingWorkspace() {
     }
   }, []);
 
+  // 从作品广场空筛导流回来时自动回填预置提示词并清除存储键
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const prefill = window.sessionStorage.getItem(PREFILL_PROMPT_STORAGE_KEY);
+      if (prefill && prefill.trim()) {
+        setPrompt(prefill.trim());
+        window.sessionStorage.removeItem(PREFILL_PROMPT_STORAGE_KEY);
+        window.requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+        });
+      }
+    } catch {
+      // ignore storage errors in restricted browsing modes
+    }
+  }, []);
+
+  const navigateToExplore = () => {
+    if (onNavigate) {
+      onNavigate('/explore');
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', '/explore');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  };
+
   const recentSessions = sessions.slice(0, 3);
-  const shouldLoadShowcase = !authenticated && recentSessions.length === 0;
+  const shouldLoadShowcase = recentSessions.length === 0;
 
   useEffect(() => {
     if (!shouldLoadShowcase) return;
@@ -672,12 +707,27 @@ export function LandingWorkspace() {
           </div>
         </section>
 
-        {/* 最近会话快捷行（游客态且无最近会话时展示精选公开作品展廊） */}
+        {/* 最近会话快捷行（无最近会话时展示精选公开作品展廊） */}
         {recentSessions.length > 0 ? (
           <section className="space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-              <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span>继续最近会话</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>继续最近会话</span>
+              </div>
+              <a
+                href="/explore"
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                    e.preventDefault();
+                    navigateToExplore();
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+              >
+                <Compass className="h-3 w-3" />
+                <span>进入作品广场 →</span>
+              </a>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               {recentSessions.map((session) => (
@@ -707,7 +757,6 @@ export function LandingWorkspace() {
             </div>
           </section>
         ) : (
-          !authenticated &&
           (showcaseLoading || showcaseItems.length > 0) && (
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -715,9 +764,18 @@ export function LandingWorkspace() {
                   <Compass className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <span>精选公开作品</span>
                 </div>
-                <span className="text-[11.5px] text-[var(--text-muted)]">
-                  点击即开离线隔离沙箱预览，支持查看源码与一键复刻
-                </span>
+                <a
+                  href="/explore"
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                      e.preventDefault();
+                      navigateToExplore();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <span>进入作品广场 →</span>
+                </a>
               </div>
 
               {showcaseLoading && showcaseItems.length === 0 ? (
@@ -778,6 +836,15 @@ export function LandingWorkspace() {
                           <span className="inline-flex items-center gap-1" title="复刻次数">
                             <GitFork className="h-3 w-3" />
                             <span>{item.forkCount}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1" title="点赞次数">
+                            <Heart
+                              className={cn(
+                                'h-3 w-3',
+                                item.likedByMe && 'fill-rose-500 text-rose-500',
+                              )}
+                            />
+                            <span>{item.likeCount ?? 0}</span>
                           </span>
                         </div>
                       </div>
