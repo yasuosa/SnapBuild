@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, FileDiff, Loader2, RotateCcw, X } from 'lucide-react';
+import { Check, FileDiff, FolderTree, Loader2, RotateCcw, X } from 'lucide-react';
 import type { VersionFile } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
@@ -30,6 +30,7 @@ export function DiffViewer() {
   const [loadingBaseline, setLoadingBaseline] = useState(false);
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
+  const [mobileListOpen, setMobileListOpen] = useState(false);
 
   const isHistoryReadonly = Boolean(
     viewingVersionId && activeVersionId && viewingVersionId !== activeVersionId,
@@ -176,172 +177,202 @@ export function DiffViewer() {
       ? '历史只读版本不可直接撤回，请先切回最新版本'
       : '将此文件还原为当前对比基线版本的内容并生成新快照';
 
-  return (
-    <div className="flex h-full min-h-0 w-full overflow-hidden bg-[var(--bg-canvas)]">
-      {/* 左侧变更文件列表与对比基线选择器 */}
-      <aside className="flex w-60 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2 text-[11.5px]">
-          <span className="font-medium text-[var(--text-primary)]">
-            {diffs.length} 个变更文件
-          </span>
+  const sidebarContent = (
+    <aside className="flex h-full w-[min(280px,82vw)] md:w-60 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2 text-[11.5px]">
+        <span className="font-medium text-[var(--text-primary)]">
+          {diffs.length} 个变更文件
+        </span>
+        <div className="flex items-center gap-1.5">
           <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-[11px] font-semibold">
             <span className="text-emerald-400">+{totalAdded}</span>
             <span className="text-rose-400">-{totalRemoved}</span>
           </span>
-        </div>
-
-        {/* 紧凑「对比基线」下拉选择器 */}
-        <div className="border-b border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/55 px-2.5 py-2 space-y-1">
-          <div className="flex items-center justify-between gap-1.5">
-            <label
-              htmlFor="diff-baseline-select"
-              className="shrink-0 text-[10.5px] font-medium text-[var(--text-muted)]"
-            >
-              对比基线
-            </label>
-            <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-secondary)]">
-              → v{viewingVersion.versionNumber}
-            </span>
-          </div>
-          <select
-            id="diff-baseline-select"
-            value={baselineId}
-            onChange={(e) => setBaselineId(e.target.value)}
-            className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)] cursor-pointer"
+          <button
+            type="button"
+            onClick={() => setMobileListOpen(false)}
+            aria-label="关闭变更文件列表"
+            className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden cursor-pointer"
           >
-            {selectableBaselines.map((v) => {
-              const isParent = v.id === viewingVersion.parentVersionId;
-              const labelTitle = v.title?.trim() ? ` · ${v.title.trim().slice(0, 14)}` : '';
-              return (
-                <option key={v.id} value={v.id}>
-                  v{v.versionNumber}
-                  {isParent ? '（父版本）' : ''}
-                  {labelTitle}
-                </option>
-              );
-            })}
-            <option value={EMPTY_BASELINE_ID}>空白基线（查看全部）</option>
-          </select>
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
+      </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]/60">
-          {loadingBaseline ? (
-            <div className="flex items-center justify-center gap-1.5 px-3 py-8 text-[11.5px] text-[var(--text-muted)]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
-              <span>加载基线文件…</span>
-            </div>
-          ) : diffs.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[11.5px] text-[var(--text-muted)]">
-              与所选基线无差异
-            </div>
-          ) : (
-            diffs.map((item) => {
-              const badge = getFileBadgeInfo(item.path);
-              const selected = activeDiff?.path === item.path;
-              const isConfirming = confirmRevertPath === item.path;
-              const isReverting = revertingPath === item.path;
-              return (
+      {/* 紧凑「对比基线」下拉选择器 */}
+      <div className="border-b border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/55 px-2.5 py-2 space-y-1">
+        <div className="flex items-center justify-between gap-1.5">
+          <label
+            htmlFor="diff-baseline-select"
+            className="shrink-0 text-[10.5px] font-medium text-[var(--text-muted)]"
+          >
+            对比基线
+          </label>
+          <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-secondary)]">
+            → v{viewingVersion.versionNumber}
+          </span>
+        </div>
+        <select
+          id="diff-baseline-select"
+          value={baselineId}
+          onChange={(e) => setBaselineId(e.target.value)}
+          className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)] cursor-pointer"
+        >
+          {selectableBaselines.map((v) => {
+            const isParent = v.id === viewingVersion.parentVersionId;
+            const labelTitle = v.title?.trim() ? ` · ${v.title.trim().slice(0, 14)}` : '';
+            return (
+              <option key={v.id} value={v.id}>
+                v{v.versionNumber}
+                {isParent ? '（父版本）' : ''}
+                {labelTitle}
+              </option>
+            );
+          })}
+          <option value={EMPTY_BASELINE_ID}>空白基线（查看全部）</option>
+        </select>
+      </div>
+
+      <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]/60">
+        {loadingBaseline ? (
+          <div className="flex items-center justify-center gap-1.5 px-3 py-8 text-[11.5px] text-[var(--text-muted)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
+            <span>加载基线文件…</span>
+          </div>
+        ) : diffs.length === 0 ? (
+          <div className="px-3 py-8 text-center text-[11.5px] text-[var(--text-muted)]">
+            与所选基线无差异
+          </div>
+        ) : (
+          diffs.map((item) => {
+            const badge = getFileBadgeInfo(item.path);
+            const selected = activeDiff?.path === item.path;
+            const isConfirming = confirmRevertPath === item.path;
+            const isReverting = revertingPath === item.path;
+            return (
+              <div
+                key={item.path}
+                className={cn(
+                  'group transition-colors',
+                  selected ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]',
+                )}
+              >
                 <div
-                  key={item.path}
-                  className={cn(
-                    'group transition-colors',
-                    selected ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]',
-                  )}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setSelectedFilePath(item.path);
+                    setMobileListOpen(false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedFilePath(item.path);
+                      setMobileListOpen(false);
+                    }
+                  }}
+                  className="flex w-full items-center justify-between gap-1.5 px-3 py-2 text-left cursor-pointer"
                 >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedFilePath(item.path)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedFilePath(item.path);
-                      }
-                    }}
-                    className="flex w-full items-center justify-between gap-1.5 px-3 py-2 text-left cursor-pointer"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className={cn('font-mono text-[10px] font-bold', badge.colorClass)}>
-                          {badge.tag}
-                        </span>
-                        <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
-                          {badge.fileName}
-                        </span>
-                      </div>
-                      {badge.dirPath && (
-                        <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                          /{badge.dirPath}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      <span className="flex items-center gap-1 font-mono tabular-nums text-[11px]">
-                        <span className="text-emerald-400">+{item.added}</span>
-                        <span className="text-rose-400">-{item.removed}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className={cn('font-mono text-[10px] font-bold', badge.colorClass)}>
+                        {badge.tag}
                       </span>
-
-                      {!isConfirming && (
-                        <button
-                          type="button"
-                          disabled={!canRevert || Boolean(revertingPath)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedFilePath(item.path);
-                            setConfirmRevertPath(item.path);
-                          }}
-                          title={revertDisabledTitle}
-                          className={cn(
-                            'ml-0.5 flex h-5 w-5 items-center justify-center rounded border border-transparent text-[var(--text-muted)] transition-all',
-                            canRevert
-                              ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 hover:border-[var(--border-default)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer'
-                              : 'opacity-0 group-hover:opacity-35 cursor-not-allowed',
-                          )}
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                        </button>
-                      )}
+                      <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
+                        {badge.fileName}
+                      </span>
                     </div>
+                    {badge.dirPath && (
+                      <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                        /{badge.dirPath}
+                      </div>
+                    )}
                   </div>
 
-                  {/* 行内二次确认胶囊 */}
-                  {isConfirming && (
-                    <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/90 px-3 py-1.5 text-[11px]">
-                      <span className="truncate font-medium text-[var(--status-warning)]">
-                        确认撤回？
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={isReverting}
-                          onClick={() => void handleConfirmRevert(item.path)}
-                          className="inline-flex h-5 items-center gap-0.5 rounded bg-[var(--status-warning)] px-1.5 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                        >
-                          {isReverting ? (
-                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                          ) : (
-                            <Check className="h-2.5 w-2.5" />
-                          )}
-                          <span>确认</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isReverting}
-                          onClick={() => setConfirmRevertPath(null)}
-                          className="inline-flex h-5 items-center rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                  <div className="flex shrink-0 items-center gap-1">
+                    <span className="flex items-center gap-1 font-mono tabular-nums text-[11px]">
+                      <span className="text-emerald-400">+{item.added}</span>
+                      <span className="text-rose-400">-{item.removed}</span>
+                    </span>
+
+                    {!isConfirming && (
+                      <button
+                        type="button"
+                        disabled={!canRevert || Boolean(revertingPath)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedFilePath(item.path);
+                          setConfirmRevertPath(item.path);
+                        }}
+                        title={revertDisabledTitle}
+                        className={cn(
+                          'ml-0.5 flex h-5 w-5 items-center justify-center rounded border border-transparent text-[var(--text-muted)] transition-all',
+                          canRevert
+                            ? 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:border-[var(--border-default)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer'
+                            : 'opacity-35 sm:opacity-0 sm:group-hover:opacity-35 cursor-not-allowed',
+                        )}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              );
-            })
-          )}
+
+                {/* 行内二次确认胶囊 */}
+                {isConfirming && (
+                  <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/90 px-3 py-1.5 text-[11px]">
+                    <span className="truncate font-medium text-[var(--status-warning)]">
+                      确认撤回？
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isReverting}
+                        onClick={() => void handleConfirmRevert(item.path)}
+                        className="inline-flex h-5 items-center gap-0.5 rounded bg-[var(--status-warning)] px-1.5 text-[10.5px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {isReverting ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Check className="h-2.5 w-2.5" />
+                        )}
+                        <span>确认</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isReverting}
+                        onClick={() => setConfirmRevertPath(null)}
+                        className="inline-flex h-5 items-center rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+
+  return (
+    <div className="relative flex h-full min-h-0 w-full overflow-hidden bg-[var(--bg-canvas)]">
+      {/* 桌面端固定左侧变更文件列表 */}
+      <div className="hidden md:flex h-full shrink-0">{sidebarContent}</div>
+
+      {/* 移动端滑出变更文件与基线抽屉 */}
+      {mobileListOpen && (
+        <div
+          className="fixed inset-0 z-40 flex bg-black/50 backdrop-blur-[1px] md:hidden"
+          onClick={() => setMobileListOpen(false)}
+        >
+          <div className="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            {sidebarContent}
+          </div>
         </div>
-      </aside>
+      )}
 
       {/* 右侧逐行 Diff 代码区 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -361,11 +392,28 @@ export function DiffViewer() {
                 ? `基准版本：v${baselineVersion.versionNumber} → 当前查看：v${viewingVersion.versionNumber}`
                 : `当前查看：v${viewingVersion.versionNumber}`}
             </p>
+            <button
+              type="button"
+              onClick={() => setMobileListOpen(true)}
+              className="mt-1 inline-flex md:hidden h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer"
+            >
+              <FolderTree className="h-3.5 w-3.5" />
+              <span>切换对比基线</span>
+            </button>
           </div>
         ) : (
           <>
-            <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5">
-              <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 sm:px-3.5">
+              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMobileListOpen(true)}
+                  title="切换变更文件与对比基线"
+                  className="flex md:hidden h-6 shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                >
+                  <FolderTree className="h-3 w-3" />
+                  <span className="font-mono tabular-nums">{diffs.length}</span>
+                </button>
                 <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
                   {activeDiff.path}
                 </span>
@@ -415,7 +463,8 @@ export function DiffViewer() {
                     className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>撤回此文件</span>
+                    <span className="hidden sm:inline">撤回此文件</span>
+                    <span className="sm:hidden">撤回</span>
                   </button>
                 )}
               </div>

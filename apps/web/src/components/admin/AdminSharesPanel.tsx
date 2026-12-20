@@ -11,6 +11,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  FolderTree,
   Heart,
   Loader2,
   Lock,
@@ -183,6 +184,7 @@ function SharePreviewDrawer({
   const [viewport, setViewport] = useState<PreviewViewport>('desktop');
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [mobileCodeTreeOpen, setMobileCodeTreeOpen] = useState(false);
 
   // 沙箱编译与运行状态
   const [srcdoc, setSrcdoc] = useState('');
@@ -568,21 +570,55 @@ function SharePreviewDrawer({
               </div>
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              <div className="w-56 shrink-0 overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
+              <div className="hidden md:flex h-full shrink-0">
                 <FileTree
                   entries={treeEntries}
                   selectedPath={activeFile?.path ?? null}
                   onSelect={(p) => setSelectedFilePath(p)}
                 />
               </div>
+
+              {mobileCodeTreeOpen && (
+                <div
+                  className="absolute inset-0 z-20 flex bg-black/50 backdrop-blur-[1px] md:hidden"
+                  onClick={() => setMobileCodeTreeOpen(false)}
+                >
+                  <div className="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
+                    <FileTree
+                      entries={treeEntries}
+                      selectedPath={activeFile?.path ?? null}
+                      onSelect={(p) => {
+                        setSelectedFilePath(p);
+                        setMobileCodeTreeOpen(false);
+                      }}
+                      className="w-[min(260px,80vw)]"
+                      onCloseMobile={() => setMobileCodeTreeOpen(false)}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
                 {activeFile ? (
                   <>
-                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-1.5">
-                      <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
-                        {activeFile.path}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 sm:px-3 py-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {treeEntries.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setMobileCodeTreeOpen(true)}
+                            title="切换源码文件"
+                            className="flex md:hidden h-6 shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            <FolderTree className="h-3 w-3" />
+                            <span className="font-mono tabular-nums">{treeEntries.length}</span>
+                          </button>
+                        )}
+                        <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {activeFile.path}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => void handleCopyFile()}

@@ -345,27 +345,27 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
 
   return (
     <div className="h-full w-full overflow-y-auto bg-[var(--bg-canvas)]">
-      <div className="mx-auto flex w-full max-w-4xl flex-col px-6 py-10 md:py-14 space-y-8">
+      <div className="mx-auto flex w-full max-w-4xl flex-col px-3.5 py-6 pb-[max(2.5rem,env(safe-area-inset-bottom,0px))] sm:px-6 sm:py-10 md:py-14 space-y-6 sm:space-y-8">
         {/* 头部标题区 */}
-        <div className="space-y-3 text-center">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]">
-            <Sparkles className="h-3 w-3 text-[var(--text-primary)]" />
-            <span>离线隔离沙箱 · 多栈代码生成 · 版本可回溯</span>
+        <div className="space-y-2.5 sm:space-y-3 text-center">
+          <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] sm:text-[11.5px] text-[var(--text-secondary)]">
+            <Sparkles className="h-3 w-3 shrink-0 text-[var(--text-primary)]" />
+            <span className="truncate">离线隔离沙箱 · 多栈代码生成 · 版本可回溯</span>
           </div>
-          <h1 className="text-[28px] md:text-[34px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight">
+          <h1 className="text-[22px] sm:text-[28px] md:text-[34px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight">
             你想构建什么界面或应用？
           </h1>
-          <p className="mx-auto max-w-xl text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
+          <p className="mx-auto max-w-xl text-[12.5px] sm:text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
             选好目标前后端技术栈，用自然语言描述需求，实时生成可交互界面并自动保留每一次版本快照。
           </p>
         </div>
 
         {/* 技术栈选择器 + 主提示词输入卡 */}
         <div className="space-y-3">
-          {/* 前后端目标语言栈选择器 */}
-          <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+          {/* 前后端目标语言栈选择器（移动端单行横向滑动避免纵向占用过多高度） */}
+          <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:p-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible">
+              <span className="mr-1 inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
                 <Layers className="h-3.5 w-3.5" />
                 前端
               </span>
@@ -378,7 +378,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                     title={stack.description}
                     onClick={() => setDraftFrontendStack(stack.id)}
                     className={cn(
-                      'rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
+                      'shrink-0 rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
                       active
                         ? 'border-[var(--text-primary)] bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
@@ -392,8 +392,8 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
 
             <div className="h-px w-full bg-[var(--border-subtle)] sm:h-5 sm:w-px" />
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+            <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible">
+              <span className="mr-1 inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-muted)]">
                 <Server className="h-3.5 w-3.5" />
                 后端
               </span>
@@ -406,7 +406,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                     title={stack.description}
                     onClick={() => setDraftBackendStack(stack.id)}
                     className={cn(
-                      'rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
+                      'shrink-0 rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer',
                       active
                         ? 'border-[var(--text-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
@@ -511,8 +511,8 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
               className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
 
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3.5 py-2.5">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5 sm:px-3.5">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <div className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                   <button
                     type="button"
@@ -553,10 +553,11 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                     }
                   }}
                   title="上传图片或代码/文本文件（支持 Ctrl+V 粘贴截图）"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 sm:px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <Paperclip className="h-3 w-3" />
-                  <span>图片/文件</span>
+                  <span className="sm:hidden">附件</span>
+                  <span className="hidden sm:inline">图片/文件</span>
                 </button>
 
                 <button
@@ -568,7 +569,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                     }
                   }}
                   title="上传整个项目文件夹（自动忽略 node_modules/.git 等目录）"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                  className="hidden sm:inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <FolderUp className="h-3 w-3" />
                   <span>文件夹</span>
@@ -577,7 +578,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                 <button
                   type="button"
                   onClick={() => setSkillsModalOpen(true)}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 sm:px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <Sparkles className="h-3 w-3" />
                   <span>Skill{selectedSkillSlugs.length > 0 ? ` (${selectedSkillSlugs.length})` : ''}</span>
@@ -586,7 +587,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="hidden sm:inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <span
                     className={cn(
@@ -682,7 +683,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                         </span>
                       )}
                     </div>
-                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-60 sm:opacity-0 sm:group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
                   </div>
                   <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)] leading-snug">
                     {tpl.title}
@@ -811,7 +812,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                               </span>
                             )}
                           </div>
-                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
+                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-60 sm:opacity-0 sm:group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
                         </div>
 
                         <h3 className="truncate text-[13.5px] font-semibold text-[var(--text-primary)] leading-snug">

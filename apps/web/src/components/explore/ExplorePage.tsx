@@ -10,6 +10,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  FolderTree,
   GitFork,
   Heart,
   Layers,
@@ -447,6 +448,7 @@ function ExplorePreviewDrawer({
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
   const [viewport, setViewport] = useState<PreviewViewport>('desktop');
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [mobileCodeTreeOpen, setMobileCodeTreeOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
 
   // 点赞与复刻状态
@@ -689,9 +691,9 @@ function ExplorePreviewDrawer({
         className="flex h-full w-full max-w-5xl flex-col border-l border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
       >
         {/* 抽屉主顶栏 */}
-        <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4">
-          <div className="flex min-w-0 items-center gap-2">
-            <h2 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+            <h2 className="truncate text-[13.5px] sm:text-[14px] font-semibold text-[var(--text-primary)]">
               {shareMeta?.title ?? item.title}
             </h2>
             {shareMeta && (
@@ -748,17 +750,18 @@ function ExplorePreviewDrawer({
                 type="button"
                 disabled={forking || Boolean(detail?.locked)}
                 onClick={() => void handleFork()}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                className="inline-flex h-7 items-center gap-1 sm:gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2 sm:px-2.5 text-[11.5px] sm:text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 {forking ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <GitFork className="h-3.5 w-3.5" />
                 )}
-                <span>{needsLoginToFork ? '登录并复刻' : '一键复刻'}</span>
+                <span className="sm:hidden">复刻</span>
+                <span className="hidden sm:inline">{needsLoginToFork ? '登录并复刻' : '一键复刻'}</span>
               </button>
             ) : (
-              <span className="inline-flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[11px] text-[var(--text-muted)]">
+              <span className="hidden sm:inline-flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[11px] text-[var(--text-muted)]">
                 仅支持预览
               </span>
             )}
@@ -775,7 +778,7 @@ function ExplorePreviewDrawer({
         </div>
 
         {/* 二级控制栏：预览/源码切换 + 视口切换 + 描述信息 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 sm:px-4 py-2">
           <div className="flex items-center gap-2">
             {/* 预览 / 源码切换 */}
             <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
@@ -809,7 +812,7 @@ function ExplorePreviewDrawer({
               )}
             </div>
 
-            {/* 桌面/平板/手机视口切换 */}
+            {/* 桌面/平板/手机视口切换（移动端仅保留重新编译按钮，画布直接满屏展示） */}
             {activeTab === 'preview' && (
               <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                 {VIEWPORT_OPTIONS.map((opt) => {
@@ -822,7 +825,7 @@ function ExplorePreviewDrawer({
                       title={`${opt.label}视口`}
                       onClick={() => setViewport(opt.id)}
                       className={cn(
-                        'inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-[11.5px] transition-colors cursor-pointer',
+                        'hidden sm:inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-[11.5px] transition-colors cursor-pointer',
                         active
                           ? 'border border-[var(--border-default)] bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)] shadow-xs'
                           : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
@@ -939,7 +942,7 @@ function ExplorePreviewDrawer({
               <div
                 className={cn(
                   'relative flex flex-1 items-center justify-center overflow-auto',
-                  viewport === 'desktop' ? 'p-0' : 'p-5',
+                  viewport === 'desktop' ? 'p-0' : 'p-0 sm:p-5',
                 )}
               >
                 {srcdoc ? (
@@ -948,9 +951,9 @@ function ExplorePreviewDrawer({
                       'relative overflow-hidden bg-white transition-all duration-200',
                       viewport === 'desktop' && 'h-full w-full',
                       viewport === 'tablet' &&
-                        'h-full max-h-[960px] w-[768px] max-w-full rounded-xl border border-[var(--border-default)] shadow-2xl',
+                        'h-full w-full sm:max-h-[960px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
                       viewport === 'mobile' &&
-                        'h-[780px] max-h-full w-[390px] max-w-full rounded-[26px] border-[4px] border-[var(--border-strong)] shadow-2xl',
+                        'h-full w-full sm:h-[780px] sm:max-h-full sm:w-[390px] sm:max-w-full sm:rounded-[26px] sm:border-[4px] sm:border-[var(--border-strong)] sm:shadow-2xl',
                     )}
                   >
                     {/* 严格隔离沙箱：仅放行脚本/表单/弹窗，严禁 allow-same-origin 避免 Cookie/Storage 泄露 */}
@@ -972,9 +975,9 @@ function ExplorePreviewDrawer({
               </div>
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
               {files.length > 1 && (
-                <div className="w-56 shrink-0 overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
+                <div className="hidden md:flex h-full shrink-0">
                   <FileTree
                     entries={treeEntries}
                     selectedPath={activeFile?.path ?? null}
@@ -982,13 +985,47 @@ function ExplorePreviewDrawer({
                   />
                 </div>
               )}
+
+              {files.length > 1 && mobileCodeTreeOpen && (
+                <div
+                  className="absolute inset-0 z-20 flex bg-black/50 backdrop-blur-[1px] md:hidden"
+                  onClick={() => setMobileCodeTreeOpen(false)}
+                >
+                  <div className="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
+                    <FileTree
+                      entries={treeEntries}
+                      selectedPath={activeFile?.path ?? null}
+                      onSelect={(p) => {
+                        setSelectedFilePath(p);
+                        setMobileCodeTreeOpen(false);
+                      }}
+                      className="w-[min(260px,80vw)]"
+                      onCloseMobile={() => setMobileCodeTreeOpen(false)}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
                 {activeFile ? (
                   <>
-                    <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-3">
-                      <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                        {activeFile.path}
-                      </span>
+                    <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-2.5 sm:px-3">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {files.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setMobileCodeTreeOpen(true)}
+                            title="切换源码文件"
+                            className="flex md:hidden h-6 shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            <FolderTree className="h-3 w-3" />
+                            <span className="font-mono tabular-nums">{files.length}</span>
+                          </button>
+                        )}
+                        <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                          {activeFile.path}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => void handleCopyFile()}
@@ -1268,18 +1305,18 @@ export function ExplorePage({ onNavigate }: ExplorePageProps) {
   const activeKeyword = (debouncedQuery || searchInput).trim();
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 顶部 h-12 简洁导航头 */}
-      <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 sm:px-4 select-none">
+      <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 sm:px-4 select-none">
         {/* 左侧：品牌 + 两段切换 */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
           <a
             href="/"
             onClick={(e) => handleNavClick(e, '/')}
-            className="flex shrink-0 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors"
+            className="flex shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-1 sm:px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors"
           >
             <SnapBuildBrandMark className="h-5 w-5 rounded" />
-            <span className="text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <span className="hidden sm:inline text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
               SnapBuild
             </span>
           </a>
@@ -1291,13 +1328,13 @@ export function ExplorePage({ onNavigate }: ExplorePageProps) {
             <a
               href="/"
               onClick={(e) => handleNavClick(e, '/')}
-              className="inline-flex h-6 items-center rounded-[4px] border border-transparent px-2.5 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+              className="inline-flex h-6 items-center rounded-[4px] border border-transparent px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
             >
               工作台
             </a>
             <span
               aria-current="page"
-              className="inline-flex h-6 items-center rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] shadow-xs"
+              className="inline-flex h-6 items-center rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] shadow-xs"
             >
               作品广场
             </span>
@@ -1421,10 +1458,11 @@ export function ExplorePage({ onNavigate }: ExplorePageProps) {
             <button
               type="button"
               onClick={() => openAuthModal('login')}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2 sm:px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
             >
               <LogIn className="h-3.5 w-3.5" />
-              <span>登录 / 注册</span>
+              <span className="sm:hidden">登录</span>
+              <span className="hidden sm:inline">登录 / 注册</span>
             </button>
           )}
         </div>
@@ -1469,7 +1507,7 @@ export function ExplorePage({ onNavigate }: ExplorePageProps) {
         <div className="sticky top-0 z-20 border-y border-[var(--border-subtle)] bg-[var(--bg-canvas)]/92 backdrop-blur-md">
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-2.5 px-4 py-2.5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
             {/* 左侧：分类胶囊（可横向滚动避免挤压换行） */}
-            <div className="flex min-w-0 items-center gap-1 overflow-x-auto pb-0.5 lg:pb-0">
+            <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar pb-0.5 lg:pb-0">
               <button
                 type="button"
                 onClick={() => {
@@ -1581,7 +1619,7 @@ export function ExplorePage({ onNavigate }: ExplorePageProps) {
               </div>
 
               {/* 300ms 防抖搜索框 */}
-              <div className="relative min-w-[170px] flex-1 sm:w-48 sm:flex-none">
+              <div className="relative min-w-[140px] flex-1 sm:w-48 sm:flex-none">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                 <input
                   type="text"

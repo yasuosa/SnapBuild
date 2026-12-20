@@ -45,9 +45,9 @@ function GeneratingOverlayPill() {
   const setLiveBuildOverlayMode = useStreamStore((s) => s.setLiveBuildOverlayMode);
 
   return (
-    <div className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
-      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
-      <span>
+    <div className="absolute right-3 sm:right-4 top-3 z-30 flex max-w-[calc(100%-1.5rem)] items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-[12px] text-[var(--text-primary)] shadow-md backdrop-blur">
+      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-focus)]" />
+      <span className="truncate">
         {streamingActiveFilePath
           ? `正在写入 ${streamingActiveFilePath}`
           : streamingReasoningLength > 0
@@ -57,10 +57,10 @@ function GeneratingOverlayPill() {
       <button
         type="button"
         onClick={() => setLiveBuildOverlayMode('live')}
-        className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)] hover:opacity-90 transition-opacity cursor-pointer"
       >
         <Code2 className="h-3 w-3" />
-        <span>实时看写码</span>
+        <span>看写码</span>
       </button>
     </div>
   );
@@ -677,11 +677,11 @@ export function SandboxPreviewStage() {
             </div>
           )}
 
-          {/* 主预览容器：支持桌面 / 平板 / 手机三端视口切换 */}
+          {/* 主预览容器：支持桌面 / 平板 / 手机三端视口切换（移动端 H5 默认满屏铺开，避免套壳边框） */}
           <div
             className={cn(
               'relative flex min-h-0 flex-1 items-center justify-center overflow-auto',
-              viewport === 'desktop' ? 'p-0' : 'p-6',
+              viewport === 'desktop' ? 'p-0' : 'p-0 sm:p-6',
             )}
           >
             {/* 全屏退出悬浮条 */}
@@ -707,9 +707,10 @@ export function SandboxPreviewStage() {
 
             {/* 视觉点选激活提示胶囊（全屏时隐藏） */}
             {!isFullscreenPreview && inspectMode && previewStatus === 'ready' && !isGenerating && (
-              <div className="absolute left-1/2 top-2.5 z-30 flex h-7 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--accent-focus)]/40 bg-[var(--bg-surface)]/95 px-3 text-[11.5px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur select-none">
+              <div className="absolute left-1/2 top-2.5 z-30 flex max-w-[calc(100%-1.5rem)] h-7 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--accent-focus)]/40 bg-[var(--bg-surface)]/95 px-3 text-[11.5px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur select-none">
                 <Crosshair className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
-                <span className="whitespace-nowrap">
+                <span className="truncate whitespace-nowrap sm:hidden">点选页面元素定位修改</span>
+                <span className="hidden sm:inline whitespace-nowrap">
                   点击元素定位修改 · Shift 多选(最多3个) · Esc 退出
                 </span>
                 {inspectAnchors.length > 0 && (
@@ -768,9 +769,9 @@ export function SandboxPreviewStage() {
                   'relative overflow-hidden bg-white transition-all duration-200',
                   viewport === 'desktop' && 'h-full w-full',
                   viewport === 'tablet' &&
-                    'h-full max-h-[1024px] w-[768px] max-w-full rounded-xl border border-[var(--border-default)] shadow-2xl',
+                    'h-full w-full sm:max-h-[1024px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
                   viewport === 'mobile' &&
-                    'h-[844px] max-h-full w-[390px] max-w-full rounded-[28px] border-[4px] border-[var(--border-strong)] shadow-2xl',
+                    'h-full w-full sm:h-[844px] sm:max-h-full sm:w-[390px] sm:max-w-full sm:rounded-[28px] sm:border-[4px] sm:border-[var(--border-strong)] sm:shadow-2xl',
                 )}
               >
                 <iframe

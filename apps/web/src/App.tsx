@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { Eye, Loader2, MessageSquare } from 'lucide-react';
 import { AuthGatePage } from './components/auth/AuthGatePage';
 import { mapAuthErrorMessage } from './components/auth/authHelpers';
 import { SnapBuildBrandMark } from './components/auth/OAuthIcons';
@@ -17,6 +17,7 @@ import { ModelSettingsModal } from './components/settings/ModelSettingsModal';
 import { SkillManagerModal } from './components/skills/SkillManagerModal';
 import { RestoreConfirmModal } from './components/version/RestoreConfirmModal';
 import { api } from './lib/api';
+import { cn } from './lib/cn';
 import {
   consumePendingAction,
   peekPendingAction,
@@ -62,7 +63,7 @@ function computeDefaultChatWidth(): number {
 
 function BrandBootSkeleton({ label = '正在验证登录状态…' }: { label?: string }) {
   return (
-    <div className="flex h-screen w-screen flex-col items-center justify-center gap-3.5 bg-[var(--bg-canvas)] text-[var(--text-primary)] select-none">
+    <div className="flex h-dvh w-full flex-col items-center justify-center gap-3.5 bg-[var(--bg-canvas)] text-[var(--text-primary)] select-none">
       <div className="flex items-center gap-2.5">
         <SnapBuildBrandMark className="h-8 w-8 rounded-lg shadow-sm" />
         <span className="text-[16px] font-semibold tracking-tight">SnapBuild</span>
@@ -92,7 +93,7 @@ function SharePreviewShell({
     <>
       <Suspense
         fallback={
-          <div className="flex h-screen w-screen items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+          <div className="flex h-dvh w-full items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
             <span>正在加载公开作品预览…</span>
           </div>
@@ -116,7 +117,7 @@ function AdminConsoleShell() {
     <>
       <Suspense
         fallback={
-          <div className="flex h-screen w-screen items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+          <div className="flex h-dvh w-full items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
             <span>正在加载管理后台…</span>
           </div>
@@ -247,7 +248,7 @@ function ExploreRouteShell({ onNavigate }: { onNavigate: (path: string) => void 
     <>
       <Suspense
         fallback={
-          <div className="flex h-screen w-screen items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+          <div className="flex h-dvh w-full items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
             <span>正在加载作品广场…</span>
           </div>
@@ -267,6 +268,83 @@ function ExploreRouteShell({ onNavigate }: { onNavigate: (path: string) => void 
 
       <ToastContainer />
     </>
+  );
+}
+
+function MobileWorkbenchTabBar() {
+  const mobilePane = useWorkspaceStore((s) => s.mobilePane);
+  const setMobilePane = useWorkspaceStore((s) => s.setMobilePane);
+  const isGenerating = useWorkspaceStore((s) => s.isGenerating);
+  const versions = useWorkspaceStore((s) => s.versions);
+  const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
+  const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
+  const draftFilesCount = useWorkspaceStore(
+    (s) => Object.keys(s.draftFiles).length + s.draftDeletedPaths.length,
+  );
+
+  const currentVersion =
+    versions.find((v) => v.id === (viewingVersionId ?? activeVersionId)) ??
+    versions[versions.length - 1] ??
+    null;
+
+  return (
+    <nav
+      aria-label="移动端工作区视图切换"
+      className="flex shrink-0 items-center border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] backdrop-blur md:hidden select-none"
+    >
+      <div className="grid w-full grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => setMobilePane('chat')}
+          aria-pressed={mobilePane === 'chat'}
+          className={cn(
+            'relative flex h-9 items-center justify-center gap-1.5 rounded-lg border text-[12.5px] font-medium transition-colors cursor-pointer',
+            mobilePane === 'chat'
+              ? 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+              : 'border-transparent text-[var(--text-muted)] active:bg-[var(--bg-hover)]',
+          )}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          <span>对话</span>
+          {isGenerating && mobilePane !== 'chat' && (
+            <span
+              aria-label="生成中"
+              className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-focus)]"
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMobilePane('workbench')}
+          aria-pressed={mobilePane === 'workbench'}
+          className={cn(
+            'relative flex h-9 items-center justify-center gap-1.5 rounded-lg border text-[12.5px] font-medium transition-colors cursor-pointer',
+            mobilePane === 'workbench'
+              ? 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+              : 'border-transparent text-[var(--text-muted)] active:bg-[var(--bg-hover)]',
+          )}
+        >
+          {isGenerating ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
+          ) : (
+            <Eye className="h-3.5 w-3.5" />
+          )}
+          <span>{isGenerating ? '实时预览' : '预览与代码'}</span>
+          {currentVersion && !isGenerating && (
+            <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-secondary)]">
+              v{currentVersion.versionNumber}
+            </span>
+          )}
+          {draftFilesCount > 0 && (
+            <span
+              title="存在未保存本地草稿"
+              className="h-1.5 w-1.5 rounded-full bg-[var(--status-warning)]"
+            />
+          )}
+        </button>
+      </div>
+    </nav>
   );
 }
 
@@ -290,6 +368,7 @@ function WorkspaceApp({ onNavigate }: { onNavigate: (path: string) => void }) {
 
   const bootstrap = useWorkspaceStore((s) => s.bootstrap);
   const currentSession = useWorkspaceStore((s) => s.currentSession);
+  const mobilePane = useWorkspaceStore((s) => s.mobilePane);
   const setResizingPane = useWorkspaceStore((s) => s.setResizingPane);
   const setDraftFrontendStack = useWorkspaceStore((s) => s.setDraftFrontendStack);
   const setDraftBackendStack = useWorkspaceStore((s) => s.setDraftBackendStack);
@@ -431,43 +510,53 @@ function WorkspaceApp({ onNavigate }: { onNavigate: (path: string) => void }) {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <TopHeader onNavigate={onNavigate} />
       <SiteAnnouncementBar />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <SessionSidebar />
+        <SessionSidebar onNavigate={onNavigate} />
 
         <main className="flex min-w-0 flex-1 overflow-hidden">
           {currentSession ? (
-            <div className="flex h-full w-full min-w-0 flex-col md:flex-row overflow-hidden">
-              {/* 左侧对话工作区 */}
-              <div
-                style={{ width: `${chatWidth}px` }}
-                className="hidden md:flex h-full shrink-0 flex-col overflow-hidden"
-              >
-                <ChatPanel />
+            <div className="flex h-full w-full min-w-0 flex-col overflow-hidden">
+              <div className="flex min-h-0 flex-1 min-w-0 flex-col md:flex-row overflow-hidden">
+                {/* 对话工作区：单实例挂载，移动端与画布通过底栏互斥全屏切换且保活输入草稿，桌面端保持可拖拽左栏 */}
+                <div
+                  style={{ '--chat-width': `${chatWidth}px` } as CSSProperties}
+                  className={cn(
+                    'h-full min-h-0 flex-col overflow-hidden md:flex md:flex-none md:w-[var(--chat-width)]',
+                    mobilePane === 'chat' ? 'flex w-full flex-1' : 'hidden',
+                  )}
+                >
+                  <ChatPanel />
+                </div>
+
+                {/* 桌面端可拖拽双栏分隔条 */}
+                <div className="hidden md:flex h-full">
+                  <SplitPaneResizer
+                    currentWidth={chatWidth}
+                    minWidth={MIN_CHAT_WIDTH}
+                    maxWidth={MAX_CHAT_WIDTH}
+                    defaultWidth={computeDefaultChatWidth()}
+                    onWidthChange={setChatWidth}
+                    onResizingChange={setResizingPane}
+                  />
+                </div>
+
+                {/* 沙箱预览与源码查看工作区：移动端隐藏时保持挂载，切换 Tab 不重载离线沙箱 iframe */}
+                <div
+                  className={cn(
+                    'h-full min-h-0 min-w-0 flex-1 overflow-hidden md:flex',
+                    mobilePane === 'workbench' ? 'flex' : 'hidden',
+                  )}
+                >
+                  <ArtifactWorkbench />
+                </div>
               </div>
 
-              {/* 移动端堆叠对话区（防止小于 md 宽度溢出） */}
-              <div className="flex h-[45%] w-full shrink-0 flex-col overflow-hidden border-b border-[var(--border-subtle)] md:hidden">
-                <ChatPanel />
-              </div>
-
-              {/* 桌面端可拖拽双栏分隔条 */}
-              <div className="hidden md:flex h-full">
-                <SplitPaneResizer
-                  currentWidth={chatWidth}
-                  minWidth={MIN_CHAT_WIDTH}
-                  maxWidth={MAX_CHAT_WIDTH}
-                  defaultWidth={computeDefaultChatWidth()}
-                  onWidthChange={setChatWidth}
-                  onResizingChange={setResizingPane}
-                />
-              </div>
-
-              {/* 右侧沙箱预览与源码查看工作区 */}
-              <ArtifactWorkbench />
+              {/* 移动端底部对话 / 预览画布切换栏 */}
+              <MobileWorkbenchTabBar />
             </div>
           ) : (
             <LandingWorkspace onNavigate={onNavigate} />

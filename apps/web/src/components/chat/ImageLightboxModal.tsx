@@ -114,7 +114,7 @@ export function ImageLightboxModal({
           src={src}
           alt={current.name}
           onClick={(e) => e.stopPropagation()}
-          className="max-h-[82vh] max-w-full rounded-lg border border-white/10 object-contain shadow-2xl select-none"
+          className="max-h-[82dvh] max-w-full rounded-lg border border-white/10 object-contain shadow-2xl select-none"
         />
 
         {images.length > 1 && activeIndex !== null && (

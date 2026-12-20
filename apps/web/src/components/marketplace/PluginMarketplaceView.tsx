@@ -1133,7 +1133,7 @@ export function PluginMarketplaceView() {
       </header>
 
       {/* 分类标签栏 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-4 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 sm:px-4 py-2">
         <div className="flex items-center gap-1">
           {TABS.map((tab) => {
             const active = activeTab === tab.id;
@@ -1180,7 +1180,7 @@ export function PluginMarketplaceView() {
       </div>
 
       {/* 主内容滚动网格区 */}
-      <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+      <div className="flex-1 overflow-y-auto px-3.5 py-5 pb-[max(2rem,env(safe-area-inset-bottom,0px))] sm:px-6 sm:py-6">
         <div className="mx-auto max-w-6xl space-y-8">
           {catalogLoading && catalogItems.length === 0 && providers.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-20 text-[13px] text-[var(--text-muted)]">

@@ -439,7 +439,7 @@ export function SharePopover() {
   };
 
   return (
-    <div className="absolute right-0 top-full z-50 mt-1.5 w-[392px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-72px)] overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl select-text">
+    <div className="fixed inset-x-3 top-14 z-50 max-h-[calc(100dvh-72px)] overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl select-text sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[392px] sm:max-w-[calc(100vw-24px)]">
       {sessionSharesLoading && !activeShare ? (
         <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-[var(--text-muted)]">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />

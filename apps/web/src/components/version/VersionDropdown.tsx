@@ -16,6 +16,7 @@ export function VersionDropdown() {
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
   const selectViewingVersion = useWorkspaceStore((s) => s.selectViewingVersion);
+  const setMobilePane = useWorkspaceStore((s) => s.setMobilePane);
   const openRestoreModal = useWorkspaceStore((s) => s.openRestoreModal);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
 
@@ -66,7 +67,7 @@ export function VersionDropdown() {
             if (canPrev) void selectViewingVersion(versions[resolvedIdx - 1].id);
           }}
           title="上一个版本"
-          className="flex h-7 w-7 items-center justify-center border-r border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+          className="hidden sm:flex h-7 w-7 items-center justify-center border-r border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
         >
           <ChevronLeft className="h-3.5 w-3.5" />
         </button>
@@ -74,7 +75,7 @@ export function VersionDropdown() {
         <button
           type="button"
           onClick={() => setOpen((prev) => !prev)}
-          className="flex h-7 items-center gap-1.5 px-2.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]/70 transition-colors cursor-pointer"
+          className="flex h-7 items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]/70 transition-colors cursor-pointer"
         >
           <span
             className={cn(
@@ -87,7 +88,7 @@ export function VersionDropdown() {
           </span>
           <span
             className={cn(
-              'text-[11px]',
+              'hidden sm:inline text-[11px]',
               isLatest ? 'text-[var(--text-secondary)]' : 'text-[var(--status-warning)] font-medium',
             )}
           >
@@ -103,7 +104,7 @@ export function VersionDropdown() {
             if (canNext) void selectViewingVersion(versions[resolvedIdx + 1].id);
           }}
           title="下一个版本"
-          className="flex h-7 w-7 items-center justify-center border-l border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+          className="hidden sm:flex h-7 w-7 items-center justify-center border-l border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
         >
           <ChevronRight className="h-3.5 w-3.5" />
         </button>
@@ -111,7 +112,7 @@ export function VersionDropdown() {
 
       {/* 版本时间轴下拉列表 */}
       {open && (
-        <div className="absolute left-1/2 top-full z-50 mt-1.5 w-80 -translate-x-1/2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl overflow-hidden">
+        <div className="fixed inset-x-3 top-14 z-50 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl overflow-hidden sm:absolute sm:inset-x-auto sm:left-1/2 sm:top-full sm:mt-1.5 sm:w-80 sm:-translate-x-1/2">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2.5">
             <span className="text-[12px] font-semibold text-[var(--text-primary)]">
               版本时间轴
@@ -131,6 +132,9 @@ export function VersionDropdown() {
                   onClick={() => {
                     void selectViewingVersion(v.id);
                     setOpen(false);
+                    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                      setMobilePane('workbench');
+                    }
                   }}
                   className={cn(
                     'group flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 transition-colors cursor-pointer',
@@ -172,7 +176,7 @@ export function VersionDropdown() {
                           setOpen(false);
                           openRestoreModal(v.id);
                         }}
-                        className="rounded p-1 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-all cursor-pointer"
+                        className="rounded p-1 text-[var(--text-muted)] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-all cursor-pointer"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                       </button>

@@ -185,7 +185,7 @@ export function ProfileView({
     <div
       className={cn(
         'flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]',
-        mode === 'overlay' ? 'fixed inset-0 z-40 h-screen w-screen' : 'h-screen w-screen',
+        mode === 'overlay' ? 'fixed inset-0 z-40 h-dvh w-full' : 'h-dvh w-full',
       )}
     >
       {/* 顶栏 */}
@@ -249,7 +249,7 @@ export function ProfileView({
 
       {/* 主滚动画布 */}
       <main className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 lg:px-8">
+        <div className="mx-auto max-w-5xl px-3.5 py-5 pb-[max(2rem,env(safe-area-inset-bottom,0px))] sm:px-6 sm:py-6 lg:px-8">
           {/* 顶部身份摘要条 */}
           {activeUser && (
             <div className="mb-6 flex flex-col gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
@@ -300,7 +300,7 @@ export function ProfileView({
             {/* 左侧导航栏（移动端横向滚动，桌面端固定 224px） */}
             <nav
               aria-label="个人中心分区"
-              className="flex shrink-0 gap-1 overflow-x-auto pb-1 md:w-56 md:flex-col md:overflow-visible md:pb-0"
+              className="flex shrink-0 gap-1 overflow-x-auto no-scrollbar pb-1 md:w-56 md:flex-col md:overflow-visible md:pb-0"
             >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;

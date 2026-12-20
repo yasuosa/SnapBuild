@@ -2,7 +2,9 @@
 
 SnapBuild 是对标 v0.dev 并融合 Claude Code / Codex Agent Harness 交互范式的对话式代码生成与在线实时预览工作台，支持多目标语言栈生成、离线隔离沙箱实时渲染、多步工具调用与编译自愈、Skill 脚本包上传与审批执行、MCP 工具连接、插件化功能市场以及公开链接分享复刻。
 
-## 核心能力（M1 + M2 + M3 + M4.1 + M4.2 + M4.3 + M4.4）
+## 核心能力（M1 + M2 + M3 + M4.1 + M4.2 + M4.3 + M4.4 + H5 移动端适配）
+
+- **全产品 H5 移动端深度适配（`v0.8.0`）**：全站视图统一迁移至 `100dvh` 视口高度与 `viewport-fit=cover` 刘海安全区适配，并配置移动端表单 `16px` 未分层规则防止 iOS Safari 聚焦自动缩放；重构工作台为单实例挂载架构，移动端底部新增「对话 / 预览与代码」切换栏并保持草稿与沙箱 iframe 后台保活，支持点击文件卡片与版本快照自动切至画布；顶栏、历史侧边抽屉与所有浮层（版本、分享、技术栈、账户菜单、Skill/MCP 选择器）全面适配 375px / 390px 窄屏且不越界；代码查看器、Diff 对比、公开分享 `/s/:slug`、作品广场 `/explore` 与管理后台 `/admin` 源码查看均升级为移动端按需滑出文件树抽屉，触屏操作按钮默认可见，移动端沙箱预览全宽直出并支持收起分享页推广胶囊，同时完整保留桌面端可拖拽双栏工作台布局。
 
 - **架构模块化重构、内容寻址去重存储与前端高频流式隔离（M4.4）**：将 Vue 3 SFC 编译逻辑统一收归 `@snapbuild/shared/vueSfc.ts`（前后端共用词法级模板与 `<script setup>` 解析器）；新增 SQLite Migration 9（`file_blobs` 内容哈希去重表 + 分批平滑回填 + 定时孤儿 Blob 垃圾回收）大幅降低多轮版本快照存储膨胀；零破坏将 `repositories.ts` 拆分为 9 个无环领域仓储模块、将 `generationService.ts` 拆分为提示词/进度追踪/快速流降级三层辅助模块；前端剥离独立高频 `useStreamStore`、`runStreamProcessor` 与 `workspaceHelpers`，按消息作用域隔离流式订阅、采用 `subscribe + rAF` 零重渲染自动滚底并拆分预览浮层胶囊；运维加固含 SQLite 备份流式下载（支持 `HEAD` 与 `nosniff`）、首包前会话级取消兜底（`POST /api/sessions/:id/active-run/cancel`）以及封禁/踢人同步中止在途生成任务。
 

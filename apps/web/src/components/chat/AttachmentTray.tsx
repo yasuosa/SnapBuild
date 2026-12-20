@@ -96,7 +96,7 @@ export function AttachmentTray({
                       onRemoveAttachment(img.id);
                     }}
                     aria-label={`移除图片 ${img.name}`}
-                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white opacity-0 shadow transition-opacity group-hover:opacity-100 hover:bg-black cursor-pointer disabled:opacity-40"
+                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white opacity-100 sm:opacity-0 shadow transition-opacity sm:group-hover:opacity-100 hover:bg-black cursor-pointer disabled:opacity-40"
                   >
                     <X className="h-2.5 w-2.5" />
                   </button>

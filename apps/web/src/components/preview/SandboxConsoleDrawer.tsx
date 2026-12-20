@@ -226,7 +226,7 @@ export function SandboxConsoleDrawer() {
                     <button
                       type="button"
                       onClick={() => handleFixEntry(entry)}
-                      className="shrink-0 opacity-0 group-hover:opacity-100 rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-sans font-medium text-red-300 hover:bg-red-500/20 transition-opacity cursor-pointer"
+                      className="shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-sans font-medium text-red-300 hover:bg-red-500/20 transition-opacity cursor-pointer"
                     >
                       AI 修复
                     </button>

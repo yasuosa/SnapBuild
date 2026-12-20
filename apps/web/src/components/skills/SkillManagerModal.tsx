@@ -1105,7 +1105,7 @@ export function SkillManagerModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-[2px]"
       onClick={handleRequestClose}
     >
       <input
@@ -1117,7 +1117,7 @@ export function SkillManagerModal() {
       />
 
       <div
-        className="flex h-[680px] max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-[min(680px,92dvh)] max-h-[92dvh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -1185,7 +1185,7 @@ export function SkillManagerModal() {
         {/* 主体左右双栏 */}
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
           {/* 左侧列表 */}
-          <div className="flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 sm:w-72 sm:border-r sm:border-b-0">
+          <div className="flex max-h-44 sm:max-h-none shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 sm:w-72 sm:border-r sm:border-b-0">
             <div className="border-b border-[var(--border-subtle)] p-2.5">
               <div className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />

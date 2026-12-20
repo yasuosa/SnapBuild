@@ -960,13 +960,13 @@ export function ModelSettingsModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-[2px]"
       onClick={() => {
         if (!isBusy) setSettingsOpen(false);
       }}
     >
       <div
-        className="flex h-[610px] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-[min(640px,92dvh)] max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -1099,7 +1099,7 @@ export function ModelSettingsModal() {
 
             {/* 主体：左侧 3 大模型选择 + 右侧个人配置表单 */}
             <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
-              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
+              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
                 {byokProviderList.map((item) => {
                   const isSelected = selectedByokItem?.providerId === item.providerId;
                   const isPersonalActive =
@@ -1285,7 +1285,7 @@ export function ModelSettingsModal() {
 
             <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
               {/* 左侧插件清单 */}
-              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
+              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
                 {providers.map((item) => {
                   const isSelected = selectedGlobalProvider?.meta.id === item.meta.id;
                   const isActive = item.meta.id === activeProviderId || item.isActive;

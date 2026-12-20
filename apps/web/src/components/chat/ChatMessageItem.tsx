@@ -605,6 +605,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
   const setRightTab = useWorkspaceStore((s) => s.setRightTab);
+  const setMobilePane = useWorkspaceStore((s) => s.setMobilePane);
   const setSelectedFilePath = useWorkspaceStore((s) => s.setSelectedFilePath);
   const selectViewingVersion = useWorkspaceStore((s) => s.selectViewingVersion);
   const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
@@ -920,6 +921,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     }
     setSelectedFilePath(path);
     setRightTab(preferDiff && !isCurrentStreaming ? 'diff' : 'code');
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setMobilePane('workbench');
+    }
   };
 
   const handleReviewAll = () => {
@@ -927,6 +931,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       const target = streamingActiveFilePath ?? streamingFileOrder[streamingFileOrder.length - 1];
       if (target) setSelectedFilePath(target);
       setRightTab('code');
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setMobilePane('workbench');
+      }
       return;
     }
     if (resultVersion) {
@@ -936,6 +943,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       setSelectedFilePath(completedChangeItems[0].path);
     }
     setRightTab('diff');
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setMobilePane('workbench');
+    }
   };
 
   const isNoCodeCompleted =
@@ -1079,7 +1089,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         </div>
       </div>
 
-      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-[13.5px]">
+      <div className="min-w-0 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 sm:px-3.5 sm:py-3 text-[13.5px]">
         {/* Agent 多步工具轨迹时间线（Agent 模式 / 含轨迹历史消息）或经典三步进度条（快速模式） */}
         {useAgentTimeline ? (
           <AgentTraceTimeline

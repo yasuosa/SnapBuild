@@ -223,9 +223,9 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
   };
 
   return (
-    <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 select-none">
+    <header className="relative z-[38] flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 sm:gap-3 sm:px-3 select-none">
       {/* 左侧：侧栏开关、品牌标识、会话标题与技术栈切换 */}
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
         <button
           type="button"
           onClick={toggleSidebar}
@@ -241,7 +241,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
         <button
           type="button"
           onClick={goHome}
-          className="flex shrink-0 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          className="flex shrink-0 items-center gap-1.5 rounded-md px-1 py-1 sm:gap-2 sm:px-1.5 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
         >
           <span className="flex h-5 w-5 items-center justify-center rounded bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -254,14 +254,22 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
               <path d="M8 2V14" stroke="currentColor" strokeWidth="1.4" />
             </svg>
           </span>
-          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <span
+            className={cn(
+              'text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]',
+              currentSession ? 'hidden sm:inline' : 'hidden min-[400px]:inline',
+            )}
+          >
             SnapBuild
           </span>
         </button>
 
         <nav
           aria-label="主导航"
-          className="inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5"
+          className={cn(
+            'h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5',
+            currentSession ? 'hidden md:inline-flex' : 'inline-flex',
+          )}
         >
           <button
             type="button"
@@ -287,7 +295,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
 
         {currentSession && (
           <>
-            <span className="text-[var(--border-strong)]">/</span>
+            <span className="hidden sm:inline text-[var(--border-strong)]">/</span>
 
             {/* 就地重命名会话标题 */}
             {editingTitle ? (
@@ -300,19 +308,19 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
                   if (e.key === 'Enter') commitTitle();
                   if (e.key === 'Escape') setEditingTitle(false);
                 }}
-                className="h-7 w-48 max-w-[240px] rounded-md border border-[var(--accent-focus)] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] outline-none"
+                className="h-7 w-28 sm:w-48 max-w-[240px] rounded-md border border-[var(--accent-focus)] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] outline-none"
               />
             ) : (
               <button
                 type="button"
                 onClick={startEditTitle}
                 title="点击重命名会话"
-                className="group flex min-w-0 max-w-[220px] items-center gap-1.5 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                className="group flex min-w-0 max-w-[110px] sm:max-w-[220px] items-center gap-1 rounded-md px-1.5 py-1 sm:gap-1.5 sm:px-2 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
               >
-                <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                <span className="truncate text-[12.5px] sm:text-[13px] font-medium text-[var(--text-primary)]">
                   {currentSession.title}
                 </span>
-                <Pencil className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity" />
+                <Pencil className="hidden sm:block h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 transition-opacity" />
               </button>
             )}
 
@@ -336,7 +344,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
               </button>
 
               {stackPopoverOpen && (
-                <div className="absolute left-0 top-full z-50 mt-1.5 w-80 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-2xl space-y-3">
+                <div className="fixed inset-x-3 top-14 z-50 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-2xl space-y-3 sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-80">
                   <div>
                     <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
                       前端技术栈
@@ -426,7 +434,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
       </div>
 
       {/* 右侧：分享按钮 + 模型状态胶囊 + 主题切换 */}
-      <div className="flex flex-1 items-center justify-end gap-2">
+      <div className="flex flex-1 items-center justify-end gap-1.5 sm:gap-2">
         {canShare && (
           <div ref={shareRef} className="relative shrink-0">
             <button
@@ -440,7 +448,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
                     : '发布当前作品公开预览链接'
               }
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2 sm:px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
                 hasActiveShare || hasPausedShare || sharePopoverOpen
                   ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                   : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
@@ -460,7 +468,9 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
                 />
               )}
               <Share2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{hasActiveShare ? '已分享' : hasPausedShare ? '已暂停' : '分享'}</span>
+              <span className="hidden sm:inline">
+                {hasActiveShare ? '已分享' : hasPausedShare ? '已暂停' : '分享'}
+              </span>
             </button>
 
             <SharePopover />
@@ -470,7 +480,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          className="flex h-7 max-w-[240px] items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          className="flex h-7 max-w-[240px] items-center gap-1.5 sm:gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           title={isByokActive ? '当前使用个人自带 Key 模式（不扣站点额度）' : '配置或切换 AI 模型插件'}
         >
           <span
@@ -486,7 +496,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
           ) : (
             <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
-          <span className="truncate font-medium">
+          <span className="hidden sm:inline truncate font-medium">
             {isByokActive
               ? '个人 Key'
               : activeProvider
@@ -510,7 +520,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
             href="/admin"
             title="管理后台"
             aria-label="管理后台"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+            className="hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
           >
             <Shield className="h-3.5 w-3.5" />
           </a>
@@ -520,7 +530,10 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
           type="button"
           onClick={toggleTheme}
           title={theme === 'dark' ? '切换亮色主题' : '切换深色主题'}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          className={cn(
+            'h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer',
+            currentSession ? 'hidden sm:flex' : 'flex',
+          )}
         >
           {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
         </button>
@@ -557,7 +570,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
             {accountMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+                className="fixed inset-x-3 top-14 z-50 max-h-[calc(100dvh-72px)] overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1.5 shadow-2xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-64"
               >
                 <div className="rounded-lg bg-[var(--bg-canvas)]/75 px-2.5 py-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
@@ -756,6 +769,34 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
                   <span>安全与设备</span>
                 </button>
 
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    toggleTheme();
+                    setAccountMenuOpen(false);
+                  }}
+                  className="flex sm:hidden w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  {theme === 'dark' ? (
+                    <Sun className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  ) : (
+                    <Moon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  )}
+                  <span>{theme === 'dark' ? '切换亮色主题' : '切换深色主题'}</span>
+                </button>
+
+                {showAdminEntry && (
+                  <a
+                    href="/admin"
+                    role="menuitem"
+                    className="flex sm:hidden w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  >
+                    <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>管理后台</span>
+                  </a>
+                )}
+
                 <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
                 <button
@@ -784,10 +825,11 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
           <button
             type="button"
             onClick={() => openAuthModal('login')}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2 sm:px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
           >
             <LogIn className="h-3.5 w-3.5" />
-            <span>登录 / 注册</span>
+            <span className="sm:hidden">登录</span>
+            <span className="hidden sm:inline">登录 / 注册</span>
           </button>
         )}
       </div>

@@ -589,7 +589,7 @@ export function AuthGatePage({
     <div
       className={cn(
         'w-full max-w-[420px] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl',
-        mode === 'modal' && 'max-h-[92vh] overflow-y-auto',
+        mode === 'modal' && 'max-h-[92dvh] overflow-y-auto',
       )}
     >
       {/* 卡片顶栏 */}
@@ -1406,7 +1406,7 @@ export function AuthGatePage({
   }
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 极简门禁顶栏 */}
       <header className="relative z-10 flex h-13 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-4 backdrop-blur-md sm:px-6 select-none">
         <a href="/" className="flex items-center gap-2 hover:opacity-90 transition-opacity">
