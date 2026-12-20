@@ -178,14 +178,14 @@ export function ArtifactWorkbench() {
   return (
     <section className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* 右侧工件顶栏 */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 select-none">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 sm:gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 sm:px-3 select-none">
         {/* 预览 / 代码 切换分段控制 */}
         <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
           <button
             type="button"
             onClick={() => setRightTab('preview')}
             className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+              'inline-flex h-7 items-center gap-1 sm:gap-1.5 rounded-md px-2 sm:px-2.5 text-[11.5px] sm:text-[12px] font-medium transition-colors cursor-pointer',
               rightTab === 'preview'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
                 : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
@@ -199,7 +199,7 @@ export function ArtifactWorkbench() {
             type="button"
             onClick={() => setRightTab('code')}
             className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+              'inline-flex h-7 items-center gap-1 sm:gap-1.5 rounded-md px-2 sm:px-2.5 text-[11.5px] sm:text-[12px] font-medium transition-colors cursor-pointer',
               rightTab === 'code'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
                 : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
@@ -208,7 +208,7 @@ export function ArtifactWorkbench() {
             <Code2 className="h-3.5 w-3.5" />
             <span>代码</span>
             {fileCount > 0 && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
+              <span className="rounded bg-[var(--bg-subtle)] px-1 sm:px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
                 {fileCount}
               </span>
             )}
@@ -219,7 +219,7 @@ export function ArtifactWorkbench() {
             disabled={!viewingVersionId}
             onClick={() => setRightTab('diff')}
             className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+              'inline-flex h-7 items-center gap-1 sm:gap-1.5 rounded-md px-2 sm:px-2.5 text-[11.5px] sm:text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
               rightTab === 'diff'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
                 : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
@@ -228,7 +228,7 @@ export function ArtifactWorkbench() {
             <FileDiff className="h-3.5 w-3.5" />
             <span>变更</span>
             {diffFileCount > 0 && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
+              <span className="rounded bg-[var(--bg-subtle)] px-1 sm:px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]">
                 {diffFileCount}
               </span>
             )}
@@ -301,7 +301,7 @@ export function ArtifactWorkbench() {
                 disabled={!viewingVersionId}
                 onClick={() => setFullscreenPreview(true)}
                 title="全屏预览（Esc 退出）"
-                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 transition-colors cursor-pointer"
+                className="hidden sm:flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 transition-colors cursor-pointer"
               >
                 <Maximize2 className="h-3.5 w-3.5" />
               </button>
@@ -314,7 +314,7 @@ export function ArtifactWorkbench() {
               disabled={exporting || isGenerating}
               onClick={() => void handleExportZip()}
               title="导出当前版本项目压缩包"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors cursor-pointer"
             >
               {exporting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

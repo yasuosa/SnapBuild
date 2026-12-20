@@ -22,6 +22,7 @@ export function VersionSnapshotCard({ version, stageBadge }: VersionSnapshotCard
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const selectViewingVersion = useWorkspaceStore((s) => s.selectViewingVersion);
   const setRightTab = useWorkspaceStore((s) => s.setRightTab);
+  const setMobilePane = useWorkspaceStore((s) => s.setMobilePane);
 
   const isViewing = viewingVersionId === version.id;
   const isLatest = activeVersionId === version.id;
@@ -29,6 +30,9 @@ export function VersionSnapshotCard({ version, stageBadge }: VersionSnapshotCard
   const handleClick = () => {
     void selectViewingVersion(version.id);
     setRightTab('preview');
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setMobilePane('workbench');
+    }
   };
 
   return (

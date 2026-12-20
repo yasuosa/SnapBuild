@@ -91,17 +91,21 @@ html.dark {
     border-color: var(--border-subtle);
   }
 
-  /* 锁定视口边界，所有滚动严格限制在独立工作区面板内，杜绝双滚动条 */
+  /* 锁定视口边界（使用 100dvh 适配移动端动态地址栏与安全区），杜绝双滚动条与页面橡皮筋回弹 */
   html,
   body,
   #root {
     height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     overflow: hidden;
+    overscroll-behavior: none;
     margin: 0;
     padding: 0;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
     font-family:
       'Inter',
       -apple-system,
@@ -128,6 +132,15 @@ html.dark {
       Monaco,
       Consolas,
       monospace;
+  }
+}
+
+/* 放在 @layer 之外以高于 Tailwind utilities 优先级，确保移动端表单字号不低于 16px，杜绝 iOS Safari 聚焦缩放；代码叠层编辑器显式排除保持行高对齐 */
+@media (max-width: 767px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']),
+  select,
+  textarea:not(.snap-code-editor-textarea) {
+    font-size: 16px;
   }
 }
 
@@ -168,6 +181,24 @@ html.dark {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* 移动端横向胶囊栏隐藏滚动条，保留流畅惯性滑动 */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 /* 定制 highlight.js 深浅双主题样式 */

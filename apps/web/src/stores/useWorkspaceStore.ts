@@ -125,6 +125,7 @@ function flushStreamTasks(
 }
 
 export type RightTab = 'preview' | 'code' | 'diff';
+export type MobileWorkspacePane = 'chat' | 'workbench';
 export type PreviewViewport = 'desktop' | 'tablet' | 'mobile';
 export type PreviewStatus = 'idle' | 'compiling' | 'ready' | 'error';
 export type SkillPinScope = 'turn' | 'session';
@@ -233,6 +234,7 @@ export interface WorkspaceState {
   // 工作台布局与交互状态
   sidebarOpen: boolean;
   rightTab: RightTab;
+  mobilePane: MobileWorkspacePane;
   viewport: PreviewViewport;
   isFullscreenPreview: boolean;
   isResizingPane: boolean;
@@ -328,6 +330,7 @@ export interface WorkspaceState {
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setRightTab: (tab: RightTab) => void;
+  setMobilePane: (pane: MobileWorkspacePane) => void;
   setViewport: (viewport: PreviewViewport) => void;
   setFullscreenPreview: (fullscreen: boolean) => void;
   setResizingPane: (resizing: boolean) => void;
@@ -476,6 +479,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   sidebarOpen: getDefaultSidebarOpen(),
   rightTab: 'preview',
+  mobilePane: 'chat',
   viewport: 'desktop',
   isFullscreenPreview: false,
   isResizingPane: false,
@@ -1158,6 +1162,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
   toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
   setRightTab: (tab) => set({ rightTab: tab }),
+  setMobilePane: (pane) => set({ mobilePane: pane }),
   setViewport: (viewport) => set({ viewport }),
   setFullscreenPreview: (fullscreen) => set({ isFullscreenPreview: fullscreen }),
   setResizingPane: (resizing) => set({ isResizingPane: resizing }),
@@ -1288,6 +1293,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           activeVersion?.entryFile,
         ),
         rightTab: 'preview',
+        mobilePane: 'chat',
         previewStatus: detail.activeVersionFiles.length > 0 ? 'compiling' : 'idle',
         sidebarOpen:
           typeof window !== 'undefined' && window.innerWidth < 1180 ? false : get().sidebarOpen,
@@ -1603,6 +1609,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         viewingVersionId: session.activeVersionId,
         selectedFilePath: null,
         rightTab: 'preview',
+        mobilePane: 'chat',
         previewError: null,
         previewStatus: 'idle',
         draftFrontendStack: frontendStack,
@@ -2929,6 +2936,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     // 规划模式下触发修复报错时强制按构建模式执行，确保真正改码落库
     const modeOverride: AgentMode | undefined = agentMode === 'plan' ? 'agent' : undefined;
+    set({ mobilePane: 'chat' });
 
     await get().sendPrompt(prompt, {
       baseVersionId: targetVersionId ?? undefined,
@@ -3023,7 +3031,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setHoveredInspectAnchor: (anchor) => set({ hoveredInspectAnchor: anchor }),
 
   requestFocusComposer: () =>
-    set((state) => ({ focusComposerSignal: state.focusComposerSignal + 1 })),
+    set((state) => ({
+      mobilePane: 'chat',
+      focusComposerSignal: state.focusComposerSignal + 1,
+    })),
 
   // M4.2: 沙箱 Console 与首渲自愈
   appendConsoleLog: (entry) => {

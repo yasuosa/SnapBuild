@@ -117,6 +117,8 @@ interface FileTreeProps {
   onCreateFile?: (path: string) => boolean | void;
   onRenameFile?: (oldPath: string, newPath: string) => boolean | void;
   onDeleteFile?: (path: string) => void;
+  className?: string;
+  onCloseMobile?: () => void;
 }
 
 export function FileTree({
@@ -128,6 +130,8 @@ export function FileTree({
   onCreateFile,
   onRenameFile,
   onDeleteFile,
+  className,
+  onCloseMobile,
 }: FileTreeProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [creating, setCreating] = useState(false);
@@ -345,7 +349,7 @@ export function FileTree({
 
           <span className="flex shrink-0 items-center gap-0.5">
             {editable && (onRenameFile || onDeleteFile) && (
-              <span className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+              <span className="flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                 {onRenameFile && (
                   <button
                     type="button"
@@ -394,7 +398,12 @@ export function FileTree({
   };
 
   return (
-    <div className="flex h-full w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
+    <div
+      className={cn(
+        'flex h-full w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none',
+        className,
+      )}
+    >
       <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-3">
         <div className="flex items-center gap-1.5">
           <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">文件树</span>
@@ -403,25 +412,37 @@ export function FileTree({
           </span>
         </div>
 
-        {editable && onCreateFile && (
-          <button
-            type="button"
-            onClick={() => {
-              setRenamingPath(null);
-              setCreating((prev) => !prev);
-            }}
-            title="新建文件"
-            className={cn(
-              'inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors cursor-pointer',
-              creating
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-focus)]'
-                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-            )}
-          >
-            <FilePlus className="h-3.5 w-3.5" />
-            <span>新建</span>
-          </button>
-        )}
+        <div className="flex items-center gap-1">
+          {editable && onCreateFile && (
+            <button
+              type="button"
+              onClick={() => {
+                setRenamingPath(null);
+                setCreating((prev) => !prev);
+              }}
+              title="新建文件"
+              className={cn(
+                'inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+                creating
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <FilePlus className="h-3.5 w-3.5" />
+              <span>新建</span>
+            </button>
+          )}
+          {onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="关闭文件列表"
+              className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer md:hidden"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {editable && creating && onCreateFile && (

@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Flag,
+  FolderTree,
   GitFork,
   Heart,
   Loader2,
@@ -136,8 +137,10 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
 
   // 右侧只读代码抽屉
   const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
+  const [mobileCodeTreeOpen, setMobileCodeTreeOpen] = useState(false);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [copiedFile, setCopiedFile] = useState(false);
+  const [promoDismissed, setPromoDismissed] = useState(false);
 
   // 点赞、复刻与更多菜单
   const [liking, setLiking] = useState(false);
@@ -503,7 +506,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
   // 加载态
   if (status === 'loading') {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
         <SnapBuildMark className="h-7 w-7 rounded-md" />
         <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
@@ -516,7 +519,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
   // 密码保护态
   if (status === 'locked') {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-6 text-[var(--text-primary)]">
         <div className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
             <a
@@ -631,7 +634,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
           : errorMessage || '网络请求异常，请稍后重试。';
 
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-6 text-[var(--text-primary)]">
         <div className="w-full max-w-md rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-7 text-center shadow-xl space-y-4">
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
             {status === 'error' ? (
@@ -672,14 +675,14 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
 
   // 正常预览态
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 44px 极薄顶栏 */}
-      <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 select-none">
+      <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-1.5 sm:gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 sm:px-3 select-none">
         {/* 左区：品牌 + 作品标题 + 版本微标 + 技术栈 */}
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           <a
             href="/"
-            className="flex shrink-0 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors"
+            className="flex shrink-0 items-center gap-2 rounded-md px-1 sm:px-1.5 py-1 hover:bg-[var(--bg-hover)] transition-colors"
           >
             <SnapBuildMark />
             <span className="hidden sm:inline text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -687,18 +690,18 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
             </span>
           </a>
 
-          <span className="text-[var(--border-strong)]">/</span>
+          <span className="hidden sm:inline text-[var(--border-strong)]">/</span>
 
           <h1
             title={share?.description || share?.title}
-            className="truncate text-[13px] font-medium text-[var(--text-primary)]"
+            className="truncate text-[12.5px] sm:text-[13px] font-medium text-[var(--text-primary)]"
           >
             {share?.title}
           </h1>
 
           {share && (
             <>
-              <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono tabular-nums text-[10.5px] text-[var(--text-secondary)]">
+              <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 sm:px-1.5 py-0.5 font-mono tabular-nums text-[10px] sm:text-[10.5px] text-[var(--text-secondary)]">
                 v{share.versionNumber}
               </span>
               <StackBadge
@@ -737,12 +740,12 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
         </div>
 
         {/* 右区：作品广场轻链接 + 点赞 + 查看源码 + 一键复刻 + 更多操作 */}
-        <div className="flex flex-1 items-center justify-end gap-1.5">
+        <div className="flex shrink-0 sm:flex-1 items-center justify-end gap-1 sm:gap-1.5">
           <a
             href="/explore"
             onClick={handleNavigateExplore}
             title="前往作品广场发现更多作品"
-            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+            className="hidden sm:inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
           >
             <Compass className="h-3.5 w-3.5" />
             <span className="hidden md:inline">作品广场</span>
@@ -756,7 +759,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
               title={share.likedByMe ? '取消点赞' : '为该作品点赞'}
               aria-pressed={Boolean(share.likedByMe)}
               className={cn(
-                'inline-flex h-7 items-center gap-1 rounded-md border px-2 font-mono tabular-nums text-[12px] transition-colors cursor-pointer disabled:opacity-60',
+                'inline-flex h-7 items-center gap-1 rounded-md border px-1.5 sm:px-2 font-mono tabular-nums text-[11.5px] sm:text-[12px] transition-colors cursor-pointer disabled:opacity-60',
                 share.likedByMe
                   ? 'border-rose-500/40 bg-rose-500/10 text-rose-500'
                   : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
@@ -776,8 +779,9 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
             <button
               type="button"
               onClick={() => setCodeDrawerOpen((prev) => !prev)}
+              aria-label="查看源码"
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2 sm:px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
                 codeDrawerOpen
                   ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
                   : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
@@ -793,14 +797,15 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
               type="button"
               disabled={forking}
               onClick={() => void handleFork()}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 sm:gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2 sm:px-2.5 text-[11.5px] sm:text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
             >
               {forking ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <GitFork className="h-3.5 w-3.5" />
               )}
-              <span>一键复刻</span>
+              <span className="sm:hidden">复刻</span>
+              <span className="hidden sm:inline">一键复刻</span>
             </button>
           )}
 
@@ -816,6 +821,17 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
 
             {moreMenuOpen && (
               <div className="absolute right-0 top-full z-50 mt-1.5 w-44 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 shadow-xl">
+                <a
+                  href="/explore"
+                  onClick={(e) => {
+                    setMoreMenuOpen(false);
+                    handleNavigateExplore(e);
+                  }}
+                  className="flex sm:hidden w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                >
+                  <Compass className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>前往作品广场</span>
+                </a>
                 <button
                   type="button"
                   onClick={() => void handleCopyShareUrl()}
@@ -890,7 +906,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
         <div
           className={cn(
             'relative flex flex-1 items-center justify-center overflow-auto',
-            viewport === 'desktop' ? 'p-0' : 'p-6',
+            viewport === 'desktop' ? 'p-0' : 'p-0 sm:p-6',
           )}
         >
           {srcdoc ? (
@@ -899,9 +915,9 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
                 'relative overflow-hidden bg-white transition-all duration-200',
                 viewport === 'desktop' && 'h-full w-full',
                 viewport === 'tablet' &&
-                  'h-full max-h-[1024px] w-[768px] max-w-full rounded-xl border border-[var(--border-default)] shadow-2xl',
+                  'h-full w-full sm:max-h-[1024px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
                 viewport === 'mobile' &&
-                  'h-[844px] max-h-full w-[390px] max-w-full rounded-[28px] border-[4px] border-[var(--border-strong)] shadow-2xl',
+                  'h-full w-full sm:h-[844px] sm:max-h-full sm:w-[390px] sm:max-w-full sm:rounded-[28px] sm:border-[4px] sm:border-[var(--border-strong)] sm:shadow-2xl',
               )}
             >
               <iframe
@@ -960,35 +976,45 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
           )}
         </div>
 
-        {/* 右下角克制推广胶囊 */}
-        <div className="fixed bottom-4 right-4 z-30 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/90 py-1.5 pl-2.5 pr-2 shadow-lg backdrop-blur">
-          <SnapBuildMark className="h-4.5 w-4.5 rounded" />
-          <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-            Built with SnapBuild
-          </span>
-          {share?.allowFork ? (
+        {/* 右下角克制推广胶囊（移动端适配安全区且支持手动关闭，不遮挡作品底部导航） */}
+        {!promoDismissed && (
+          <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom,0px))] right-3 sm:bottom-4 sm:right-4 z-30 flex items-center gap-1.5 sm:gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/92 py-1 sm:py-1.5 pl-2 sm:pl-2.5 pr-1.5 sm:pr-2 shadow-lg backdrop-blur">
+            <SnapBuildMark className="h-4.5 w-4.5 rounded" />
+            <span className="text-[11px] sm:text-[11.5px] font-medium text-[var(--text-secondary)]">
+              <span className="hidden sm:inline">Built with </span>SnapBuild
+            </span>
+            {share?.allowFork ? (
+              <button
+                type="button"
+                disabled={forking}
+                onClick={() => void handleFork()}
+                className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--action-primary-bg)] px-2.5 text-[11px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {forking ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <GitFork className="h-3 w-3" />
+                )}
+                <span>一键复刻</span>
+              </button>
+            ) : (
+              <a
+                href="/"
+                className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--action-primary-bg)] px-2.5 text-[11px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors"
+              >
+                <span>我也要做一个</span>
+              </a>
+            )}
             <button
               type="button"
-              disabled={forking}
-              onClick={() => void handleFork()}
-              className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--action-primary-bg)] px-2.5 text-[11px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+              onClick={() => setPromoDismissed(true)}
+              aria-label="收起推广胶囊"
+              className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              {forking ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <GitFork className="h-3 w-3" />
-              )}
-              <span>一键复刻</span>
+              <X className="h-3 w-3" />
             </button>
-          ) : (
-            <a
-              href="/"
-              className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--action-primary-bg)] px-2.5 text-[11px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors"
-            >
-              <span>我也要做一个</span>
-            </a>
-          )}
-        </div>
+          </div>
+        )}
       </main>
 
       {/* 右侧滑出只读代码抽屉 */}
@@ -1001,30 +1027,31 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
             className="flex h-full w-full max-w-[780px] flex-col border-l border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
+            <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 sm:px-4">
               <div className="flex min-w-0 items-center gap-2">
-                <Code2 className="h-4 w-4 text-[var(--text-primary)]" />
-                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                <Code2 className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                   只读源码浏览
                 </span>
-                <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
                   {files.length} 文件
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 {activeFile && (
                   <button
                     type="button"
                     onClick={() => void handleCopyActiveFile()}
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 sm:px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     {copiedFile ? (
                       <Check className="h-3 w-3 text-[var(--status-success)]" />
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
-                    <span>{copiedFile ? '已复制' : '复制当前文件'}</span>
+                    <span className="sm:hidden">{copiedFile ? '已复制' : '复制'}</span>
+                    <span className="hidden sm:inline">{copiedFile ? '已复制' : '复制当前文件'}</span>
                   </button>
                 )}
                 <button
@@ -1037,22 +1064,57 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
               {files.length > 1 && (
-                <FileTree
-                  entries={treeEntries}
-                  selectedPath={activeFile?.path ?? null}
-                  onSelect={(path) => setSelectedFilePath(path)}
-                />
+                <div className="hidden md:flex h-full shrink-0">
+                  <FileTree
+                    entries={treeEntries}
+                    selectedPath={activeFile?.path ?? null}
+                    onSelect={(path) => setSelectedFilePath(path)}
+                  />
+                </div>
+              )}
+
+              {files.length > 1 && mobileCodeTreeOpen && (
+                <div
+                  className="absolute inset-0 z-20 flex bg-black/50 backdrop-blur-[1px] md:hidden"
+                  onClick={() => setMobileCodeTreeOpen(false)}
+                >
+                  <div className="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
+                    <FileTree
+                      entries={treeEntries}
+                      selectedPath={activeFile?.path ?? null}
+                      onSelect={(path) => {
+                        setSelectedFilePath(path);
+                        setMobileCodeTreeOpen(false);
+                      }}
+                      className="w-[min(260px,80vw)]"
+                      onCloseMobile={() => setMobileCodeTreeOpen(false)}
+                    />
+                  </div>
+                </div>
               )}
 
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
                 {activeFile && (
-                  <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
-                    <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
-                      {activeFile.path}
-                    </span>
-                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
+                  <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 sm:px-3">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {files.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setMobileCodeTreeOpen(true)}
+                          title="切换源码文件"
+                          className="flex md:hidden h-6 shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+                        >
+                          <FolderTree className="h-3 w-3" />
+                          <span className="font-mono tabular-nums">{files.length}</span>
+                        </button>
+                      )}
+                      <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
+                        {activeFile.path}
+                      </span>
+                    </div>
+                    <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
                       {activeFile.language || getLanguageFromPath(activeFile.path)}
                     </span>
                   </div>

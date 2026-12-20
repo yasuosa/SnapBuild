@@ -1,14 +1,32 @@
 import { useMemo, useState } from 'react';
-import { Blocks, Check, MessageSquare, Pencil, Plus, Trash2, X } from 'lucide-react';
+import {
+  Blocks,
+  Check,
+  Compass,
+  MessageSquare,
+  Moon,
+  Pencil,
+  Plus,
+  Shield,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { SessionSummary } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { getTimeGroup, TIME_GROUP_LABELS, type TimeGroupKey } from '../../lib/time';
+import { useAuthStore } from '../../stores/useAuthStore';
+import { useThemeStore } from '../../stores/useThemeStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { StackBadge } from '../common/StackBadge';
 
 const GROUP_ORDER: TimeGroupKey[] = ['today', 'week', 'older'];
 
-export function SessionSidebar() {
+export interface SessionSidebarProps {
+  onNavigate?: (path: string) => void;
+}
+
+export function SessionSidebar({ onNavigate }: SessionSidebarProps = {}) {
   const sidebarOpen = useWorkspaceStore((s) => s.sidebarOpen);
   const setSidebarOpen = useWorkspaceStore((s) => s.setSidebarOpen);
   const sessions = useWorkspaceStore((s) => s.sessions);
@@ -21,6 +39,11 @@ export function SessionSidebar() {
   const mcpServers = useWorkspaceStore((s) => s.mcpServers);
   const installedPlugins = useWorkspaceStore((s) => s.installedPlugins);
   const openMarketplace = useWorkspaceStore((s) => s.openMarketplace);
+  const theme = useThemeStore((s) => s.theme);
+  const toggleTheme = useThemeStore((s) => s.toggleTheme);
+  const user = useAuthStore((s) => s.user);
+  const isAdminSession = useAuthStore((s) => s.isAdminSession);
+  const showAdminEntry = user?.role === 'admin' || isAdminSession;
 
   const activeExtensionCount = useMemo(() => {
     const enabledMcp = mcpServers.filter((srv) => srv.enabled).length;
@@ -76,8 +99,20 @@ export function SessionSidebar() {
     }
   };
 
+  const navigateToExplore = () => {
+    setSidebarOpen(false);
+    if (onNavigate) {
+      onNavigate('/explore');
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', '/explore');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  };
+
   const sidebarContent = (
-    <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
+    <aside className="flex h-full w-[min(280px,85vw)] lg:w-[260px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
       {/* 顶部新建会话 */}
       <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] p-3">
         <button
@@ -204,7 +239,7 @@ export function SessionSidebar() {
                             </span>
 
                             <div
-                              className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                              className="flex shrink-0 items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <button
@@ -249,8 +284,37 @@ export function SessionSidebar() {
         )}
       </div>
 
-      {/* 固定紧凑底栏：插件与能力市场入口 */}
-      <div className="shrink-0 border-t border-[var(--border-subtle)] p-2.5">
+      {/* 固定紧凑底栏：移动端快捷入口 + 插件与能力市场入口 */}
+      <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom,0px))]">
+        <div className="flex items-center gap-1.5 lg:hidden">
+          <button
+            type="button"
+            onClick={navigateToExplore}
+            className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <Compass className="h-3.5 w-3.5" />
+            <span>作品广场</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? '切换亮色主题' : '切换深色主题'}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+          {showAdminEntry && (
+            <a
+              href="/admin"
+              title="管理后台"
+              aria-label="管理后台"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+            >
+              <Shield className="h-3.5 w-3.5" />
+            </a>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={() => {
@@ -283,7 +347,7 @@ export function SessionSidebar() {
       <div className="hidden lg:block h-full">{sidebarContent}</div>
 
       {/* 窄屏抽屉化侧栏 */}
-      <div className="fixed inset-0 top-12 z-40 flex lg:hidden">
+      <div className="fixed inset-0 top-12 z-[35] flex lg:hidden">
         {sidebarContent}
         <div
           className="flex-1 bg-black/50 backdrop-blur-[1px]"

@@ -409,7 +409,7 @@ export function AdminConsolePage() {
   // 加载鉴权态
   if (authLoading) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
         <SnapBuildAdminMark />
         <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
@@ -422,7 +422,7 @@ export function AdminConsolePage() {
   // 服务不可达异常态
   if (authFetchError || !authStatus) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-6 text-[var(--text-primary)]">
         <div className="w-full max-w-md rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 text-center shadow-xl space-y-4">
           <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]">
             <AlertCircle className="h-5 w-5" />
@@ -456,7 +456,7 @@ export function AdminConsolePage() {
   // 门禁 1：首次初始化管理员密码
   if (authStatus.needsSetup) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-6 text-[var(--text-primary)]">
         <div className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
             <div className="flex items-center gap-2">
@@ -574,7 +574,7 @@ export function AdminConsolePage() {
   // 门禁 2：管理员登录
   if (!authStatus.authenticated) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+      <div className="flex h-dvh w-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-6 text-[var(--text-primary)]">
         <div className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5">
             <div className="flex items-center gap-2">
@@ -755,7 +755,7 @@ export function AdminConsolePage() {
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 桌面端左侧 220px 固定导航 */}
       <div className="hidden lg:block h-full">{navRail}</div>
 
@@ -854,7 +854,7 @@ export function AdminConsolePage() {
         </header>
 
         {/* 主内容滚动区域 */}
-        <main className="flex-1 overflow-y-auto p-5 md:p-6">
+        <main className="flex-1 overflow-y-auto p-3.5 pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] sm:p-5 md:p-6">
           <div className="mx-auto w-full max-w-6xl">
             {activeTab === 'overview' && (
               <AdminOverviewPanel

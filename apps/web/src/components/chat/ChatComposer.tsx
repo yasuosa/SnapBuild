@@ -710,7 +710,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
       <div className="relative">
         {/* `@` 快捷文件引用联想浮层 */}
         {showMentionPopover && (
-          <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
+          <div className="absolute bottom-full left-0 right-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                 <FileCode2 className="h-3 w-3" />
@@ -772,7 +772,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
 
         {/* `/` 快捷技能联想浮层 */}
         {showSlashPopover && (
-          <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
+          <div className="absolute bottom-full left-0 right-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                 <Sparkles className="h-3 w-3" />
@@ -1217,8 +1217,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 </button>
 
                 {skillPickerOpen && (
-                  <div className="absolute bottom-full left-0 z-40 mb-2 w-76 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
-                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-30 flex max-h-[calc(100dvh-6rem)] flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-2 sm:w-76">
+                    <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
                       <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
                         选择挂载 Skill
                       </span>
@@ -1227,7 +1227,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                       </span>
                     </div>
 
-                    <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
+                    <div className="min-h-0 flex-1 max-h-60 overflow-y-auto p-1.5 space-y-0.5">
                       {enabledSkills.length === 0 ? (
                         <div className="px-3 py-5 text-center text-[11.5px] text-[var(--text-muted)]">
                           暂无已启用的 Skill
@@ -1335,8 +1335,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 </button>
 
                 {mcpPickerOpen && (
-                  <div className="absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
-                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-30 flex max-h-[calc(100dvh-6rem)] flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-2 sm:w-80">
+                    <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
                       <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
                         本会话 MCP 连接器
                       </span>
@@ -1356,7 +1356,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                       </div>
                     </div>
 
-                    <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
+                    <div className="min-h-0 flex-1 max-h-60 overflow-y-auto p-1.5 space-y-0.5">
                       {enabledMcpServers.length === 0 ? (
                         <div className="px-3 py-5 text-center space-y-1">
                           <div className="text-[11.5px] text-[var(--text-secondary)]">
@@ -1444,7 +1444,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   </div>
                 )}
               </div>
-              {/* 附件上传按钮：图片/文件 + 文件夹 */}
+              {/* 附件上传按钮：图片/文件 + 文件夹（移动端不支持 webkitdirectory 文件夹上传，仅保留附件选取） */}
               <button
                 type="button"
                 disabled={isGenerating || uploadingAttachments}
@@ -1453,7 +1453,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Paperclip className="h-3 w-3" />
-                <span>图片/文件</span>
+                <span className="sm:hidden">附件</span>
+                <span className="hidden sm:inline">图片/文件</span>
               </button>
 
               <button
@@ -1461,7 +1462,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 disabled={isGenerating || uploadingAttachments}
                 onClick={() => folderInputRef.current?.click()}
                 title="上传整个文件夹（自动忽略 node_modules/.git 等目录）"
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                className="hidden sm:inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
               >
                 <FolderUp className="h-3 w-3" />
                 <span>文件夹</span>

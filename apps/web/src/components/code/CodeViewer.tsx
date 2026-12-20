@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FileDown,
+  FolderTree,
   Loader2,
   Pencil,
   RotateCcw,
@@ -76,6 +77,7 @@ export function CodeViewer() {
   const [isEditing, setIsEditing] = useState(() => hasInitialDrafts && canEdit);
   const [savingEdit, setSavingEdit] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
 
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -434,40 +436,86 @@ export function CodeViewer() {
           }
         }
       }}
-      className="flex h-full w-full min-h-0 overflow-hidden bg-[var(--bg-canvas)]"
+      className="relative flex h-full w-full min-h-0 overflow-hidden bg-[var(--bg-canvas)]"
     >
       {showFileTree && (
-        <FileTree
-          entries={treeEntries}
-          selectedPath={activeFile?.path ?? null}
-          onSelect={(path) => {
-            setSelectedFilePath(path);
-            setUserScrolledUp(false);
-          }}
-          editable={canEdit}
-          entryFile={viewingVersion?.entryFile}
-          onCreateFile={handleCreateFile}
-          onRenameFile={handleRenameFile}
-          onDeleteFile={handleDeleteFile}
-        />
+        <div className="hidden md:flex h-full shrink-0">
+          <FileTree
+            entries={treeEntries}
+            selectedPath={activeFile?.path ?? null}
+            onSelect={(path) => {
+              setSelectedFilePath(path);
+              setUserScrolledUp(false);
+            }}
+            editable={canEdit}
+            entryFile={viewingVersion?.entryFile}
+            onCreateFile={handleCreateFile}
+            onRenameFile={handleRenameFile}
+            onDeleteFile={handleDeleteFile}
+          />
+        </div>
+      )}
+
+      {/* 移动端滑出文件树抽屉，确保代码阅读与编辑在窄屏占据 100% 宽度 */}
+      {showFileTree && mobileTreeOpen && (
+        <div
+          className="fixed inset-0 z-40 flex bg-black/50 backdrop-blur-[1px] md:hidden"
+          onClick={() => setMobileTreeOpen(false)}
+        >
+          <div className="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <FileTree
+              entries={treeEntries}
+              selectedPath={activeFile?.path ?? null}
+              onSelect={(path) => {
+                setSelectedFilePath(path);
+                setUserScrolledUp(false);
+                setMobileTreeOpen(false);
+              }}
+              editable={canEdit}
+              entryFile={viewingVersion?.entryFile}
+              onCreateFile={(newPath) => {
+                const ok = handleCreateFile(newPath);
+                if (ok) {
+                  setMobileTreeOpen(false);
+                }
+                return ok;
+              }}
+              onRenameFile={handleRenameFile}
+              onDeleteFile={handleDeleteFile}
+              className="w-[min(270px,82vw)]"
+              onCloseMobile={() => setMobileTreeOpen(false)}
+            />
+          </div>
+        </div>
       )}
 
       {/* 右侧代码查看与高亮叠层编辑区 */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* 文件操作顶栏 */}
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 sm:px-3">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+            {showFileTree && (
+              <button
+                type="button"
+                onClick={() => setMobileTreeOpen(true)}
+                title="切换文件列表"
+                className="flex md:hidden h-6 shrink-0 items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer"
+              >
+                <FolderTree className="h-3 w-3" />
+                <span className="font-mono tabular-nums">{displayFiles.length}</span>
+              </button>
+            )}
             <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
               {activeFile?.path}
             </span>
-            <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
+            <span className="hidden sm:inline rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-muted)]">
               {activeFile?.language}
             </span>
             <span className="hidden sm:inline font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
               {lineCount} 行
             </span>
             {activeFile?.isStreaming && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-focus)]">
+              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--accent-focus)]">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 写入中
               </span>
@@ -475,7 +523,7 @@ export function CodeViewer() {
             {hasUnsavedDrafts && !isGenerating && (
               <span
                 title="草稿保存在本地内存中，切回预览或变更页不会丢失；保存为新版本后立即生效"
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-warning)]"
+                className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-warning)]"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warning)]" />
                 <span>{unsavedCount} 个未保存变更</span>
@@ -520,7 +568,8 @@ export function CodeViewer() {
                   ) : (
                     <Save className="h-3 w-3" />
                   )}
-                  <span>保存为新版本 ({unsavedCount})</span>
+                  <span className="sm:hidden">保存 ({unsavedCount})</span>
+                  <span className="hidden sm:inline">保存为新版本 ({unsavedCount})</span>
                 </button>
               </>
             ) : isEditing && canEdit ? (
@@ -671,7 +720,7 @@ export function CodeViewer() {
                   WebkitTextFillColor: 'transparent',
                   caretColor: 'var(--text-primary)',
                 }}
-                className="relative z-10 h-full w-full resize-none overflow-auto whitespace-pre bg-transparent outline-none selection:bg-[var(--accent-focus)]/25"
+                className="snap-code-editor-textarea relative z-10 h-full w-full resize-none overflow-auto whitespace-pre bg-transparent outline-none selection:bg-[var(--accent-focus)]/25"
               />
             </div>
           </div>
