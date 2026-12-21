@@ -22,6 +22,8 @@ import type {
   AdminUpdateUserResponse,
   AdminUserItem,
   ApiErrorResponse,
+  AudioTranscribeResponse,
+  AudioTranscriptionCapabilities,
   CancelRunResponse,
   CompactSessionResponse,
   ContinueRunRequest,
@@ -46,6 +48,7 @@ import type {
   McpServerDetailResponse,
   McpServerListResponse,
   McpTestResponse,
+  ModelRoutingResponse,
   PluginKind,
   ProviderApiFormat,
   ProviderSettingsListResponse,
@@ -80,6 +83,7 @@ import type {
   ToggleShareLikeResponse,
   UpdateInstalledPluginRequest,
   UpdateMcpServerRequest,
+  UpdateModelRoutingRequest,
   UpdateProviderConfigRequest,
   UpdateProviderConfigResponse,
   UpdateSessionRequest,
@@ -765,6 +769,62 @@ export const api = {
     });
   },
 
+  // v0.10.0: 多模型角色分工路由（思考 / 执行 / 语音）与服务端语音转写
+  getModelRouting(): Promise<ModelRoutingResponse> {
+    return requestJson<ModelRoutingResponse>('/api/settings/model-routing');
+  },
+
+  updateModelRouting(payload: UpdateModelRoutingRequest): Promise<ModelRoutingResponse> {
+    return requestJson<ModelRoutingResponse>('/api/settings/model-routing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getAudioCapabilities(): Promise<AudioTranscriptionCapabilities> {
+    return requestJson<AudioTranscriptionCapabilities>('/api/audio/capabilities');
+  },
+
+  async transcribeAudio(
+    file: Blob,
+    options?: {
+      filename?: string;
+      language?: string;
+      prompt?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<AudioTranscribeResponse> {
+    const formData = new FormData();
+    const fallbackName = (() => {
+      if (file instanceof File && file.name) return file.name;
+      const mime = (file.type || '').toLowerCase();
+      if (mime.includes('mp4') || mime.includes('m4a')) return 'voice.m4a';
+      if (mime.includes('ogg')) return 'voice.ogg';
+      if (mime.includes('wav')) return 'voice.wav';
+      if (mime.includes('mpeg') || mime.includes('mp3')) return 'voice.mp3';
+      return 'voice.webm';
+    })();
+    const filename = options?.filename?.trim() || fallbackName;
+    formData.append('file', file, filename);
+    if (options?.language?.trim()) {
+      formData.append('language', options.language.trim());
+    }
+    if (options?.prompt?.trim()) {
+      formData.append('prompt', options.prompt.trim());
+    }
+    // 上传 FormData 时不手动设置 Content-Type，交由浏览器自动注入 multipart boundary
+    const res = await fetch('/api/audio/transcribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: formData,
+      signal: options?.signal,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return (await res.json()) as AudioTranscribeResponse;
+  },
+
   // M2.3: 多模态附件与站点公开配置
   async uploadAttachments(
     files: File[],
@@ -1033,6 +1093,7 @@ export const api = {
 
 const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'run_started',
+  'model_phase_switched',
   'step_start',
   'reasoning_delta',
   'text_delta',
@@ -1220,7 +1281,8 @@ function createSSETracker(
       if (evt.event === 'run_started' && evt.data.runId) {
         tracker.runId = evt.data.runId;
       } else if (
-        (evt.event === 'step_start' ||
+        (evt.event === 'model_phase_switched' ||
+          evt.event === 'step_start' ||
           evt.event === 'tool_call' ||
           evt.event === 'tool_result' ||
           evt.event === 'approval_required' ||

@@ -67,3 +67,65 @@ export interface UpdateUserByokRequest {
   setActive?: boolean;
   usePersonalKey?: boolean;
 }
+
+export type ModelRole = 'thinking' | 'execution' | 'speech';
+export type ModelExecutionPhase = 'thinking' | 'execution' | 'consult';
+
+export interface ModelRoleSlotConfig {
+  /** 指向已配置的 providerId；为空或 null 表示回落到默认激活模型 */
+  providerId: string | null;
+  /** 可选模型名覆盖；为空或 null 表示沿用该 provider 默认模型 */
+  model?: string | null;
+}
+
+export interface ModelRoutingConfig {
+  /** 是否在构建 (agent) 模式下启用「思考模型出简报 -> 执行模型写码」双阶段接力 */
+  enableDualAgent: boolean;
+  /** 连续同类报错卡壳时，是否触发 1 次思考模型纯文本架构会诊 */
+  enableStuckConsult: boolean;
+  /** 思考/规划模型槽位 */
+  thinking: ModelRoleSlotConfig;
+  /** 执行/写码模型槽位 */
+  execution: ModelRoleSlotConfig;
+  /** 语音转写模型槽位（需兼容 OpenAI /audio/transcriptions） */
+  speech: ModelRoleSlotConfig;
+}
+
+export interface ResolvedModelTargetSummary {
+  providerId: string;
+  providerName: string;
+  model: string;
+  apiFormat?: ProviderApiFormat;
+  isFallback?: boolean;
+}
+
+export interface RunModelRoutingSummary {
+  dualAgentEnabled: boolean;
+  thinking?: ResolvedModelTargetSummary;
+  execution: ResolvedModelTargetSummary;
+}
+
+export interface SessionModelRoutingOverride {
+  thinkingProviderId?: string | null;
+  thinkingModel?: string | null;
+  executionProviderId?: string | null;
+  executionModel?: string | null;
+  enableDualAgent?: boolean;
+}
+
+export interface AudioTranscriptionCapabilities {
+  serverEnabled: boolean;
+  providerId: string | null;
+  providerName: string | null;
+  model: string | null;
+  maxDurationSec: number;
+  maxFileSizeBytes: number;
+}
+
+export interface AudioTranscribeResponse {
+  text: string;
+  providerId: string;
+  model: string;
+  durationMs: number;
+  language?: string;
+}

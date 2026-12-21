@@ -1,5 +1,12 @@
 import { create } from 'zustand';
-import type { AgentMode, AgentTaskItem, GenerationStep } from '@snapbuild/shared';
+import type {
+  AgentMode,
+  AgentTaskItem,
+  GenerationStep,
+  ModelExecutionPhase,
+  RunModelRoutingSummary,
+  TokenUsage,
+} from '@snapbuild/shared';
 import { readInitialAgentMode } from './workspaceHelpers';
 
 export type LiveBuildOverlayMode = 'auto' | 'live' | 'preview';
@@ -14,6 +21,22 @@ export interface LiveContinuationInfo {
   totalTaskCount: number;
   verifyErrorCount: number;
   usedTokens: number;
+}
+
+export interface LiveModelPhaseEvent {
+  id: string;
+  runId: string;
+  phase: ModelExecutionPhase;
+  providerId: string;
+  providerName: string;
+  model: string;
+  fromPhase?: ModelExecutionPhase;
+  reason?: string;
+  fallback?: boolean;
+  durationMs?: number;
+  usage?: TokenUsage | null;
+  stepIndex: number;
+  createdAt: number;
 }
 
 export interface StreamingFileState {
@@ -45,6 +68,11 @@ export interface StreamDataState {
   liveTasks: AgentTaskItem[];
   liveRunMode: AgentMode;
   liveRunId: string | null;
+  liveRouting: RunModelRoutingSummary | null;
+  livePhaseEvents: LiveModelPhaseEvent[];
+  liveCurrentPhase: ModelExecutionPhase | null;
+  liveCurrentProviderId: string | null;
+  liveCurrentModel: string | null;
 }
 
 export interface StreamStoreState extends StreamDataState {
@@ -75,6 +103,11 @@ function createEmptyStreamData(): StreamDataState {
     liveTasks: [],
     liveRunMode: readInitialAgentMode(),
     liveRunId: null,
+    liveRouting: null,
+    livePhaseEvents: [],
+    liveCurrentPhase: null,
+    liveCurrentProviderId: null,
+    liveCurrentModel: null,
   };
 }
 

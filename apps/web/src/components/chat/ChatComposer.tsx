@@ -42,7 +42,13 @@ import { getFileBadgeInfo } from '../../lib/fileDiff';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { AttachmentTray } from './AttachmentTray';
+import {
+  insertTranscriptAtTextareaCursor,
+  VoiceInputButton,
+  VoiceRecordingStatusBar,
+} from './VoiceInputButton';
 
 interface ChatComposerProps {
   onSubmitted?: () => void;
@@ -231,6 +237,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const inputRef = useRef(input);
+  inputRef.current = input;
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const mcpPickerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -451,6 +459,30 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   };
 
   const isReplyingToLiveQuestion = Boolean(isGenerating && pendingQuestion && !pendingApproval);
+
+  const voice = useVoiceInput({
+    onResult: (transcript) => {
+      insertTranscriptAtTextareaCursor({
+        textarea: textareaRef.current,
+        currentValue: inputRef.current,
+        transcript,
+        onChange: (nextVal, nextCaret) => {
+          setInput(nextVal);
+          setSlashMatch(detectSlashTrigger(nextVal, nextCaret));
+          setMentionMatch(detectMentionTrigger(nextVal, nextCaret));
+        },
+      });
+    },
+  });
+
+  // 切换到非反问态流式生成时自动停止未结束的语音录音，释放麦克风
+  const voiceCancelRef = useRef(voice.cancel);
+  voiceCancelRef.current = voice.cancel;
+  useEffect(() => {
+    if (isGenerating && !isReplyingToLiveQuestion) {
+      voiceCancelRef.current();
+    }
+  }, [isGenerating, isReplyingToLiveQuestion]);
 
   const canSubmit =
     (input.trim().length > 0 || draftAttachments.length > 0) &&
@@ -1175,6 +1207,9 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
             className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-65"
           />
 
+          {/* 语音输入录音 / 转写 / 错误提示条 */}
+          <VoiceRecordingStatusBar voice={voice} />
+
           {/* 底部操作栏：模式切换 + Skill/MCP 快捷挂载 + 发送/停止（窄栏自动折行零重叠） */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pb-2.5 pt-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -1525,6 +1560,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   <Square className="h-2.5 w-2.5 fill-current" />
                   <span>停止</span>
                 </button>
+                <VoiceInputButton voice={voice} disabled={submittingQuestion} size="sm" />
                 <button
                   type="button"
                   disabled={!canSubmitQuestionReply}
@@ -1549,15 +1585,18 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 <span>停止生成</span>
               </button>
             ) : (
-              <button
-                type="button"
-                disabled={!canSubmit}
-                onClick={() => void handleSubmit()}
-                className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-3 py-1 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-              >
-                <ArrowUp className="h-3.5 w-3.5" />
-                <span>发送</span>
-              </button>
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                <VoiceInputButton voice={voice} disabled={uploadingAttachments} size="sm" />
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={() => void handleSubmit()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                  <span>发送</span>
+                </button>
+              </div>
             )}
           </div>
         </div>

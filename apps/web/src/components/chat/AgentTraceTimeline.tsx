@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -8,6 +9,7 @@ import {
   Circle,
   ClipboardList,
   Clock,
+  Cpu,
   ExternalLink,
   FastForward,
   FileCode2,
@@ -34,10 +36,12 @@ import type {
   AskUserQuestionItem,
   GenerationRunStatus,
   GenerationStep,
+  ModelExecutionPhase,
   QuestionResolutionStatus,
   SkillItem,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
+import { useStreamStore } from '../../stores/useStreamStore';
 import type { LiveContinuationInfo } from '../../stores/useWorkspaceStore';
 import { QuestionAnswerDetailList, type ArchivedQuestionAnswer } from './UserQuestionCard';
 
@@ -84,8 +88,94 @@ function formatStreamBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+function isPhaseSwitchStep(step: GenerationStep): boolean {
+  return step.toolName === 'model_phase_switch';
+}
+
 function isFallbackStep(step: GenerationStep): boolean {
-  return step.kind === 'fallback' || FALLBACK_TOOL_NAMES.has(step.toolName);
+  return !isPhaseSwitchStep(step) && (step.kind === 'fallback' || FALLBACK_TOOL_NAMES.has(step.toolName));
+}
+
+interface ParsedPhaseSwitchMeta {
+  phase: ModelExecutionPhase;
+  fromPhase?: ModelExecutionPhase;
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  thinkingProviderName?: string;
+  thinkingModel?: string;
+  executionProviderName?: string;
+  executionModel?: string;
+  briefPreview?: string;
+  errorText?: string;
+  reason?: string;
+  fallback: boolean;
+  durationMs: number;
+}
+
+function isModelPhase(val: unknown): val is ModelExecutionPhase {
+  return val === 'thinking' || val === 'execution' || val === 'consult';
+}
+
+function parsePhaseSwitchMeta(step: GenerationStep): ParsedPhaseSwitchMeta {
+  const args = step.argsPreview ?? {};
+  const summary = step.resultSummary || '';
+  const phase: ModelExecutionPhase = isModelPhase(args.phase)
+    ? args.phase
+    : summary.includes('会诊') && !summary.includes('交由')
+      ? 'consult'
+      : summary.includes('思考') && !summary.includes('交由') && !summary.includes('降级')
+        ? 'thinking'
+        : 'execution';
+  const fromPhase = isModelPhase(args.fromPhase) ? args.fromPhase : undefined;
+  const thinkingProviderName = getStringArg(args, ['thinkingProviderName']) ?? undefined;
+  const thinkingModel = getStringArg(args, ['thinkingModel']) ?? undefined;
+  const executionProviderName = getStringArg(args, ['executionProviderName']) ?? undefined;
+  const executionModel = getStringArg(args, ['executionModel']) ?? undefined;
+  const isTargetThinking = phase === 'thinking' || phase === 'consult';
+  const providerId =
+    getStringArg(args, [
+      'providerId',
+      isTargetThinking ? 'thinkingProviderId' : 'executionProviderId',
+    ]) ?? undefined;
+  const providerName =
+    getStringArg(args, [
+      'providerName',
+      'provider',
+      isTargetThinking ? 'thinkingProviderName' : 'executionProviderName',
+    ]) ?? undefined;
+  const model =
+    getStringArg(args, [
+      'model',
+      'modelName',
+      isTargetThinking ? 'thinkingModel' : 'executionModel',
+    ]) ?? undefined;
+  const reason = getStringArg(args, ['reason']) ?? undefined;
+  const briefPreview = getStringArg(args, ['briefPreview']) ?? undefined;
+  const errorText = getStringArg(args, ['error']) ?? undefined;
+  const fallback = Boolean(args.fallback) || summary.includes('降级');
+  const rawDur =
+    step.durationMs > 0
+      ? step.durationMs
+      : typeof args.durationMs === 'number' && Number.isFinite(args.durationMs)
+        ? args.durationMs
+        : 0;
+  return {
+    phase,
+    fromPhase,
+    providerId,
+    providerName,
+    model,
+    thinkingProviderName,
+    thinkingModel,
+    executionProviderName,
+    executionModel,
+    briefPreview,
+    errorText,
+    reason,
+    fallback,
+    durationMs: Math.max(0, rawDur),
+  };
 }
 
 function getFallbackBadgeText(toolName: string): string {
@@ -240,11 +330,18 @@ function getQuestionStepBadge(
 }
 
 function formatArgsPreview(args: Record<string, unknown>): string | null {
-  if (!args || Object.keys(args).length === 0) return null;
+  if (!args) return null;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    // 过滤服务端内部注入的 _model 元字段，避免污染工具入参展示
+    if (key === '_model') continue;
+    cleaned[key] = value;
+  }
+  if (Object.keys(cleaned).length === 0) return null;
   try {
-    return JSON.stringify(args, null, 2);
+    return JSON.stringify(cleaned, null, 2);
   } catch {
-    return String(args);
+    return String(cleaned);
   }
 }
 
@@ -299,6 +396,11 @@ export function AgentTraceTimeline({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [archivedTasksOpen, setArchivedTasksOpen] = useState(false);
+
+  // 仅在当前消息流式生成时订阅阶段接力状态，历史消息返回 null 避免无关重渲染
+  const liveCurrentPhase = useStreamStore((s) => (isStreaming ? s.liveCurrentPhase : null));
+  const liveCurrentModel = useStreamStore((s) => (isStreaming ? s.liveCurrentModel : null));
+  const liveRouting = useStreamStore((s) => (isStreaming ? s.liveRouting : null));
 
   const archivedTaskStats = useMemo(() => {
     if (!archivedTasks || archivedTasks.length === 0) return null;
@@ -430,7 +532,29 @@ export function AgentTraceTimeline({
     const lastVerify = verifySteps[verifySteps.length - 1];
     const fallbackSteps = steps.filter((s) => isFallbackStep(s));
     const lastFallback = fallbackSteps[fallbackSteps.length - 1];
-    const toolCount = steps.filter((s) => !isFallbackStep(s) && s.kind !== 'approval').length;
+    const phaseSteps = steps.filter((s) => isPhaseSwitchStep(s));
+    const toolCount = steps.filter(
+      (s) => !isPhaseSwitchStep(s) && !isFallbackStep(s) && s.kind !== 'approval',
+    ).length;
+
+    const phaseTooltip =
+      phaseSteps.length > 0
+        ? phaseSteps
+            .map((ps) => {
+              const meta = parsePhaseSwitchMeta(ps);
+              const label = meta.model || meta.providerName || meta.providerId || '默认模型';
+              const dur = formatDuration(meta.durationMs);
+              const prefix = meta.fallback
+                ? '降级执行'
+                : meta.phase === 'thinking'
+                  ? '架构思考'
+                  : meta.phase === 'consult'
+                    ? '卡壳会诊'
+                    : '执行写码';
+              return `${prefix}：${label}${dur ? ` (${dur})` : ''}`;
+            })
+            .join('\n')
+        : '';
 
     let verifyLabel = '';
     let tone: 'success' | 'warning' | 'danger' | 'neutral' = 'neutral';
@@ -505,6 +629,8 @@ export function AgentTraceTimeline({
       verifyLabel,
       tone,
       durationText: formatDuration(totalMs),
+      hasPhaseSwitch: phaseSteps.length > 0,
+      phaseTooltip,
     };
   }, [steps, runStatus, stopReason, versionNumber, runDurationMs]);
 
@@ -555,6 +681,158 @@ export function AgentTraceTimeline({
   const renderStepRow = (step: GenerationStep, nested = false) => {
     const running = isStepRunning(step);
     const expanded = Boolean(expandedSteps[step.id]);
+
+    // 多模型阶段接力 / 卡壳会诊 / 降级分隔条（统一兼容实时 SSE 与刷新后持久化步骤）
+    if (isPhaseSwitchStep(step)) {
+      const meta = parsePhaseSwitchMeta(step);
+      const targetModel = meta.model || meta.providerName || meta.providerId || '默认模型';
+      const phaseDuration = formatDuration(meta.durationMs);
+
+      let headline = `切换执行模型 · ${targetModel}`;
+      let hintText = '';
+      let containerTone =
+        'border border-[var(--border-default)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)]';
+      let badgeTone =
+        'border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]';
+      let badgeText = '阶段切换';
+
+      if (meta.fallback) {
+        headline = `已自动降级为执行模型 · ${targetModel}`;
+        hintText = meta.reason || '思考阶段不可用或超时，已平滑回退至执行模型继续完成';
+        containerTone =
+          'border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)]/55 text-[var(--status-warning)]';
+        badgeTone =
+          'border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] text-[var(--status-warning)]';
+        badgeText = '已自动降级为执行模型';
+      } else if (meta.phase === 'thinking') {
+        headline = `架构思考 · ${targetModel}`;
+        hintText = meta.reason || '思考模型正在分析需求并产出架构简报';
+        containerTone =
+          'border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)]/50 text-[var(--accent-focus)]';
+        badgeTone =
+          'border border-[var(--accent-focus)]/30 bg-[var(--bg-surface)] text-[var(--accent-focus)]';
+        badgeText = '思考阶段';
+      } else if (meta.phase === 'consult') {
+        headline = `卡壳会诊 · ${targetModel}`;
+        hintText = meta.reason || '连续构建校验失败，请思考模型诊断根因';
+        containerTone =
+          'border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/55 text-[var(--status-warning)]';
+        badgeTone =
+          'border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] text-[var(--status-warning)]';
+        badgeText = '架构会诊';
+      } else if (meta.fromPhase === 'thinking') {
+        headline = `思考完成 → 交由 ${targetModel} 执行`;
+        hintText = meta.reason || '架构简报已移交执行模型开始编写代码';
+        containerTone =
+          'border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/55 text-[var(--text-primary)]';
+        badgeTone =
+          'border border-[var(--status-success)]/30 bg-[var(--bg-surface)] text-[var(--status-success)]';
+        badgeText = '接力执行';
+      } else if (meta.fromPhase === 'consult') {
+        headline = `会诊完成 → 交由 ${targetModel} 继续修复`;
+        hintText = meta.reason || '已注入会诊诊断建议，交回执行模型修复';
+        containerTone =
+          'border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/55 text-[var(--text-primary)]';
+        badgeTone =
+          'border border-[var(--status-success)]/30 bg-[var(--bg-surface)] text-[var(--status-success)]';
+        badgeText = '继续执行';
+      }
+
+      const detailLines = [
+        meta.thinkingModel && meta.executionModel
+          ? `模型接力：${meta.thinkingProviderName ? `${meta.thinkingProviderName} (${meta.thinkingModel})` : meta.thinkingModel} → ${meta.executionProviderName ? `${meta.executionProviderName} (${meta.executionModel})` : meta.executionModel}`
+          : meta.providerName && meta.model
+            ? `模型渠道：${meta.providerName} (${meta.model})`
+            : null,
+        meta.reason ? `说明：${meta.reason}` : null,
+        meta.errorText ? `降级原因：${meta.errorText}` : null,
+        step.resultSummary && step.resultSummary !== meta.reason ? step.resultSummary : null,
+        meta.briefPreview ? `阶段简报摘要：${meta.briefPreview}` : null,
+      ].filter((line): line is string => Boolean(line));
+      const hasPhaseDetail = detailLines.length > 0;
+
+      return (
+        <div key={step.id} className={cn('relative my-1', nested && 'pl-3')}>
+          <div
+            role={hasPhaseDetail ? 'button' : undefined}
+            tabIndex={hasPhaseDetail ? 0 : undefined}
+            onClick={() => {
+              if (hasPhaseDetail) toggleStepDetail(step.id);
+            }}
+            onKeyDown={(e) => {
+              if (hasPhaseDetail && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                toggleStepDetail(step.id);
+              }
+            }}
+            className={cn(
+              'flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[11.5px] transition-colors',
+              containerTone,
+              hasPhaseDetail && 'cursor-pointer hover:brightness-[0.98]',
+            )}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                {meta.fallback ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+                ) : meta.phase === 'thinking' ? (
+                  <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                ) : meta.phase === 'consult' ? (
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+                ) : (
+                  <ArrowRightLeft className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+                )}
+              </span>
+
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                    badgeTone,
+                  )}
+                >
+                  {badgeText}
+                </span>
+                <span className="truncate font-medium text-[var(--text-primary)]">{headline}</span>
+                {hintText && !meta.fallback && (
+                  <span className="hidden sm:inline truncate text-[10.5px] text-[var(--text-muted)]">
+                    · {hintText}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {phaseDuration && (
+                <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                  {phaseDuration}
+                </span>
+              )}
+              {hasPhaseDetail && (
+                <span className="text-[var(--text-muted)]">
+                  {expanded ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {expanded && hasPhaseDetail && (
+            <div className="ml-6 mt-1 mb-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)] space-y-1">
+              {detailLines.map((line, idx) => (
+                <div key={idx} className="whitespace-pre-wrap break-words">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     const isApproval = step.kind === 'approval';
     const isQuestion = !isApproval && (step.kind === 'question' || step.toolName === 'ask_user_question');
     const isVerify =
@@ -1170,6 +1448,15 @@ export function AgentTraceTimeline({
                 </span>
               </span>
             )}
+            {summaryInfo.hasPhaseSwitch && (
+              <span
+                title={summaryInfo.phaseTooltip || '本次运行启用了思考/执行双模型接力'}
+                className="hidden md:inline-flex items-center gap-1 rounded border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)]/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)]"
+              >
+                <ArrowRightLeft className="h-2.5 w-2.5" />
+                <span>双模型</span>
+              </span>
+            )}
             {activeSkills.length > 0 && (
               <span className="hidden lg:inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                 ✦ {activeSkills.length} Skill
@@ -1225,13 +1512,17 @@ export function AgentTraceTimeline({
 
           <span className="truncate font-medium text-[var(--text-primary)]">
             {isStreaming
-              ? liveContinuation
-                ? `第 ${liveContinuation.continuationIndex + 1} 阶段自动续跑中 · 第 ${Math.max(stepIndex, liveContinuation.nextStepIndex)}/${liveContinuation.maxTotalSteps || maxSteps} 轮`
-                : stepIndex > 0 && maxSteps > 0
-                  ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
-                  : isPlanMode
-                    ? '正在只读分析项目并制定执行计划…'
-                    : 'Agent 正在规划与调用工具…'
+              ? liveCurrentPhase === 'thinking'
+                ? `架构思考中${liveCurrentModel ? ` · ${liveCurrentModel}` : ''}…`
+                : liveCurrentPhase === 'consult'
+                  ? `卡壳会诊中${liveCurrentModel ? ` · ${liveCurrentModel}` : ''}…`
+                  : liveContinuation
+                    ? `第 ${liveContinuation.continuationIndex + 1} 阶段自动续跑中 · 第 ${Math.max(stepIndex, liveContinuation.nextStepIndex)}/${liveContinuation.maxTotalSteps || maxSteps} 轮`
+                    : stepIndex > 0 && maxSteps > 0
+                      ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
+                      : isPlanMode
+                        ? '正在只读分析项目并制定执行计划…'
+                        : 'Agent 正在规划与调用工具…'
               : `${isPlanMode ? '规划轨迹' : 'Agent 轨迹'} · ${summaryInfo.toolCount} 步${isPlanMode ? '分析' : '调用'}${
                   summaryInfo.verifyLabel ? ` · ${summaryInfo.verifyLabel}` : ''
                 }`}
@@ -1239,6 +1530,15 @@ export function AgentTraceTimeline({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {isStreaming && liveRouting?.dualAgentEnabled && liveCurrentModel && liveCurrentPhase === 'execution' && (
+            <span
+              title={`当前执行模型：${liveCurrentModel}`}
+              className="hidden sm:inline-flex max-w-[130px] items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
+            >
+              <Cpu className="h-2.5 w-2.5 shrink-0" />
+              <span className="truncate">{liveCurrentModel}</span>
+            </span>
+          )}
           {isStreaming && liveContinuation && onPauseAndSave && (
             <button
               type="button"
@@ -1515,15 +1815,19 @@ export function AgentTraceTimeline({
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" />
               </span>
               <span className="truncate">
-                {activeRunningCount > 0
-                  ? `第 ${stepIndex || 1} 轮 · 已生成 ${activeRunningCount} 个文件，模型正在继续编写下一个文件…`
-                  : stepIndex > 1
-                    ? `第 ${stepIndex} 轮 · 模型正在构思并生成下一组代码与操作…`
-                    : steps.length > 0
-                      ? '正在整理工具结果并规划下一步…'
-                      : reasoningText
-                        ? '模型正在深度思考，即将开始调用工具…'
-                        : '正在分析项目上下文并规划操作步骤…'}
+                {liveCurrentPhase === 'thinking'
+                  ? `思考模型（${liveCurrentModel || liveRouting?.thinking?.model || '思考模型'}）正在分析项目并输出架构简报…`
+                  : liveCurrentPhase === 'consult'
+                    ? `思考模型（${liveCurrentModel || liveRouting?.thinking?.model || '思考模型'}）正在会诊定位根因…`
+                    : activeRunningCount > 0
+                      ? `第 ${stepIndex || 1} 轮 · 已生成 ${activeRunningCount} 个文件，模型正在继续编写下一个文件…`
+                      : stepIndex > 1
+                        ? `第 ${stepIndex} 轮 · 模型正在构思并生成下一组代码与操作…`
+                        : steps.length > 0
+                          ? '正在整理工具结果并规划下一步…'
+                          : reasoningText
+                            ? '模型正在深度思考，即将开始调用工具…'
+                            : '正在分析项目上下文并规划操作步骤…'}
               </span>
             </div>
           )}

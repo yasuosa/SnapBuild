@@ -21,6 +21,7 @@ import {
   type ProviderConfigRow,
 } from '../db/repositories.js';
 import { decryptSecrets, encryptSecrets, maskSecret } from '../security/keyVault.js';
+import { modelRoutingService } from '../services/modelRoutingService.js';
 import { AppError } from '../utils/httpError.js';
 import { getPluginsDir } from '../utils/paths.js';
 import type { LLMProviderPlugin } from './plugin.js';
@@ -528,6 +529,7 @@ class ProviderPluginRegistry {
     this.plugins.delete(providerId);
     if (this.db) {
       this.ensureDefaultActiveProvider();
+      modelRoutingService.clearDeletedProviderReferences(this.db, providerId);
     }
   }
 
@@ -920,6 +922,7 @@ class ProviderPluginRegistry {
     this.plugins.delete(providerId);
     this.customIds.delete(providerId);
     this.ensureDefaultActiveProvider();
+    modelRoutingService.clearDeletedProviderReferences(db, providerId);
 
     return {
       ok: true,

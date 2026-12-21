@@ -5,6 +5,7 @@ import { ZodError } from 'zod';
 import { getDb } from './db/index.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createAttachmentRoutes } from './routes/attachments.js';
+import { createAudioRoutes } from './routes/audio.js';
 import { createAuthRoutes } from './routes/auth.js';
 import { createHealthRoutes } from './routes/health.js';
 import { createMarketplaceRoutes } from './routes/marketplace.js';
@@ -174,6 +175,7 @@ export function createApp(): Hono {
   app.route('/api', createProfileRoutes());
   app.route('/api', createSessionRoutes());
   app.route('/api', createAttachmentRoutes());
+  app.route('/api', createAudioRoutes());
   app.route('/api', createSettingsRoutes());
   app.route('/api', createSkillRoutes());
   app.route('/api', createShareRoutes());

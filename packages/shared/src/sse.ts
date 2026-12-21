@@ -12,6 +12,7 @@ import type {
   QuestionTimeoutAction,
 } from './agent.js';
 import type { TokenUsage, Version, VersionFile } from './models.js';
+import type { ModelExecutionPhase, RunModelRoutingSummary } from './providers.js';
 
 export type GenerateSSEEvent =
   | {
@@ -25,9 +26,35 @@ export type GenerateSSEEvent =
         mode?: AgentMode;
         activeSkills?: string[];
         isByok?: boolean;
+        routing?: RunModelRoutingSummary;
       };
     }
-  | { event: 'step_start'; data: { runId: string; stepIndex: number; maxSteps: number } }
+  | {
+      event: 'model_phase_switched';
+      data: {
+        runId: string;
+        phase: ModelExecutionPhase;
+        providerId: string;
+        providerName: string;
+        model: string;
+        fromPhase?: ModelExecutionPhase;
+        reason?: string;
+        fallback?: boolean;
+        durationMs?: number;
+        usage?: TokenUsage | null;
+      };
+    }
+  | {
+      event: 'step_start';
+      data: {
+        runId: string;
+        stepIndex: number;
+        maxSteps: number;
+        phase?: ModelExecutionPhase;
+        providerId?: string;
+        model?: string;
+      };
+    }
   | { event: 'reasoning_delta'; data: { delta: string } }
   | { event: 'text_delta'; data: { delta: string } }
   | {

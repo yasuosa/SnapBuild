@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   Cpu,
   ExternalLink,
   Eye,
@@ -12,7 +16,10 @@ import {
   Plug,
   Puzzle,
   RefreshCw,
+  RotateCcw,
+  Route,
   Server,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,7 +33,12 @@ import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { toast } from '../../stores/useToastStore';
-import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import {
+  DRAFT_ROUTING_KEY,
+  resolveEffectivePlatformRouting,
+  sanitizeSessionRoutingOverride,
+  useWorkspaceStore,
+} from '../../stores/useWorkspaceStore';
 
 type SettingsTab = 'byok' | 'global';
 
@@ -296,7 +308,13 @@ export function ModelSettingsModal() {
   const providersLoading = useWorkspaceStore((s) => s.providersLoading);
   const canEditGlobal = useWorkspaceStore((s) => s.canEditGlobal);
   const allowUserByokFromStore = useWorkspaceStore((s) => s.allowUserByok);
+  const currentSession = useWorkspaceStore((s) => s.currentSession);
+  const modelRouting = useWorkspaceStore((s) => s.modelRouting);
+  const sessionRoutingOverrides = useWorkspaceStore((s) => s.sessionRoutingOverrides);
+  const setSessionRoutingOverride = useWorkspaceStore((s) => s.setSessionRoutingOverride);
+  const clearSessionRoutingOverride = useWorkspaceStore((s) => s.clearSessionRoutingOverride);
   const refreshProviders = useWorkspaceStore((s) => s.refreshProviders);
+  const refreshModelRouting = useWorkspaceStore((s) => s.refreshModelRouting);
 
   const authenticated = useAuthStore((s) => s.authenticated);
   const user = useAuthStore((s) => s.user);
@@ -326,6 +344,7 @@ export function ModelSettingsModal() {
 
   // 全站托管模型只读浏览状态（全局模型写操作统一收归 /admin/models）
   const [selectedGlobalId, setSelectedGlobalId] = useState<string>('');
+  const [routingSectionOpen, setRoutingSectionOpen] = useState<boolean>(true);
 
   const effectiveAllowByok =
     byokSettings?.allowUserByok ??
@@ -376,6 +395,7 @@ export function ModelSettingsModal() {
       settingsTargetProviderId || activeProviderId || providers[0]?.meta.id || '',
     );
     void refreshProviders();
+    void refreshModelRouting();
     if (authenticated) {
       void loadByokSettings();
     }
@@ -879,6 +899,106 @@ export function ModelSettingsModal() {
       ? selectedGlobalProvider.config.model
       : null;
 
+  // ========== 本会话模型分工（思考 / 执行）状态解析 ==========
+  const routingKey = currentSession?.id ?? DRAFT_ROUTING_KEY;
+  const sessionOverride = sanitizeSessionRoutingOverride(sessionRoutingOverrides[routingKey]);
+  const isPersonalByokActive = Boolean(
+    authenticated && (byokSettings ? byokSettings.usePersonalKey : quota?.isByokActive),
+  );
+
+  const readyPlatformProviders = providers.filter(
+    (p) => !p.meta.requiresApiKey || p.isConfigured,
+  );
+  const configuredByokProviders = byokProviderList.filter((p) => p.isConfigured);
+
+  const platformDefaultRouting = resolveEffectivePlatformRouting({
+    providers,
+    activeProviderId,
+    modelRouting,
+    sessionOverride: null,
+  });
+  const effectivePlatformRouting = resolveEffectivePlatformRouting({
+    providers,
+    activeProviderId,
+    modelRouting,
+    sessionOverride,
+  });
+
+  const activeByokDefaultItem =
+    byokProviderList.find(
+      (p) => p.providerId === byokSettings?.activeProviderId || (p.isConfigured && p.isActive),
+    ) ??
+    configuredByokProviders[0] ??
+    null;
+
+  const activeByokDefaultLabel = activeByokDefaultItem
+    ? `${activeByokDefaultItem.name}${
+        typeof activeByokDefaultItem.config.model === 'string' &&
+        activeByokDefaultItem.config.model.trim()
+          ? ` · ${activeByokDefaultItem.config.model.trim()}`
+          : ''
+      }`
+    : '尚未配置个人渠道';
+
+  const platformThinkingDefaultLabel = `${platformDefaultRouting.thinking.providerName}${
+    platformDefaultRouting.thinking.model ? ` · ${platformDefaultRouting.thinking.model}` : ''
+  }`;
+  const platformExecutionDefaultLabel = `${platformDefaultRouting.execution.providerName}${
+    platformDefaultRouting.execution.model ? ` · ${platformDefaultRouting.execution.model}` : ''
+  }`;
+
+  const selectableRoleProviders: Array<{ id: string; label: string }> = isPersonalByokActive
+    ? configuredByokProviders.map((item) => {
+        const model =
+          typeof item.config.model === 'string' && item.config.model.trim()
+            ? item.config.model.trim()
+            : '';
+        return {
+          id: item.providerId,
+          label: model ? `${item.name} · ${model}` : item.name,
+        };
+      })
+    : readyPlatformProviders.map((item) => {
+        const model =
+          typeof item.config.model === 'string' && item.config.model.trim()
+            ? item.config.model.trim()
+            : '';
+        return {
+          id: item.meta.id,
+          label: model ? `${item.meta.name} · ${model}` : item.meta.name,
+        };
+      });
+
+  const thinkingSelectValue =
+    sessionOverride?.thinkingProviderId &&
+    selectableRoleProviders.some((p) => p.id === sessionOverride.thinkingProviderId)
+      ? sessionOverride.thinkingProviderId
+      : '';
+  const executionSelectValue =
+    sessionOverride?.executionProviderId &&
+    selectableRoleProviders.some((p) => p.id === sessionOverride.executionProviderId)
+      ? sessionOverride.executionProviderId
+      : '';
+
+  const effectiveDualAgentEnabled =
+    sessionOverride?.enableDualAgent !== undefined
+      ? sessionOverride.enableDualAgent
+      : isPersonalByokActive
+        ? false
+        : Boolean(modelRouting?.enableDualAgent);
+
+  const hasMismatchOverrideInCurrentMode = Boolean(
+    (sessionOverride?.thinkingProviderId && !thinkingSelectValue) ||
+      (sessionOverride?.executionProviderId && !executionSelectValue),
+  );
+
+  const handleResetSessionRouting = () => {
+    clearSessionRoutingOverride(routingKey);
+    toast.info(
+      isPersonalByokActive ? '已恢复个人默认模型分工' : '已恢复跟随平台默认分工',
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-[2px]"
@@ -887,7 +1007,7 @@ export function ModelSettingsModal() {
       }}
     >
       <div
-        className="flex h-[min(640px,92dvh)] max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-[min(720px,92dvh)] max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -912,6 +1032,7 @@ export function ModelSettingsModal() {
               disabled={providersLoading || byokLoading}
               onClick={() => {
                 void refreshProviders();
+                void refreshModelRouting();
                 if (authenticated) void loadByokSettings();
               }}
               title="刷新模型配置"
@@ -981,6 +1102,230 @@ export function ModelSettingsModal() {
           </div>
         )}
 
+        {/* ==================== 本会话模型分工（思考 / 执行）分区 ==================== */}
+        <div className="shrink-0 max-h-[42dvh] overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-2.5 sm:max-h-none sm:overflow-visible sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setRoutingSectionOpen((prev) => !prev)}
+              className="flex min-w-0 items-center gap-1.5 text-left cursor-pointer"
+            >
+              <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+              <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                本会话模型分工（思考 / 执行）
+              </span>
+              <span className="hidden sm:inline shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                {currentSession ? '当前会话生效' : '新建会话草稿'}
+              </span>
+              {sessionOverride && (
+                <span className="shrink-0 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
+                  已自定义
+                </span>
+              )}
+              {routingSectionOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              )}
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {sessionOverride && (
+                <button
+                  type="button"
+                  onClick={handleResetSessionRouting}
+                  className="inline-flex h-6.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>{isPersonalByokActive ? '恢复个人默认' : '恢复跟随平台默认'}</span>
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={openAdminModels}
+                  title="将在新标签打开管理后台修改全站默认思考/执行/语音模型分工"
+                  className="inline-flex h-6.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)]/70 px-2 text-[11px] font-medium text-[var(--accent-focus)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+                >
+                  <span>前往后台修改全站默认分工</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {routingSectionOpen && (
+            <div className="mt-2.5 space-y-2.5">
+              {isPersonalByokActive && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/80 px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-success)]">
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    已开启个人 BYOK：个人密钥与平台密钥严格隔离，此处仅从你已配置的个人 BYOK 渠道（
+                    {configuredByokProviders.length} 个）中选择思考与执行分工。
+                  </span>
+                </div>
+              )}
+
+              {hasMismatchOverrideInCurrentMode && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--status-warning)]">
+                  <span>当前会话曾指定其他密钥池的模型渠道，已自动回退默认，可重新选择或一键恢复。</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {/* 思考 / 规划模型 */}
+                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      htmlFor="session-routing-thinking"
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Brain className="h-3 w-3 text-[var(--accent-focus)]" />
+                      <span>思考 / 规划模型</span>
+                    </label>
+                    <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      规划与架构简报
+                    </span>
+                  </div>
+                  <select
+                    id="session-routing-thinking"
+                    value={thinkingSelectValue}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        thinkingProviderId: val || null,
+                        thinkingModel: null,
+                      });
+                    }}
+                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? `跟随个人激活模型（${activeByokDefaultLabel}）`
+                        : `跟随平台默认（${platformThinkingDefaultLabel}）`}
+                    </option>
+                    {selectableRoleProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={sessionOverride?.thinkingModel ?? ''}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) =>
+                      setSessionRoutingOverride(routingKey, {
+                        thinkingModel: e.target.value,
+                      })
+                    }
+                    placeholder="可选：覆盖思考模型名（如 deepseek-reasoner）"
+                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  />
+                </div>
+
+                {/* 执行 / 写码模型 */}
+                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      htmlFor="session-routing-execution"
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Code2 className="h-3 w-3 text-[var(--status-success)]" />
+                      <span>执行 / 写码模型</span>
+                    </label>
+                    <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      代码编写与自愈
+                    </span>
+                  </div>
+                  <select
+                    id="session-routing-execution"
+                    value={executionSelectValue}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        executionProviderId: val || null,
+                        executionModel: null,
+                      });
+                    }}
+                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? `跟随个人激活模型（${activeByokDefaultLabel}）`
+                        : `跟随平台默认（${platformExecutionDefaultLabel}）`}
+                    </option>
+                    {selectableRoleProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={sessionOverride?.executionModel ?? ''}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) =>
+                      setSessionRoutingOverride(routingKey, {
+                        executionModel: e.target.value,
+                      })
+                    }
+                    placeholder="可选：覆盖执行模型名（如 claude-sonnet-4）"
+                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={effectiveDualAgentEnabled}
+                    aria-label="构建双阶段接力"
+                    onClick={() =>
+                      setSessionRoutingOverride(routingKey, {
+                        enableDualAgent: !effectiveDualAgentEnabled,
+                      })
+                    }
+                    className={cn(
+                      'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
+                      effectiveDualAgentEnabled
+                        ? 'bg-[var(--accent-focus)]'
+                        : 'bg-[var(--border-strong)]',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                        effectiveDualAgentEnabled && 'translate-x-3.5',
+                      )}
+                    />
+                  </button>
+                  <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                    构建双阶段接力
+                  </span>
+                  <span className="hidden md:inline truncate text-[11px] text-[var(--text-muted)]">
+                    思考与执行模型不同时，构建前先由思考模型出架构简报
+                  </span>
+                </div>
+
+                {!isPersonalByokActive && effectivePlatformRouting.isDualDistinct && (
+                  <span className="truncate font-mono text-[10.5px] text-[var(--accent-focus)]">
+                    {effectivePlatformRouting.thinking.model ||
+                      effectivePlatformRouting.thinking.providerName}{' '}
+                    →{' '}
+                    {effectivePlatformRouting.execution.model ||
+                      effectivePlatformRouting.execution.providerName}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* ==================== Tab 1: 个人自带 Key (BYOK) ==================== */}
         {activeTab === 'byok' && canShowByokTab ? (
           <>
@@ -1017,7 +1362,7 @@ export function ModelSettingsModal() {
             </div>
 
             {/* 主体：左侧 3 大模型选择 + 右侧个人配置表单 */}
-            <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto sm:flex-row sm:overflow-hidden">
               <div className="flex shrink-0 flex-row gap-1 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
                 {byokProviderList.map((item) => {
                   const isSelected = selectedByokItem?.providerId === item.providerId;
@@ -1210,7 +1555,7 @@ export function ModelSettingsModal() {
               ) : null}
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto sm:flex-row sm:overflow-hidden">
               {/* 左侧插件清单 */}
               <div className="flex shrink-0 flex-row gap-1 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
                 {providers.map((item) => {

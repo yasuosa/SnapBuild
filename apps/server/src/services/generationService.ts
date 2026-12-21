@@ -14,6 +14,7 @@ import {
   type GenerateSSEEvent,
   type GenerationRunStatus,
   type PausedQuestionPayload,
+  type RunModelRoutingSummary,
   type Session,
   type TokenUsage,
   type Version,
@@ -91,7 +92,7 @@ import {
   collectSessionAttachmentContext,
   resolveAndValidateGenerationAttachments,
 } from './attachmentService.js';
-import { assertSafeByokUrls, resolveRuntimeProviderForOwner } from './byokService.js';
+import { assertSafeByokUrls } from './byokService.js';
 import {
   AUTO_COMPACT_MESSAGE_THRESHOLD,
   AUTO_COMPACT_USAGE_PERCENT_THRESHOLD,
@@ -99,6 +100,7 @@ import {
   compactSessionContext,
   computeSessionContextStatus,
 } from './contextCompactionService.js';
+import { modelRoutingService, type ResolvedRoleTarget } from './modelRoutingService.js';
 import { ProtocolStreamParser } from './protocolParser.js';
 import {
   assertAndReserveDailyQuota,
@@ -118,6 +120,7 @@ import {
 } from './generation/progressTracker.js';
 import {
   AGENT_SOFT_TOKEN_BUDGET,
+  ARCHITECT_BRIEF_MAX_CHARS,
   AUTO_CONTINUE_MIN_REMAINING_SEC,
   CONTEXT_FOLD_TOKEN_THRESHOLD,
   CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD,
@@ -125,19 +128,27 @@ import {
   MAX_TOOL_CALLS_PER_STEP,
   READ_ONLY_TOOLS,
   STAGE_WRAPUP_REMAINING_SEC,
+  STUCK_CONSULT_MAX_CHARS,
+  STUCK_CONSULT_MAX_PER_RUN,
   addTokenUsage,
   appendAskUserQuestionGuidance,
   buildAutoSessionTitle,
   buildFallbackPlanFromText,
   buildPausedQuestionContinuePrompt,
   buildPausedQuestionReplyBubble,
+  buildStuckConsultRequest,
+  buildThinkerBriefRequest,
   estimateAgentContextTokens,
+  extractRelevantFilesForConsult,
   foldMiddleToolOutputsInPlace,
+  formatConsultGuidanceMessage,
+  injectArchitectBriefIntoAgentMessages,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   resolveEntryFile,
   sanitizeInspectAnchors,
   sanitizeMentionedFiles,
+  sanitizePlainTextPhaseOutput,
   serializePlanComment,
 } from './generation/promptHelpers.js';
 
@@ -158,6 +169,10 @@ export interface PreparedGenerationContext {
   providerId: string;
   model: string;
   isByok: boolean;
+  thinkingTarget: ResolvedRoleTarget;
+  executionTarget: ResolvedRoleTarget;
+  effectiveEnableDualAgent: boolean;
+  effectiveEnableStuckConsult: boolean;
   quotaYmd: string;
   clientIpHash?: string;
   frontendStack: FrontendStack;
@@ -200,12 +215,54 @@ export function prepareGeneration(
   }
 
   const effectiveOwnerId = ownerId || session.ownerId || 'anon:local';
-  const requestedProviderId = request.providerId?.trim() || session.providerId || undefined;
-  const { providerId, runtime, isByok } = resolveRuntimeProviderForOwner(
-    db,
-    effectiveOwnerId,
-    requestedProviderId,
-  );
+  const frontendStack = request.frontendStack ?? session.frontendStack;
+  const backendStack = request.backendStack ?? session.backendStack;
+  const mode: AgentMode =
+    request.mode === 'fast' ? 'fast' : request.mode === 'plan' ? 'plan' : 'agent';
+
+  const routingConfig = modelRoutingService.getConfig(db);
+  const routingOverride = request.routingOverride;
+  const legacyOverrideProviderId = request.providerId?.trim() || null;
+  const legacyOverrideModel = request.model?.trim() || null;
+
+  const thinkingOverrideProviderId =
+    routingOverride?.thinkingProviderId !== undefined
+      ? routingOverride.thinkingProviderId?.trim() || null
+      : legacyOverrideProviderId;
+  const thinkingOverrideModel =
+    routingOverride?.thinkingModel !== undefined
+      ? routingOverride.thinkingModel?.trim() || null
+      : routingOverride?.thinkingProviderId === undefined
+        ? legacyOverrideModel
+        : null;
+
+  const executionOverrideProviderId =
+    routingOverride?.executionProviderId !== undefined
+      ? routingOverride.executionProviderId?.trim() || null
+      : legacyOverrideProviderId;
+  const executionOverrideModel =
+    routingOverride?.executionModel !== undefined
+      ? routingOverride.executionModel?.trim() || null
+      : routingOverride?.executionProviderId === undefined
+        ? legacyOverrideModel
+        : null;
+
+  const thinkingTarget = modelRoutingService.resolveRoleTarget(db, effectiveOwnerId, 'thinking', {
+    overrideProviderId: thinkingOverrideProviderId,
+    overrideModel: thinkingOverrideModel,
+    sessionProviderId: session.providerId,
+    sessionModel: session.modelName,
+  });
+  const executionTarget = modelRoutingService.resolveRoleTarget(db, effectiveOwnerId, 'execution', {
+    overrideProviderId: executionOverrideProviderId,
+    overrideModel: executionOverrideModel,
+    sessionProviderId: session.providerId,
+    sessionModel: session.modelName,
+  });
+
+  // 按模式确定主执行器：plan 模式直接使用思考模型，fast/agent 模式使用执行模型
+  const primaryTarget = mode === 'plan' ? thinkingTarget : executionTarget;
+  const { providerId, runtime, model, isByok } = primaryTarget;
 
   if (!runtime.isConfigured) {
     throw new AppError(
@@ -215,14 +272,11 @@ export function prepareGeneration(
     );
   }
 
-  // 仅当会话显式绑定且与本次选中的插件一致时才继承会话级 modelName，防止跨插件误带旧模型名
-  const sessionScopedModel =
-    session.providerId && session.providerId === providerId ? session.modelName : null;
-  const model = request.model?.trim() || sessionScopedModel || runtime.model;
-  const frontendStack = request.frontendStack ?? session.frontendStack;
-  const backendStack = request.backendStack ?? session.backendStack;
-  const mode: AgentMode =
-    request.mode === 'fast' ? 'fast' : request.mode === 'plan' ? 'plan' : 'agent';
+  const effectiveEnableDualAgent =
+    routingOverride?.enableDualAgent !== undefined
+      ? Boolean(routingOverride.enableDualAgent)
+      : routingConfig.enableDualAgent;
+  const effectiveEnableStuckConsult = routingConfig.enableStuckConsult;
   const inspectAnchors = sanitizeInspectAnchors(request.inspectAnchors);
   const mentionedFiles = sanitizeMentionedFiles(request.mentionedFiles);
   const approvedPlanText =
@@ -323,6 +377,10 @@ export function prepareGeneration(
     providerId,
     model,
     isByok,
+    thinkingTarget,
+    executionTarget,
+    effectiveEnableDualAgent,
+    effectiveEnableStuckConsult,
     quotaYmd,
     clientIpHash,
     frontendStack,
@@ -509,6 +567,10 @@ export async function executeGenerationStream(
     providerId,
     model,
     isByok,
+    thinkingTarget,
+    executionTarget,
+    effectiveEnableDualAgent,
+    effectiveEnableStuckConsult,
     quotaYmd,
     clientIpHash,
     frontendStack,
@@ -653,9 +715,15 @@ export async function executeGenerationStream(
       return;
     }
 
-    // 防止 BYOK 自定义域名在保存后通过 DNS 重绑定指向内网或云元数据地址
-    if (isByok) {
-      await assertSafeByokUrls(runtime.plugin, runtime.config);
+    // 防止 BYOK 自定义域名在保存后通过 DNS 重绑定指向内网或云元数据地址（思考与执行双槽位均需校验）
+    if (thinkingTarget.isByok) {
+      await assertSafeByokUrls(thinkingTarget.runtime.plugin, thinkingTarget.runtime.config);
+    }
+    if (
+      executionTarget.isByok &&
+      (executionTarget.providerId !== thinkingTarget.providerId || !thinkingTarget.isByok)
+    ) {
+      await assertSafeByokUrls(executionTarget.runtime.plugin, executionTarget.runtime.config);
     }
 
     const historyRows = listMessages(db, session.id);
@@ -745,6 +813,20 @@ export async function executeGenerationStream(
     assistantMessageId = assistantMessage.id;
     runCreated = true;
 
+    const hasDistinctThinkingModel =
+      thinkingTarget.providerId !== executionTarget.providerId ||
+      thinkingTarget.model !== executionTarget.model;
+
+    const runRoutingSummary: RunModelRoutingSummary = {
+      dualAgentEnabled:
+        activeMode === 'agent' &&
+        effectiveEnableDualAgent &&
+        hasDistinctThinkingModel &&
+        thinkingTarget.runtime.isConfigured,
+      thinking: thinkingTarget.summary,
+      execution: executionTarget.summary,
+    };
+
     await emit({
       event: 'run_started',
       data: {
@@ -756,6 +838,7 @@ export async function executeGenerationStream(
         mode: activeMode,
         activeSkills: Array.from(usedSkills),
         isByok,
+        routing: runRoutingSummary,
       },
     });
 
@@ -961,7 +1044,242 @@ export async function executeGenerationStream(
     const catalogSlugs = catalogSkills.map((s) => s.slug);
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
-    const agentMessages: LLMAgentMessage[] = buildAgentInitialMessages({
+    // ==================== 双阶段接力：思考简报预研阶段（Thinker Brief Stage） ====================
+    const shouldRunThinkerBrief =
+      !isPlanMode &&
+      effectiveEnableDualAgent &&
+      !approvedPlanText &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0 &&
+      request.errorContext?.autoHeal !== true &&
+      hasDistinctThinkingModel &&
+      thinkingTarget.runtime.isConfigured;
+
+    let architectBrief: string | undefined;
+    if (shouldRunThinkerBrief && !abortController.signal.aborted) {
+      const thinkingStart = Date.now();
+      const thinkingUsage: TokenUsage = {};
+      let hasThinkingUsage = false;
+      let briefRaw = '';
+      let briefReasoningRaw = '';
+
+      await emit({
+        event: 'model_phase_switched',
+        data: {
+          runId,
+          phase: 'thinking',
+          providerId: thinkingTarget.providerId,
+          providerName: thinkingTarget.summary.providerName,
+          model: thinkingTarget.model,
+          reason: '思考模型正在分析需求并制定实现简报',
+        },
+      });
+
+      const briefReq = buildThinkerBriefRequest({
+        userPrompt: request.prompt,
+        frontendStack,
+        backendStack,
+        baseFiles: workspaceSeedFiles,
+        history: historyForLlm,
+        stackChanged,
+        contextSummary: contextSummaryText || undefined,
+        inspectAnchors,
+        mentionedFiles,
+        explicitSkills,
+        attachments: attachmentsPayload,
+        errorContext: request.errorContext,
+      });
+
+      try {
+        // 独立纯文本流式调用，绝不混入工具消息以保护 Claude 4 断点缓存并兼容 DeepSeek-R1/Claude/Gemini 任意组合
+        const briefStream = thinkingTarget.runtime.plugin.streamGenerate({
+          systemPrompt: briefReq.systemPrompt,
+          messages: briefReq.messages,
+          model: thinkingTarget.model,
+          config: thinkingTarget.runtime.config,
+          secrets: thinkingTarget.runtime.secrets,
+          signal: abortController.signal,
+          context: {
+            sessionId: session.id,
+            userPrompt: request.prompt,
+            frontendStack,
+            backendStack,
+            baseFiles: workspaceSeedFiles,
+            history: historyForLlm,
+            attachments: attachmentsPayload,
+            errorContext: request.errorContext,
+          },
+        });
+
+        for await (const chunk of briefStream) {
+          if (abortController.signal.aborted) {
+            break;
+          }
+          if (chunk.type === 'reasoning_delta' && chunk.text) {
+            briefReasoningRaw += chunk.text;
+            enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
+          } else if (chunk.type === 'text_delta' && chunk.text) {
+            briefRaw += chunk.text;
+          } else if (chunk.type === 'usage' && chunk.usage) {
+            if (addTokenUsage(thinkingUsage, chunk.usage)) {
+              hasThinkingUsage = true;
+            }
+            if (addTokenUsage(mergedUsage, chunk.usage)) {
+              hasUsage = true;
+            }
+          }
+        }
+        await eventQueue;
+
+        if (!abortController.signal.aborted) {
+          const thinkingDurationMs = Date.now() - thinkingStart;
+          const cleanedBrief = sanitizePlainTextPhaseOutput(
+            briefRaw.trim() ? briefRaw : briefReasoningRaw,
+            thinkingTarget.providerId,
+            ARCHITECT_BRIEF_MAX_CHARS,
+          );
+
+          if (cleanedBrief) {
+            architectBrief = cleanedBrief;
+            const briefPreview = cleanedBrief.slice(0, 300);
+            const handoffArgs = {
+              phase: 'execution',
+              fromPhase: 'thinking',
+              thinkingProviderId: thinkingTarget.providerId,
+              thinkingProviderName: thinkingTarget.summary.providerName,
+              thinkingModel: thinkingTarget.model,
+              executionProviderId: executionTarget.providerId,
+              executionProviderName: executionTarget.summary.providerName,
+              executionModel: executionTarget.model,
+              durationMs: thinkingDurationMs,
+              briefPreview,
+            };
+            createGenerationStep(db, {
+              runId,
+              stepIndex: 0,
+              callId: 'model_phase_switch_thinking_to_execution',
+              kind: 'fallback',
+              toolName: 'model_phase_switch',
+              toolSource: 'builtin',
+              argsPreview: handoffArgs,
+              resultSummary: `思考模型（${thinkingTarget.summary.providerName} / ${thinkingTarget.model}）已完成需求分析，交由执行模型（${executionTarget.summary.providerName} / ${executionTarget.model}）写码与校验`,
+              isError: false,
+              durationMs: thinkingDurationMs,
+            });
+            await emit({
+              event: 'model_phase_switched',
+              data: {
+                runId,
+                phase: 'execution',
+                fromPhase: 'thinking',
+                providerId: executionTarget.providerId,
+                providerName: executionTarget.summary.providerName,
+                model: executionTarget.model,
+                durationMs: thinkingDurationMs,
+                usage: hasThinkingUsage ? thinkingUsage : null,
+                reason: '思考完成，交由执行模型写码与校验',
+              },
+            });
+          } else {
+            const fallbackArgs = {
+              phase: 'execution',
+              fromPhase: 'thinking',
+              fallback: true,
+              thinkingProviderId: thinkingTarget.providerId,
+              thinkingProviderName: thinkingTarget.summary.providerName,
+              thinkingModel: thinkingTarget.model,
+              executionProviderId: executionTarget.providerId,
+              executionProviderName: executionTarget.summary.providerName,
+              executionModel: executionTarget.model,
+              durationMs: thinkingDurationMs,
+              briefPreview: '',
+            };
+            createGenerationStep(db, {
+              runId,
+              stepIndex: 0,
+              callId: 'model_phase_switch_thinking_fallback',
+              kind: 'fallback',
+              toolName: 'model_phase_switch',
+              toolSource: 'builtin',
+              argsPreview: fallbackArgs,
+              resultSummary: '思考模型未产出有效简报，已自动降级由执行模型独立完成',
+              isError: false,
+              durationMs: thinkingDurationMs,
+            });
+            await emit({
+              event: 'model_phase_switched',
+              data: {
+                runId,
+                phase: 'execution',
+                fromPhase: 'thinking',
+                providerId: executionTarget.providerId,
+                providerName: executionTarget.summary.providerName,
+                model: executionTarget.model,
+                fallback: true,
+                durationMs: thinkingDurationMs,
+                usage: hasThinkingUsage ? thinkingUsage : null,
+                reason: '思考模型调用受阻，已自动降级由执行模型独立完成',
+              },
+            });
+          }
+        }
+      } catch (thinkErr) {
+        await eventQueue;
+        const isThinkAbort =
+          abortController.signal.aborted ||
+          (thinkErr instanceof Error && thinkErr.name === 'AbortError');
+        if (isThinkAbort) {
+          throw thinkErr;
+        }
+        const thinkingDurationMs = Date.now() - thinkingStart;
+        const errMsg = thinkErr instanceof Error ? thinkErr.message : String(thinkErr);
+        console.warn('[generation] 思考简报阶段异常，已自动降级由执行模型独立完成:', errMsg);
+        const fallbackArgs = {
+          phase: 'execution',
+          fromPhase: 'thinking',
+          fallback: true,
+          thinkingProviderId: thinkingTarget.providerId,
+          thinkingProviderName: thinkingTarget.summary.providerName,
+          thinkingModel: thinkingTarget.model,
+          executionProviderId: executionTarget.providerId,
+          executionProviderName: executionTarget.summary.providerName,
+          executionModel: executionTarget.model,
+          durationMs: thinkingDurationMs,
+          error: errMsg.slice(0, 200),
+          briefPreview: '',
+        };
+        createGenerationStep(db, {
+          runId,
+          stepIndex: 0,
+          callId: 'model_phase_switch_thinking_fallback',
+          kind: 'fallback',
+          toolName: 'model_phase_switch',
+          toolSource: 'builtin',
+          argsPreview: fallbackArgs,
+          resultSummary: '思考模型调用受阻，已自动降级由执行模型独立完成',
+          isError: false,
+          durationMs: thinkingDurationMs,
+        });
+        await emit({
+          event: 'model_phase_switched',
+          data: {
+            runId,
+            phase: 'execution',
+            fromPhase: 'thinking',
+            providerId: executionTarget.providerId,
+            providerName: executionTarget.summary.providerName,
+            model: executionTarget.model,
+            fallback: true,
+            durationMs: thinkingDurationMs,
+            usage: hasThinkingUsage ? thinkingUsage : null,
+            reason: '思考模型调用受阻，已自动降级由执行模型独立完成',
+          },
+        });
+      }
+    }
+
+    const baseAgentMessages: LLMAgentMessage[] = buildAgentInitialMessages({
       userPrompt: request.prompt,
       baseFiles: workspaceSeedFiles,
       history: historyForLlm,
@@ -973,6 +1291,14 @@ export async function executeGenerationStream(
       attachments: attachmentsPayload,
       errorContext: request.errorContext,
     });
+    const agentMessages: LLMAgentMessage[] = injectArchitectBriefIntoAgentMessages(
+      baseAgentMessages,
+      architectBrief,
+      {
+        providerName: thinkingTarget.summary.providerName,
+        model: thinkingTarget.model,
+      },
+    );
 
     let shouldFallbackToFast = false;
     let hasRunVerifySinceLastEdit = false;
@@ -991,6 +1317,8 @@ export async function executeGenerationStream(
     let lastStepStillWorking = false;
     let questionsAskedInRun = 0;
     let pausedQuestionPayload: PausedQuestionPayload | null = null;
+    let consultUsedInRun = 0;
+    let consecutiveVerifyFailures = 0;
 
     const progress = new ProgressTracker(workspace.getFileMap());
     let stageEndStep = isPlanMode
@@ -1101,6 +1429,7 @@ export async function executeGenerationStream(
             entryFile: lastVerifyEntryFile,
           });
           hasRunVerifySinceLastEdit = true;
+          consecutiveVerifyFailures = verifyRes.ok ? 0 : consecutiveVerifyFailures + 1;
           progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
           if (verifyRes.entryFile) {
             lastVerifyEntryFile = verifyRes.entryFile;
@@ -1301,7 +1630,14 @@ export async function executeGenerationStream(
       pushedGuidanceInCurrentStep = false;
       await emit({
         event: 'step_start',
-        data: { runId, stepIndex, maxSteps: stageEndStep },
+        data: {
+          runId,
+          stepIndex,
+          maxSteps: stageEndStep,
+          phase: isPlanMode ? 'thinking' : 'execution',
+          providerId,
+          model,
+        },
       });
 
       const cumulativeTokens = (mergedUsage.inputTokens ?? 0) + (mergedUsage.outputTokens ?? 0);
@@ -1715,6 +2051,7 @@ export async function executeGenerationStream(
             entryFile: lastVerifyEntryFile,
           });
           hasRunVerifySinceLastEdit = true;
+          consecutiveVerifyFailures = verifyRes.ok ? 0 : consecutiveVerifyFailures + 1;
           progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
           if (verifyRes.entryFile) {
             lastVerifyEntryFile = verifyRes.entryFile;
@@ -1787,6 +2124,7 @@ export async function executeGenerationStream(
       const executedCalls = stepToolCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
       let stepVerifyHitSameError = false;
       let stepRanVerifyOk = false;
+      let stepRanVerifyFailed = false;
       let stepExecutedQuestion = false;
       let pausedForQuestion = false;
       const stepProse = (
@@ -2557,6 +2895,10 @@ export async function executeGenerationStream(
             if (toolRes.verifyResult) {
               hasRunVerifySinceLastEdit = true;
               stepRanVerifyOk = toolRes.verifyResult.ok;
+              stepRanVerifyFailed = !toolRes.verifyResult.ok;
+              consecutiveVerifyFailures = toolRes.verifyResult.ok
+                ? 0
+                : consecutiveVerifyFailures + 1;
               const verifyTrack = progress.recordVerifyResult(
                 toolRes.verifyResult.ok,
                 toolRes.verifyResult.errors,
@@ -2634,35 +2976,304 @@ export async function executeGenerationStream(
           progress.noProgressSteps = 0;
         }
 
-        // 3. 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 3 步工作区与任务均零进展
-        if (progress.stuckNudgeInjected) {
-          if (stepVerifyHitSameError) {
-            isStuck = true;
-            forcedStopReason = 'stuck_loop';
-            stuckHint = progress.lastVerifyErrors[0]
-              ? `连续多次修复仍触发相同编译报错：${progress.lastVerifyErrors[0].slice(0, 180)}`
-              : '连续多次编译预检触发相同错误，已自动止损';
-            break;
+        // 3. 卡壳架构会诊（Stuck Consult，每 Run 最多 1 次）与恶性打转熔断
+        const wouldHitStuckLoop =
+          progress.stuckNudgeInjected &&
+          (stepVerifyHitSameError ||
+            (!stepProgress.madeProgress &&
+              (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)));
+        const hitVerifyFailureStreak =
+          stepRanVerifyFailed && (consecutiveVerifyFailures >= 2 || stepVerifyHitSameError);
+        const hitNoProgressStuck = progress.noProgressSteps >= 3;
+        const hasMoreStepsPossible =
+          stepIndex < stageEndStep ||
+          (continuationCount < effectiveMaxAutoContinuations && stepIndex < maxTotalAgentSteps);
+
+        let consultRescuedStep = false;
+        const shouldTriggerStuckConsult =
+          effectiveEnableStuckConsult &&
+          hasDistinctThinkingModel &&
+          thinkingTarget.runtime.isConfigured &&
+          consultUsedInRun < STUCK_CONSULT_MAX_PER_RUN &&
+          !abortController.signal.aborted &&
+          hasMoreStepsPossible &&
+          (hitVerifyFailureStreak || wouldHitStuckLoop || hitNoProgressStuck) &&
+          getEffectiveElapsedMs() < maxAgentDurationMs - 15_000;
+
+        if (shouldTriggerStuckConsult) {
+          consultUsedInRun += 1;
+          const consultStart = Date.now();
+          const consultUsage: TokenUsage = {};
+          let hasConsultUsage = false;
+          let consultRaw = '';
+          let consultReasoningRaw = '';
+          const triggerReason: 'verify_streak' | 'stuck_loop' = hitVerifyFailureStreak
+            ? 'verify_streak'
+            : 'stuck_loop';
+
+          await emit({
+            event: 'model_phase_switched',
+            data: {
+              runId,
+              phase: 'consult',
+              fromPhase: 'execution',
+              providerId: thinkingTarget.providerId,
+              providerName: thinkingTarget.summary.providerName,
+              model: thinkingTarget.model,
+              reason: '构建连续受阻，已邀请思考模型进行架构会诊',
+            },
+          });
+
+          const changedSummary = workspace.getChangedSummary();
+          const changedFilePaths = Array.from(
+            new Set([...changedSummary.created, ...changedSummary.modified]),
+          );
+          const relevantFileSnippets = extractRelevantFilesForConsult(
+            workspace.getFileMap(),
+            progress.lastVerifyErrors,
+            changedFilePaths,
+            lastVerifyEntryFile ?? defaultEntry,
+          );
+          const consultReq = buildStuckConsultRequest({
+            frontendStack,
+            backendStack,
+            userPrompt: request.prompt,
+            triggerReason,
+            verifyErrors: progress.lastVerifyErrors,
+            changedFiles: changedFilePaths,
+            remainingTasks: progress.getRemainingTasks(),
+            relevantFileSnippets,
+          });
+
+          try {
+            const consultStream = thinkingTarget.runtime.plugin.streamGenerate({
+              systemPrompt: consultReq.systemPrompt,
+              messages: consultReq.messages,
+              model: thinkingTarget.model,
+              config: thinkingTarget.runtime.config,
+              secrets: thinkingTarget.runtime.secrets,
+              signal: abortController.signal,
+              context: {
+                sessionId: session.id,
+                userPrompt: request.prompt,
+                frontendStack,
+                backendStack,
+                baseFiles: relevantFileSnippets,
+                history: [],
+              },
+            });
+
+            for await (const chunk of consultStream) {
+              if (abortController.signal.aborted) {
+                break;
+              }
+              if (chunk.type === 'reasoning_delta' && chunk.text) {
+                consultReasoningRaw += chunk.text;
+                enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
+              } else if (chunk.type === 'text_delta' && chunk.text) {
+                consultRaw += chunk.text;
+              } else if (chunk.type === 'usage' && chunk.usage) {
+                if (addTokenUsage(consultUsage, chunk.usage)) {
+                  hasConsultUsage = true;
+                }
+                if (addTokenUsage(mergedUsage, chunk.usage)) {
+                  hasUsage = true;
+                }
+              }
+            }
+            await eventQueue;
+
+            if (abortController.signal.aborted) {
+              break;
+            }
+
+            const consultDurationMs = Date.now() - consultStart;
+            const cleanedAdvice = sanitizePlainTextPhaseOutput(
+              consultRaw.trim() ? consultRaw : consultReasoningRaw,
+              thinkingTarget.providerId,
+              STUCK_CONSULT_MAX_CHARS,
+            );
+
+            if (cleanedAdvice) {
+              const consultArgs = {
+                phase: 'execution',
+                fromPhase: 'consult',
+                triggerReason,
+                thinkingProviderId: thinkingTarget.providerId,
+                thinkingProviderName: thinkingTarget.summary.providerName,
+                thinkingModel: thinkingTarget.model,
+                executionProviderId: executionTarget.providerId,
+                executionProviderName: executionTarget.summary.providerName,
+                executionModel: executionTarget.model,
+                durationMs: consultDurationMs,
+                briefPreview: cleanedAdvice.slice(0, 300),
+              };
+              createGenerationStep(db, {
+                runId,
+                stepIndex,
+                callId: `model_phase_switch_consult_${stepIndex}`,
+                kind: 'fallback',
+                toolName: 'model_phase_switch',
+                toolSource: 'builtin',
+                argsPreview: consultArgs,
+                resultSummary: `思考模型（${thinkingTarget.summary.providerName} / ${thinkingTarget.model}）已完成架构会诊，交由执行模型继续修复`,
+                isError: false,
+                durationMs: consultDurationMs,
+              });
+              await emit({
+                event: 'model_phase_switched',
+                data: {
+                  runId,
+                  phase: 'execution',
+                  fromPhase: 'consult',
+                  providerId: executionTarget.providerId,
+                  providerName: executionTarget.summary.providerName,
+                  model: executionTarget.model,
+                  durationMs: consultDurationMs,
+                  usage: hasConsultUsage ? consultUsage : null,
+                  reason: '架构会诊完成，已将修复建议交由执行模型继续修复',
+                },
+              });
+              pushAgentGuidance(
+                formatConsultGuidanceMessage(cleanedAdvice, {
+                  providerName: thinkingTarget.summary.providerName,
+                  model: thinkingTarget.model,
+                }),
+              );
+              consultRescuedStep = true;
+              progress.stuckNudgeInjected = true;
+              progress.stuckNudgeSource = hitVerifyFailureStreak ? 'verify' : 'no_progress';
+              if (!hitVerifyFailureStreak) {
+                progress.noProgressSteps = 0;
+              }
+            } else {
+              createGenerationStep(db, {
+                runId,
+                stepIndex,
+                callId: `model_phase_switch_consult_fallback_${stepIndex}`,
+                kind: 'fallback',
+                toolName: 'model_phase_switch',
+                toolSource: 'builtin',
+                argsPreview: {
+                  phase: 'execution',
+                  fromPhase: 'consult',
+                  fallback: true,
+                  triggerReason,
+                  thinkingProviderId: thinkingTarget.providerId,
+                  thinkingProviderName: thinkingTarget.summary.providerName,
+                  thinkingModel: thinkingTarget.model,
+                  executionProviderId: executionTarget.providerId,
+                  executionProviderName: executionTarget.summary.providerName,
+                  executionModel: executionTarget.model,
+                  durationMs: consultDurationMs,
+                  briefPreview: '',
+                },
+                resultSummary: '思考模型会诊未产出有效建议，继续由执行模型排查修复',
+                isError: false,
+                durationMs: consultDurationMs,
+              });
+              await emit({
+                event: 'model_phase_switched',
+                data: {
+                  runId,
+                  phase: 'execution',
+                  fromPhase: 'consult',
+                  providerId: executionTarget.providerId,
+                  providerName: executionTarget.summary.providerName,
+                  model: executionTarget.model,
+                  fallback: true,
+                  durationMs: consultDurationMs,
+                  usage: hasConsultUsage ? consultUsage : null,
+                  reason: '架构会诊受阻，继续由执行模型排查修复',
+                },
+              });
+            }
+          } catch (consultErr) {
+            await eventQueue;
+            const isConsultAbort =
+              abortController.signal.aborted ||
+              (consultErr instanceof Error && consultErr.name === 'AbortError');
+            if (isConsultAbort) {
+              throw consultErr;
+            }
+            const consultDurationMs = Date.now() - consultStart;
+            const errMsg = consultErr instanceof Error ? consultErr.message : String(consultErr);
+            console.warn('[generation] 卡壳架构会诊异常，已自动退回执行模型排查:', errMsg);
+            createGenerationStep(db, {
+              runId,
+              stepIndex,
+              callId: `model_phase_switch_consult_fallback_${stepIndex}`,
+              kind: 'fallback',
+              toolName: 'model_phase_switch',
+              toolSource: 'builtin',
+              argsPreview: {
+                phase: 'execution',
+                fromPhase: 'consult',
+                fallback: true,
+                triggerReason,
+                thinkingProviderId: thinkingTarget.providerId,
+                thinkingProviderName: thinkingTarget.summary.providerName,
+                thinkingModel: thinkingTarget.model,
+                executionProviderId: executionTarget.providerId,
+                executionProviderName: executionTarget.summary.providerName,
+                executionModel: executionTarget.model,
+                durationMs: consultDurationMs,
+                error: errMsg.slice(0, 200),
+                briefPreview: '',
+              },
+              resultSummary: '思考模型会诊调用受阻，继续由执行模型排查修复',
+              isError: false,
+              durationMs: consultDurationMs,
+            });
+            await emit({
+              event: 'model_phase_switched',
+              data: {
+                runId,
+                phase: 'execution',
+                fromPhase: 'consult',
+                providerId: executionTarget.providerId,
+                providerName: executionTarget.summary.providerName,
+                model: executionTarget.model,
+                fallback: true,
+                durationMs: consultDurationMs,
+                usage: hasConsultUsage ? consultUsage : null,
+                reason: '架构会诊调用受阻，继续由执行模型排查修复',
+              },
+            });
           }
-          if (
-            !stepProgress.madeProgress &&
-            (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)
-          ) {
-            isStuck = true;
-            forcedStopReason = 'stuck_loop';
-            stuckHint = '换策略提醒后仍无代码变更或任务推进，已自动止损';
-            break;
+        }
+
+        if (!consultRescuedStep) {
+          // 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 3 步工作区与任务均零进展
+          if (progress.stuckNudgeInjected) {
+            if (stepVerifyHitSameError) {
+              isStuck = true;
+              forcedStopReason = 'stuck_loop';
+              stuckHint = progress.lastVerifyErrors[0]
+                ? `连续多次修复仍触发相同编译报错：${progress.lastVerifyErrors[0].slice(0, 180)}`
+                : '连续多次编译预检触发相同错误，已自动止损';
+              break;
+            }
+            if (
+              !stepProgress.madeProgress &&
+              (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)
+            ) {
+              isStuck = true;
+              forcedStopReason = 'stuck_loop';
+              stuckHint = '换策略提醒后仍无代码变更或任务推进，已自动止损';
+              break;
+            }
+            if (progress.lastVerifyOk === true && stepProgress.madeProgress) {
+              progress.stuckNudgeSource = null;
+            }
+          } else if (stepVerifyHitSameError || progress.noProgressSteps >= 3) {
+            progress.stuckNudgeInjected = true;
+            progress.stuckNudgeSource = stepVerifyHitSameError ? 'verify' : 'no_progress';
+            const stuckNudgeMsg = stepVerifyHitSameError
+              ? `【换策略排查提醒】verify_build 已连续 ${progress.sameVerifyErrorStreak} 次命中相同报错（${progress.lastVerifyErrors.slice(0, 3).join('；')}）。请停止相似微调，立刻通过 read_file 核对报错文件上下文并更换修复策略（如检查导入路径、类型或白名单依赖）；若再次触发同一报错将自动止损。`
+              : `【换策略排查提醒】已连续 ${progress.noProgressSteps} 步未产生代码变更或任务推进。请停止重复读取探索，立刻直接编写或修补核心文件并推进 update_task_list；若下一步仍无进展将自动止损。`;
+            pushAgentGuidance(stuckNudgeMsg);
           }
-          if (progress.lastVerifyOk === true && stepProgress.madeProgress) {
-            progress.stuckNudgeSource = null;
-          }
-        } else if (stepVerifyHitSameError || progress.noProgressSteps >= 3) {
-          progress.stuckNudgeInjected = true;
-          progress.stuckNudgeSource = stepVerifyHitSameError ? 'verify' : 'no_progress';
-          const stuckNudgeMsg = stepVerifyHitSameError
-            ? `【换策略排查提醒】verify_build 已连续 ${progress.sameVerifyErrorStreak} 次命中相同报错（${progress.lastVerifyErrors.slice(0, 3).join('；')}）。请停止相似微调，立刻通过 read_file 核对报错文件上下文并更换修复策略（如检查导入路径、类型或白名单依赖）；若再次触发同一报错将自动止损。`
-            : `【换策略排查提醒】已连续 ${progress.noProgressSteps} 步未产生代码变更或任务推进。请停止重复读取探索，立刻直接编写或修补核心文件并推进 update_task_list；若下一步仍无进展将自动止损。`;
-          pushAgentGuidance(stuckNudgeMsg);
         }
 
         const stepHadNonFinalTools = executedCalls.some(

@@ -13,7 +13,15 @@ import type {
 } from './marketplace.js';
 import type { McpServerItem } from './mcp.js';
 import type { Message, Session, SessionSummary, Version, VersionFile } from './models.js';
-import type { ProviderApiFormat, ProviderSettingsItem } from './providers.js';
+import type {
+  AudioTranscriptionCapabilities,
+  ModelRoleSlotConfig,
+  ModelRoutingConfig,
+  ProviderApiFormat,
+  ProviderSettingsItem,
+  ResolvedModelTargetSummary,
+  SessionModelRoutingOverride,
+} from './providers.js';
 import type { SharedArtifact } from './shares.js';
 import type { SkillItem } from './skills.js';
 import type { BackendStack, FrontendStack, StackOption } from './stacks.js';
@@ -88,6 +96,7 @@ export interface GenerateRequest {
   inspectAnchors?: VisualInspectAnchor[];
   mentionedFiles?: string[];
   approvedPlanText?: string;
+  routingOverride?: SessionModelRoutingOverride;
   errorContext?: {
     message: string;
     stack?: string;
@@ -138,6 +147,27 @@ export interface ProviderSettingsListResponse {
   activeProviderId: string;
   canEditGlobal?: boolean;
   allowUserByok?: boolean;
+  modelRouting?: ModelRoutingConfig;
+  speechCapabilities?: AudioTranscriptionCapabilities;
+}
+
+export interface ModelRoutingResponse {
+  routing: ModelRoutingConfig;
+  resolved: {
+    thinking: ResolvedModelTargetSummary | null;
+    execution: ResolvedModelTargetSummary | null;
+    speech: ResolvedModelTargetSummary | null;
+  };
+  speechCapabilities: AudioTranscriptionCapabilities;
+  canEditGlobal: boolean;
+}
+
+export interface UpdateModelRoutingRequest {
+  enableDualAgent?: boolean;
+  enableStuckConsult?: boolean;
+  thinking?: ModelRoleSlotConfig;
+  execution?: ModelRoleSlotConfig;
+  speech?: ModelRoleSlotConfig;
 }
 
 export interface CreateCustomProviderRequest {
