@@ -35,6 +35,7 @@ import {
 import {
   AGENT_TOOLS,
   PLAN_MODE_READONLY_TOOLS,
+  SUBMIT_PLAN_TOOL,
   executeAgentTool,
   getPlanModeTools,
   getToolSource,
@@ -136,6 +137,9 @@ import {
   appendVisionReportToPrompt,
   buildAutoSessionTitle,
   buildFallbackPlanFromText,
+  buildPlanSubmitRecoveryNudge,
+  buildPreviousPlanContextMessage,
+  findLatestSessionPlan,
   buildPausedQuestionContinuePrompt,
   buildPausedQuestionReplyBubble,
   buildStuckConsultRequest,
@@ -1268,6 +1272,7 @@ export async function executeGenerationStream(
         '',
         baseFiles,
         defaultEntry,
+        findLatestSessionPlan(historyRows.filter((m) => m.id !== assistantMessage.id)),
       );
       const replyText = `已根据你的需求与当前工作区结构整理好只读执行计划（共涉及 ${fallbackPlan.files.length} 个文件、${fallbackPlan.steps.length} 个步骤）。确认无误后点击下方「按计划开始构建」即可进入代码实现。`;
       await emit({ event: 'text_delta', data: { delta: replyText } });
@@ -1651,6 +1656,18 @@ export async function executeGenerationStream(
     let stageWrapUpNudgeInjected = false;
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
+    // Plan 模式多轮修订：取同一会话最近一份已完成的计划卡，供上下文注入与兜底继承
+    const previousSessionPlan: AgentPlanSummary | null = isPlanMode
+      ? findLatestSessionPlan(historyRows.filter((m) => m.id !== assistantMessage.id))
+      : null;
+    let planToolCallingUnsupported = false;
+    let planLastStepStoppedWithoutTools = false;
+    if (isPlanMode && previousSessionPlan) {
+      agentMessages.push({
+        role: 'user',
+        content: buildPreviousPlanContextMessage(previousSessionPlan),
+      });
+    }
     let isStuck = false;
     let forcedStopReason: AgentStopReason | null = null;
     let stuckHint: string | undefined;
@@ -2227,6 +2244,7 @@ export async function executeGenerationStream(
             event: 'step_end',
             data: { runId, stepIndex, usage: null },
           });
+          planToolCallingUnsupported = true;
           break;
         }
         throw turnErr;
@@ -2455,6 +2473,9 @@ export async function executeGenerationStream(
         }
 
         lastStepStillWorking = false;
+        if (isPlanMode) {
+          planLastStepStoppedWithoutTools = true;
+        }
         break;
       }
 
@@ -3667,6 +3688,208 @@ export async function executeGenerationStream(
       }
     }
 
+    // Plan 模式收尾补救：模型以纯文字结束、或触及规划步数上限，却始终没有调用 submit_plan 时，
+    // 追加 1 个专用补救步，仅暴露 submit_plan 工具并提醒模型立即提交完整计划，避免静默退回默认兜底模板。
+    if (
+      isPlanMode &&
+      !submittedPlan &&
+      !planToolCallingUnsupported &&
+      !(forcedStopReason === 'awaiting_question' && pausedQuestionPayload !== null) &&
+      !abortController.signal.aborted
+    ) {
+      const recoveryStepIndex = totalSteps + 1;
+      totalSteps = recoveryStepIndex;
+      await emit({
+        event: 'step_start',
+        data: {
+          runId,
+          stepIndex: recoveryStepIndex,
+          maxSteps: recoveryStepIndex,
+          phase: 'thinking',
+          providerId,
+          model,
+        },
+      });
+
+      if (planLastStepStoppedWithoutTools) {
+        const lastAssistantText = activeState.explanationSegments.at(-1)?.trim();
+        agentMessages.push({
+          role: 'assistant',
+          content: lastAssistantText || '（本步未调用工具，也未提交计划）',
+        });
+      }
+      agentMessages.push({
+        role: 'user',
+        content: buildPlanSubmitRecoveryNudge(request.prompt, previousSessionPlan),
+      });
+
+      const recoveryToolCalls: LLMToolCall[] = [];
+      let recoveryUsage: TokenUsage | null = null;
+      let recoveryProse = '';
+      const recoveryTracker = new ToolCallStreamTracker({
+        maxToolCalls: MAX_TOOL_CALLS_PER_STEP,
+        resolveToolSource: () => getToolSource('submit_plan'),
+        isKnownToolName: (toolName) => toolName === 'submit_plan',
+        onToolCallPreview: ({ callId, toolName, toolSource, argsPreview }) => {
+          enqueueEvent({
+            event: 'tool_call',
+            data: { runId, stepIndex: recoveryStepIndex, callId, toolName, toolSource, argsPreview },
+          });
+        },
+        onFileStart: () => {},
+        onFileDelta: () => {},
+        onFileEnd: () => {},
+      });
+
+      try {
+        const recoveryStream = runtime.plugin.streamAgentTurn!({
+          systemPrompt: agentSystemPrompt,
+          messages: agentMessages,
+          tools: [SUBMIT_PLAN_TOOL],
+          model,
+          config: runtime.config,
+          secrets: runtime.secrets,
+          signal: abortController.signal,
+          stepIndex: recoveryStepIndex,
+          maxSteps: recoveryStepIndex,
+          context: {
+            sessionId: session.id,
+            userPrompt: request.prompt,
+            frontendStack,
+            backendStack,
+            baseFiles: workspaceSeedFiles,
+            history: historyForLlm,
+            attachments: mainLoopAttachmentsPayload,
+            errorContext: request.errorContext,
+            availableSkillSlugs: catalogSlugs,
+            explicitSkillSlugs: explicitSkills.map((s) => s.slug),
+          },
+        });
+        for await (const chunk of recoveryStream) {
+          if (abortController.signal.aborted) {
+            break;
+          }
+          if (chunk.type === 'reasoning_delta' && chunk.text) {
+            enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
+          } else if (chunk.type === 'text_delta' && chunk.text) {
+            recoveryProse += chunk.text;
+          } else if (chunk.type === 'tool_call_delta') {
+            recoveryTracker.pushDelta(chunk);
+          } else if (chunk.type === 'tool_call_complete') {
+            recoveryToolCalls.push(chunk.call);
+          } else if (chunk.type === 'usage' && chunk.usage) {
+            recoveryUsage = chunk.usage;
+            if (addTokenUsage(mergedUsage, chunk.usage)) {
+              hasUsage = true;
+            }
+          }
+        }
+        recoveryTracker.finishStep();
+        await eventQueue;
+      } catch (recoveryErr) {
+        // 补救步失败不打断收尾流程，继续走兜底计划（含继承上一版计划）
+        recoveryTracker.finishStep();
+        await eventQueue;
+        console.warn(
+          '[plan-mode] submit_plan 收尾补救步调用失败：',
+          recoveryErr instanceof Error ? recoveryErr.message.slice(0, 200) : recoveryErr,
+        );
+      }
+
+      if (recoveryProse.trim()) {
+        if (hasEmittedAnyProse) {
+          await emit({ event: 'text_delta', data: { delta: '\n\n' } });
+        }
+        hasEmittedAnyProse = true;
+        await emit({ event: 'text_delta', data: { delta: recoveryProse } });
+        appendExplanationSegment(recoveryProse);
+      }
+
+      const recoveryCalls = recoveryToolCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
+      if (recoveryCalls.length > 0) {
+        agentMessages.push({
+          role: 'assistant',
+          content: recoveryProse.trim(),
+          toolCalls: recoveryCalls,
+        });
+      }
+      for (const call of recoveryCalls) {
+        const argsPreview = sanitizeArgsPreview(call.name, call.arguments);
+        let toolRes: AgentToolExecutionResult;
+        if (call.name === 'submit_plan') {
+          totalToolCalls += 1;
+          toolRes = await executeAgentTool(call, {
+            db,
+            workspace,
+            frontendStack,
+            backendStack,
+            ownerId,
+            allowUserSkillScripts,
+            availableSkillSlugs: catalogSlugs,
+            attachments: attachmentTextFiles,
+            imageAttachments: sessionImageAssets,
+            signal: abortController.signal,
+            planModeOnly: true,
+          });
+        } else {
+          toolRes = {
+            ok: false,
+            toolName: call.name,
+            toolSource: 'builtin',
+            summary: '规划收尾补救步已忽略非 submit_plan 调用：' + call.name,
+            llmOutput: '本补救步仅接受 submit_plan。',
+            durationMs: 0,
+          };
+        }
+        if (toolRes.submittedPlan) {
+          submittedPlan = toolRes.submittedPlan;
+          await emit({
+            event: 'plan_ready',
+            data: { runId, plan: toolRes.submittedPlan },
+          });
+        }
+        await emit({
+          event: 'tool_result',
+          data: {
+            runId,
+            stepIndex: recoveryStepIndex,
+            callId: call.id,
+            toolName: call.name,
+            ok: toolRes.ok,
+            summary: toolRes.summary,
+            durationMs: toolRes.durationMs,
+          },
+        });
+        createGenerationStep(db, {
+          runId,
+          stepIndex: recoveryStepIndex,
+          callId: call.id,
+          kind: 'tool_call',
+          toolName: call.name,
+          toolSource: 'builtin',
+          argsPreview: { ...argsPreview, planSubmitRecovery: true },
+          resultSummary: toolRes.summary,
+          isError: !toolRes.ok,
+          durationMs: toolRes.durationMs,
+        });
+        agentMessages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: toolRes.llmOutput,
+          isError: !toolRes.ok,
+        });
+        if (submittedPlan) {
+          break;
+        }
+      }
+
+      await emit({
+        event: 'step_end',
+        data: { runId, stepIndex: recoveryStepIndex, usage: recoveryUsage },
+      });
+    }
+
     if (abortController.signal.aborted) {
       if (finalizeAbortedContinuationHook && (await finalizeAbortedContinuationHook())) {
         return;
@@ -3788,7 +4011,13 @@ export async function executeGenerationStream(
       const prose = getAccumulatedExplanation();
       const finalPlan =
         submittedPlan ??
-        buildFallbackPlanFromText(request.prompt, prose, workspaceSeedFiles, defaultEntry);
+        buildFallbackPlanFromText(
+          request.prompt,
+          prose,
+          workspaceSeedFiles,
+          defaultEntry,
+          previousSessionPlan,
+        );
       if (!submittedPlan) {
         await emit({
           event: 'plan_ready',

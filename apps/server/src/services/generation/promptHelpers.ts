@@ -221,16 +221,140 @@ export function serializePlanComment(plan: AgentPlanSummary): string {
   return `<!-- SNAPBUILD_PLAN_JSON:${escapedJson} -->`;
 }
 
+const SNAPBUILD_PLAN_COMMENT_RE = /<!--\s*SNAPBUILD_PLAN_JSON:([\s\S]*?)-->/g;
+
+/** 从已落库的助手消息正文中解析持久化的计划卡（与前端 extractPlanFromMessageContent 同规则） */
+export function extractPlanFromMessageContent(content: string): AgentPlanSummary | null {
+  if (!content || !content.includes('SNAPBUILD_PLAN_JSON:')) return null;
+  SNAPBUILD_PLAN_COMMENT_RE.lastIndex = 0;
+  let lastRaw: string | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = SNAPBUILD_PLAN_COMMENT_RE.exec(content)) !== null) {
+    if (match[1]) lastRaw = match[1].trim();
+  }
+  if (!lastRaw) return null;
+  try {
+    const parsed = JSON.parse(lastRaw) as Partial<AgentPlanSummary>;
+    if (parsed && typeof parsed.title === 'string' && typeof parsed.goal === 'string') {
+      return {
+        title: parsed.title,
+        goal: parsed.goal,
+        files: Array.isArray(parsed.files) ? parsed.files : [],
+        steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+        ...(Array.isArray(parsed.risks) && parsed.risks.length > 0 ? { risks: parsed.risks } : {}),
+      };
+    }
+  } catch {
+    // 忽略格式异常的计划注释
+  }
+  return null;
+}
+
+/**
+ * 取同一会话历史中最近一份已完成的计划卡（按时间倒序查找助手消息里的 SNAPBUILD_PLAN_JSON 注释）。
+ * 当前轮的助手消息尚未完成，天然不会命中。
+ */
+export function findLatestSessionPlan(
+  messages: Array<{ role: string; status?: string; content: string }>,
+): AgentPlanSummary | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role !== 'assistant') continue;
+    if (m.status !== undefined && m.status !== 'completed') continue;
+    const plan = extractPlanFromMessageContent(m.content);
+    if (plan && (plan.files.length > 0 || plan.steps.length > 0)) {
+      return plan;
+    }
+  }
+  return null;
+}
+
+/** 把上一版计划压缩成可注入上下文的文本（控制长度，避免挤占上下文） */
+export function formatPreviousPlanForPrompt(plan: AgentPlanSummary): string {
+  const lines: string[] = [
+    `标题：${plan.title}`,
+    `目标：${plan.goal.slice(0, 600)}`,
+    '涉及文件：',
+    ...plan.files.slice(0, 25).map((f) => `- [${f.action}] ${f.path}：${f.description}`),
+    '实施步骤：',
+    ...plan.steps.slice(0, 12).map((s, i) => `${i + 1}. ${s}`),
+  ];
+  if (plan.risks && plan.risks.length > 0) {
+    lines.push('风险提示：', ...plan.risks.slice(0, 6).map((r) => `- ${r}`));
+  }
+  return lines.join('\n').slice(0, 6000);
+}
+
+/** Plan 模式多轮修订：注入上一版完整计划 + 修订规则（历史消息会被截断，计划注释常被裁掉） */
+export function buildPreviousPlanContextMessage(plan: AgentPlanSummary): string {
+  return [
+    '【上一版执行计划（同一会话中最近一次已提交的计划）】',
+    formatPreviousPlanForPrompt(plan),
+    '',
+    '【多轮规划修订规则】本轮是对上述已有计划的补充或修订：请直接在上一版计划基础上按用户最新要求调整，不要从零重做；不要重复加载对话中已经加载过的技能或规范，也不要对（可能为空的）工作区反复 list_files / search_files；分析收敛后必须调用 `submit_plan`，提交包含完整文件清单与实施步骤的更新后计划（未被修改的部分也要保留在内）。',
+  ].join('\n');
+}
+
+/** Plan 模式收尾补救步的提醒：要求立即调用 submit_plan */
+export function buildPlanSubmitRecoveryNudge(
+  prompt: string,
+  previousPlan: AgentPlanSummary | null,
+): string {
+  const latest = prompt.trim().replace(/\s+/g, ' ').slice(0, 300);
+  return [
+    '【规划收尾提醒】本轮规划尚未调用 `submit_plan` 提交计划。现在是最后一次补救机会，本步只提供 `submit_plan` 工具。',
+    `请立即调用 \`submit_plan\`，提交完整的结构化计划（title、goal、files、steps${previousPlan ? '，并保留 risks（如有）' : ''}），纳入用户最新要求${latest ? `：「${latest}」` : ''}。`,
+    previousPlan
+      ? '对话中已有上一版计划：请在其文件清单与实施步骤基础上按最新要求修订，并完整提交（未改动的文件与步骤也要保留）。'
+      : '请基于目前已掌握的信息直接给出合理的文件清单与实施步骤。',
+    '不要输出长篇说明，也不要尝试调用其他工具。',
+  ].join('\n');
+}
+
 export function buildFallbackPlanFromText(
   prompt: string,
   text: string,
   baseFiles: Array<{ path: string }>,
   defaultEntry: string,
+  previousPlan?: AgentPlanSummary | null,
 ): AgentPlanSummary {
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+
+  // 同一会话已有上一版计划：保留其标题、文件清单与步骤，仅标注本轮补充要求，避免退化成默认的单文件 3 步模板
+  if (previousPlan && (previousPlan.files.length > 0 || previousPlan.steps.length > 0)) {
+    const latest = prompt.trim().replace(/\s+/g, ' ').slice(0, 160);
+    const refinementNote = latest ? `结合本轮补充要求「${latest}」复核并落实上述计划` : '';
+    const steps = previousPlan.steps.length > 0 ? [...previousPlan.steps] : [];
+    if (refinementNote && !steps.includes(refinementNote)) {
+      steps.push(refinementNote);
+    }
+    const proseGoal = lines.find((l) => !/^(\d+[.、)]|[-*•#])/.test(l))?.slice(0, 320);
+    return {
+      title: previousPlan.title || prompt.trim().slice(0, 36) || '实现执行计划',
+      goal:
+        previousPlan.goal ||
+        proseGoal ||
+        `围绕「${prompt.slice(0, 120)}」完成分步设计与代码实现`,
+      files:
+        previousPlan.files.length > 0
+          ? previousPlan.files.map((f) => ({ ...f }))
+          : baseFiles.length > 0
+            ? baseFiles.slice(0, 6).map((f) => ({
+                path: f.path,
+                action: 'modify' as const,
+                description: '按本轮需求调整结构与交互实现',
+              }))
+            : [{ path: defaultEntry, action: 'create' as const, description: '构建核心页面布局与主交互逻辑' }],
+      steps: steps.length > 0 ? steps : ['按上一版计划逐步完成实现并校验编译通过'],
+      ...(previousPlan.risks && previousPlan.risks.length > 0
+        ? { risks: [...previousPlan.risks] }
+        : {}),
+    };
+  }
+
   const bulletSteps = lines
     .filter((l) => /^(\d+[.、)]|[-*•])\s+/.test(l))
     .map((l) => l.replace(/^(\d+[.、)]|[-*•])\s+/, '').trim().slice(0, 200))

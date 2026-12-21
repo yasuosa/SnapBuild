@@ -579,6 +579,7 @@ export function buildPlanSystemPrompt(
     '1. **只读探索**：可使用 `list_files`、`read_file`、`search_files`、`load_skill`、`read_skill_resource`、`read_attachment` 了解现有文件与规范；当前模式不提供写文件或执行脚本工具，严禁谎称已经改完代码。',
     '2. **必须调用 `submit_plan` 交付方案**：完成分析后，必须调用 `submit_plan` 工具提交结构化计划，包含清晰的标题、核心目标、精确的涉及文件清单（create / modify / delete 及改动说明）、3~8 条有序实施步骤与必要风险提示。',
     '3. **简洁中文收尾**：调用 `submit_plan` 成功后立即停止调用工具，并用 1~3 句简洁中文请用户审阅方案或提出调整意见，不要输出大段源码。',
+    '4. **多轮修订已有计划**：若对话中已有上一版执行计划，用户本轮是在补充或调整方案时，请直接在上一版计划基础上修订，不要从零重做；不要重复加载对话中已经加载过的技能或规范，也不要对（可能为空的）工作区反复 `list_files` / `search_files`；修订完成后必须调用 `submit_plan`，提交包含完整文件清单与实施步骤的更新后计划。绝不在未调用 `submit_plan` 的情况下直接以文字结束。',
   ];
 
   const sortedCatalogSkills = [...options.catalogSkills].sort((a, b) =>
