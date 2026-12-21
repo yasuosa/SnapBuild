@@ -49,6 +49,7 @@ import {
 } from '../../stores/useWorkspaceStore';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { AttachmentTray } from './AttachmentTray';
+import { ComposerModelPill } from './ComposerModelPill';
 import {
   insertTranscriptAtTextareaCursor,
   VoiceInputButton,
@@ -1618,6 +1619,9 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 <FolderUp className="h-3 w-3" />
                 <span>文件夹</span>
               </button>
+
+              {/* 对话框内模型状态与切换胶囊（替代顶栏入口，支持桌面端与 H5） */}
+              <ComposerModelPill disabled={isGenerating} />
             </div>
 
             {isReplyingToLiveQuestion ? (
