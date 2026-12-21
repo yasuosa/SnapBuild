@@ -13,6 +13,7 @@ import {
   type PluginManifest,
   type PluginPermission,
   type PluginSourceType,
+  type ProviderApiFormat,
   type SkillFileEntry,
   type SkillItem,
 } from '@snapbuild/shared';
@@ -451,29 +452,65 @@ export function upsertProviderConfigAtomic(
     configJson: string;
     encryptedSecrets: string;
     setActive?: boolean;
+    isCustom?: boolean;
+    apiFormat?: ProviderApiFormat | null;
+    displayName?: string | null;
+    description?: string | null;
   },
 ): ProviderConfigRow {
   return withTransaction(db, () => {
     const now = Date.now();
     const existing = getProviderConfigRow(db, input.providerId);
     const shouldBeActive = input.setActive ? 1 : existing?.isActive ? 1 : 0;
+    const isCustom =
+      input.isCustom !== undefined ? (input.isCustom ? 1 : 0) : existing?.isCustom ? 1 : 0;
+    const apiFormat =
+      input.apiFormat !== undefined ? input.apiFormat : (existing?.apiFormat ?? null);
+    const displayName =
+      input.displayName !== undefined ? input.displayName : (existing?.displayName ?? null);
+    const description =
+      input.description !== undefined ? input.description : (existing?.description ?? null);
 
     if (input.setActive) {
       db.prepare('UPDATE provider_configs SET is_active = 0').run();
     }
 
     db.prepare(
-      `INSERT INTO provider_configs (provider_id, is_active, config_json, encrypted_secrets, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO provider_configs (
+         provider_id, is_active, config_json, encrypted_secrets,
+         is_custom, api_format, display_name, description, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(provider_id) DO UPDATE SET
          is_active = excluded.is_active,
          config_json = excluded.config_json,
          encrypted_secrets = excluded.encrypted_secrets,
+         is_custom = excluded.is_custom,
+         api_format = excluded.api_format,
+         display_name = excluded.display_name,
+         description = excluded.description,
          updated_at = excluded.updated_at`,
-    ).run(input.providerId, shouldBeActive, input.configJson, input.encryptedSecrets, now);
+    ).run(
+      input.providerId,
+      shouldBeActive,
+      input.configJson,
+      input.encryptedSecrets,
+      isCustom,
+      apiFormat,
+      displayName,
+      description,
+      now,
+    );
 
     return getProviderConfigRow(db, input.providerId)!;
   });
+}
+
+export function deleteProviderConfigRow(db: DatabaseSync, providerId: string): boolean {
+  const res = db
+    .prepare('DELETE FROM provider_configs WHERE provider_id = ?')
+    .run(providerId);
+  return Number(res.changes ?? 0) > 0;
 }
 
 

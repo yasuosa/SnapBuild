@@ -25,12 +25,14 @@ import type {
   CancelRunResponse,
   CompactSessionResponse,
   ContinueRunRequest,
+  CreateCustomProviderRequest,
   CreateMcpServerRequest,
   CreateSessionRequest,
   CreateSessionResponse,
   CreateShareRequest,
   CreateSkillRequest,
   CustomTemplateListResponse,
+  DeleteCustomProviderResponse,
   ForkShareResponse,
   GenerateRequest,
   GenerateSSEEvent,
@@ -45,6 +47,7 @@ import type {
   McpServerListResponse,
   McpTestResponse,
   PluginKind,
+  ProviderApiFormat,
   ProviderSettingsListResponse,
   PublicExploreResponse,
   PublicShareDetail,
@@ -72,6 +75,7 @@ import type {
   SubmitApprovalResponse,
   SubmitQuestionAnswerRequest,
   SubmitQuestionAnswerResponse,
+  TestCustomProviderRequest,
   TestProviderResponse,
   ToggleShareLikeResponse,
   UpdateInstalledPluginRequest,
@@ -654,6 +658,15 @@ export const api = {
     return requestJson<ProviderSettingsListResponse>('/api/settings/providers');
   },
 
+  createCustomProvider(
+    body: CreateCustomProviderRequest,
+  ): Promise<UpdateProviderConfigResponse> {
+    return requestJson<UpdateProviderConfigResponse>('/api/settings/providers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
   updateProviderConfig(
     providerId: string,
     body: UpdateProviderConfigRequest,
@@ -667,9 +680,19 @@ export const api = {
     );
   },
 
+  deleteCustomProvider(providerId: string): Promise<DeleteCustomProviderResponse> {
+    return requestJson<DeleteCustomProviderResponse>(
+      `/api/settings/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
   testProvider(
     providerId: string,
     body?: {
+      apiFormat?: ProviderApiFormat;
       config?: Record<string, string | number | boolean>;
       secrets?: Record<string, string>;
       clearSecrets?: string[];
@@ -682,6 +705,13 @@ export const api = {
         body: JSON.stringify(body ?? {}),
       },
     );
+  },
+
+  testCustomProvider(body: TestCustomProviderRequest): Promise<TestProviderResponse> {
+    return requestJson<TestProviderResponse>('/api/settings/providers/test-custom', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   },
 
   // M4.1: 个人自带密钥 (BYOK) 配置

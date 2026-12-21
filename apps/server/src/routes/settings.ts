@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type {
+  DeleteCustomProviderResponse,
   ProviderSettingsItem,
   ProviderSettingsListResponse,
   TestProviderResponse,
@@ -26,12 +27,33 @@ import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
 const configValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+const apiFormatSchema = z.enum(['openai', 'anthropic', 'gemini']);
+
+const createCustomProviderSchema = z.object({
+  id: z.string().trim().max(60).optional(),
+  name: z.string().trim().min(1, '请填写模型配置名称').max(80, '名称不能超过 80 字符'),
+  description: z.string().trim().max(300, '备注说明不能超过 300 字符').optional(),
+  apiFormat: apiFormatSchema,
+  config: z.record(configValueSchema).optional(),
+  secrets: z.record(z.string()).optional(),
+  setActive: z.boolean().optional(),
+});
 
 const updateProviderSchema = z.object({
+  name: z.string().trim().min(1, '名称不能为空').max(80, '名称不能超过 80 字符').optional(),
+  description: z.string().trim().max(300, '备注说明不能超过 300 字符').optional(),
+  apiFormat: apiFormatSchema.optional(),
   config: z.record(configValueSchema).optional(),
   secrets: z.record(z.string()).optional(),
   clearSecrets: z.array(z.string()).optional(),
   setActive: z.boolean().optional(),
+});
+
+const testCustomProviderSchema = z.object({
+  apiFormat: apiFormatSchema,
+  config: z.record(configValueSchema).optional(),
+  secrets: z.record(z.string()).optional(),
+  clearSecrets: z.array(z.string()).optional(),
 });
 
 const updateUserByokSchema = z.object({
@@ -48,6 +70,7 @@ const toggleByokSchema = z.object({
 
 const testProviderSchema = z
   .object({
+    apiFormat: apiFormatSchema.optional(),
     config: z.record(configValueSchema).optional(),
     secrets: z.record(z.string()).optional(),
     clearSecrets: z.array(z.string()).optional(),
@@ -115,6 +138,46 @@ export function createSettingsRoutes(): Hono {
     return c.json(body);
   });
 
+  router.post('/settings/providers', requireAdminRoleMiddleware, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = createCustomProviderSchema.parse(raw);
+
+    const created = providerRegistry.createCustomProvider(input);
+    const secretKeys = Object.entries(input.secrets ?? {})
+      .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
+      .map(([key]) => key);
+    recordAdminConfigAudit(c, 'admin.provider.create', 'provider', created.provider.meta.id, {
+      name: created.provider.meta.name,
+      apiFormat: input.apiFormat,
+      setActive: Boolean(input.setActive),
+      configKeys: Object.keys(input.config ?? {}),
+      secretKeys,
+      activeProviderId: created.activeProviderId,
+    });
+    const body: UpdateProviderConfigResponse = created;
+    return c.json(body, 201);
+  });
+
+  router.post('/settings/providers/test-custom', requireAdminRoleMiddleware, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = testCustomProviderSchema.parse(raw);
+    const result: TestProviderResponse = await providerRegistry.testAdhocCustomProvider(
+      input,
+      c.req.raw.signal,
+    );
+    return c.json(result);
+  });
+
   router.put('/settings/providers/:providerId', requireAdminRoleMiddleware, async (c) => {
     const providerId = c.req.param('providerId');
     let raw: unknown;
@@ -130,6 +193,8 @@ export function createSettingsRoutes(): Hono {
       .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
       .map(([key]) => key);
     recordAdminConfigAudit(c, 'admin.provider.update', 'provider', providerId, {
+      ...(input.name ? { name: input.name } : {}),
+      ...(input.apiFormat ? { apiFormat: input.apiFormat } : {}),
       setActive: Boolean(input.setActive),
       updatedConfigKeys: Object.keys(input.config ?? {}),
       updatedSecretKeys,
@@ -140,10 +205,20 @@ export function createSettingsRoutes(): Hono {
     return c.json(body);
   });
 
+  router.delete('/settings/providers/:providerId', requireAdminRoleMiddleware, (c) => {
+    const providerId = c.req.param('providerId');
+    const result: DeleteCustomProviderResponse = providerRegistry.deleteCustomProvider(providerId);
+    recordAdminConfigAudit(c, 'admin.provider.delete', 'provider', providerId, {
+      activeProviderId: result.activeProviderId,
+    });
+    return c.json(result);
+  });
+
   router.post('/settings/providers/:providerId/test', requireAdminRoleMiddleware, async (c) => {
     const providerId = c.req.param('providerId');
     let overrides:
       | {
+          apiFormat?: 'openai' | 'anthropic' | 'gemini';
           config?: Record<string, string | number | boolean>;
           secrets?: Record<string, string>;
           clearSecrets?: string[];

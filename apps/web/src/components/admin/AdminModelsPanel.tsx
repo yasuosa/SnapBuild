@@ -6,13 +6,22 @@ import {
   CheckCircle2,
   Cpu,
   Info,
+  Layers,
   Loader2,
   Plug,
+  Plus,
   Puzzle,
   RefreshCw,
   Star,
+  Trash2,
+  X,
 } from 'lucide-react';
-import type { ProviderSettingsItem, TestProviderResponse } from '@snapbuild/shared';
+import type {
+  ProviderApiFormat,
+  ProviderConfigField,
+  ProviderSettingsItem,
+  TestProviderResponse,
+} from '@snapbuild/shared';
 import { api, ApiClientError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
@@ -28,9 +37,198 @@ interface AdminModelsPanelProps {
   onNavigatePlugins?: () => void;
 }
 
+const API_FORMAT_OPTIONS: Array<{
+  id: ProviderApiFormat;
+  label: string;
+  shortLabel: string;
+  endpointHint: string;
+  description: string;
+}> = [
+  {
+    id: 'openai',
+    label: 'OpenAI 格式',
+    shortLabel: 'OpenAI 格式',
+    endpointHint: '/chat/completions',
+    description: '兼容 OpenAI、DeepSeek、Grok、OpenRouter、硅基流动、Ollama / vLLM 等',
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic 格式（A格式 / Claude）',
+    shortLabel: 'Anthropic (A格式)',
+    endpointHint: '/v1/messages',
+    description: '兼容 Anthropic 官方接口与第三方 Claude / A格式中转站（x-api-key）',
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini 格式',
+    shortLabel: 'Gemini 格式',
+    endpointHint: ':streamGenerateContent',
+    description: '兼容 Google Gemini 原生流式协议与代理网关',
+  },
+];
+
+function getApiFormatShortLabel(format?: ProviderApiFormat): string | null {
+  if (!format) return null;
+  return API_FORMAT_OPTIONS.find((item) => item.id === format)?.shortLabel ?? format;
+}
+
+function getCustomSchemaForFormat(apiFormat: ProviderApiFormat): ProviderConfigField[] {
+  if (apiFormat === 'anthropic') {
+    return [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://api.anthropic.com',
+        placeholder: 'https://api.anthropic.com（或 Anthropic / A格式中转地址）',
+        description: '支持官方地址或第三方 Claude / A格式中转代理（自动拼接 /v1/messages）',
+      },
+      {
+        key: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'sk-ant-...',
+        description: '通过 x-api-key 请求头鉴权，密钥加密落盘',
+      },
+      {
+        key: 'model',
+        label: '默认模型名称',
+        type: 'text',
+        required: true,
+        defaultValue: 'claude-sonnet-4-20250514',
+        placeholder: 'claude-sonnet-4-20250514 / claude-3-7-sonnet-latest',
+      },
+    ];
+  }
+
+  if (apiFormat === 'gemini') {
+    return [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://generativelanguage.googleapis.com',
+        placeholder: 'https://generativelanguage.googleapis.com',
+        description: '支持官方 Gemini 地址或兼容代理网关',
+      },
+      {
+        key: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'AIza...',
+      },
+      {
+        key: 'model',
+        label: '默认模型名称',
+        type: 'text',
+        required: true,
+        defaultValue: 'gemini-2.5-flash',
+        placeholder: 'gemini-2.5-flash / gemini-2.5-pro',
+      },
+    ];
+  }
+
+  return [
+    {
+      key: 'baseUrl',
+      label: '接口 Base URL',
+      type: 'url',
+      required: true,
+      defaultValue: 'https://api.openai.com/v1',
+      placeholder: 'https://api.openai.com/v1（或 DeepSeek / Grok / 中转 / Ollama 地址）',
+      description: 'OpenAI 兼容接口根地址（自动请求 /chat/completions，本机 Ollama 可免填 Key）',
+    },
+    {
+      key: 'apiKey',
+      label: 'API Key',
+      type: 'password',
+      secret: true,
+      required: false,
+      placeholder: 'sk-...',
+      description: '云端模型必填；使用本机回环地址（如 Ollama / vLLM）时可留空',
+    },
+    {
+      key: 'model',
+      label: '默认模型名称',
+      type: 'text',
+      required: true,
+      defaultValue: 'gpt-4o',
+      placeholder: 'gpt-4o / deepseek-chat / grok-4.7',
+    },
+    {
+      key: 'reasoningEffort',
+      label: '思考深度（推理模型）',
+      type: 'select',
+      defaultValue: 'low',
+      description: '针对 Grok / o3 / 推理模型控制思维链时长；不支持该参数的普通模型会自动兼容忽略',
+      options: [
+        { label: '快速模式（low · 推荐，秒级出代码）', value: 'low' },
+        { label: '均衡模式（medium）', value: 'medium' },
+        { label: '深度推理（high · 耗时较长）', value: 'high' },
+        { label: '不传该参数（由模型默认决定）', value: 'off' },
+      ],
+    },
+  ];
+}
+
+function getDefaultModelsForFormat(
+  apiFormat: ProviderApiFormat,
+): Array<{ id: string; label: string }> {
+  if (apiFormat === 'anthropic') {
+    return [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
+      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
+      { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
+    ];
+  }
+  if (apiFormat === 'gemini') {
+    return [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+    ];
+  }
+  return [
+    { id: 'deepseek-chat', label: 'DeepSeek Chat (V3)' },
+    { id: 'gpt-4o', label: 'GPT-4o' },
+    { id: 'gpt-4.1', label: 'GPT-4.1' },
+    { id: 'grok-4.7', label: 'Grok 4.7' },
+  ];
+}
+
+function getDefaultInitialConfigForFormat(
+  apiFormat: ProviderApiFormat,
+): Record<string, string | number | boolean> {
+  if (apiFormat === 'anthropic') {
+    return {
+      baseUrl: 'https://api.anthropic.com',
+      model: 'claude-sonnet-4-20250514',
+    };
+  }
+  if (apiFormat === 'gemini') {
+    return {
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      model: 'gemini-2.5-flash',
+    };
+  }
+  return {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o',
+    reasoningEffort: 'low',
+  };
+}
+
 function isProviderReady(item: ProviderSettingsItem): boolean {
   return !item.meta.requiresApiKey || item.isConfigured;
 }
+
+const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
 
 export function AdminModelsPanel({
   onUnauthorized,
@@ -44,6 +242,20 @@ export function AdminModelsPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [settingDefault, setSettingDefault] = useState(false);
+
+  // 新建自定义平台模型状态
+  const [creating, setCreating] = useState(false);
+  const [createFormat, setCreateFormat] = useState<ProviderApiFormat>('openai');
+  const [createName, setCreateName] = useState('');
+  const [createId, setCreateId] = useState('');
+  const [createDescription, setCreateDescription] = useState('');
+
+  // 编辑已有自定义平台模型的元信息草稿
+  const [editName, setEditName] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editFormat, setEditFormat] = useState<ProviderApiFormat>('openai');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadProviders = useCallback(async () => {
     setLoading(true);
@@ -86,27 +298,55 @@ export function AdminModelsPanel({
     [providers, selectedId],
   );
 
+  // 切换选中项时同步自定义元信息草稿
+  useEffect(() => {
+    setConfirmDeleteId(null);
+    if (!selectedProvider || !selectedProvider.meta.isCustom) return;
+    setEditName(selectedProvider.meta.name);
+    setEditDescription(selectedProvider.meta.description);
+    setEditFormat(selectedProvider.meta.apiFormat ?? 'openai');
+  }, [
+    selectedProvider?.meta.id,
+    selectedProvider?.meta.isCustom,
+    selectedProvider?.meta.name,
+    selectedProvider?.meta.description,
+    selectedProvider?.meta.apiFormat,
+    selectedProvider?.updatedAt,
+  ]);
+
   const applyUpdate = useCallback(
     (updatedProvider: ProviderSettingsItem, nextActiveId: string) => {
       setActiveProviderId(nextActiveId);
-      setProviders((prev) =>
-        prev.map((p) => {
-          const item = p.meta.id === updatedProvider.meta.id ? updatedProvider : p;
-          return {
-            ...item,
-            isActive: item.meta.id === nextActiveId,
-          };
-        }),
-      );
+      setProviders((prev) => {
+        const exists = prev.some((p) => p.meta.id === updatedProvider.meta.id);
+        const list = exists
+          ? prev.map((p) => (p.meta.id === updatedProvider.meta.id ? updatedProvider : p))
+          : [...prev, updatedProvider];
+        return list.map((item) => ({
+          ...item,
+          isActive: item.meta.id === nextActiveId,
+        }));
+      });
     },
     [],
   );
 
-  const handleTestSelected = useCallback(
+  const handleStartCreate = () => {
+    setCreating(true);
+    setCreateFormat('openai');
+    setCreateName('');
+    setCreateId('');
+    setCreateDescription('');
+    setConfirmDeleteId(null);
+  };
+
+  const handleTestCreate = useCallback(
     async (payload: ProviderSubmitPayload): Promise<TestProviderResponse | null> => {
-      if (!selectedProvider) return null;
       try {
-        return await api.testProvider(selectedProvider.meta.id, payload);
+        return await api.testCustomProvider({
+          apiFormat: createFormat,
+          ...payload,
+        });
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 401) {
           onUnauthorized();
@@ -115,14 +355,88 @@ export function AdminModelsPanel({
         throw err;
       }
     },
-    [selectedProvider, onUnauthorized],
+    [createFormat, onUnauthorized],
+  );
+
+  const handleSaveCreate = useCallback(
+    async (payload: ProviderSubmitPayload, setActive: boolean) => {
+      const trimmedName = createName.trim();
+      if (!trimmedName) {
+        toast.warning('请填写自定义模型配置名称');
+        return;
+      }
+      const trimmedId = createId.trim().toLowerCase();
+      if (trimmedId && !CUSTOM_ID_RE.test(trimmedId)) {
+        toast.warning('自定义 ID 须以小写字母或数字开头，长度 2~60，仅允许小写字母、数字和连字符');
+        return;
+      }
+
+      try {
+        const res = await api.createCustomProvider({
+          ...(trimmedId ? { id: trimmedId } : {}),
+          name: trimmedName,
+          ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
+          apiFormat: createFormat,
+          config: payload.config,
+          secrets: payload.secrets,
+          setActive,
+        });
+        applyUpdate(res.provider, res.activeProviderId);
+        setSelectedId(res.provider.meta.id);
+        setCreating(false);
+        toast.success(
+          setActive
+            ? `已新增并设为全站默认模型「${res.provider.meta.name}」`
+            : `已新增自定义平台模型「${res.provider.meta.name}」`,
+        );
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        toast.error('新增自定义模型失败', err instanceof Error ? err.message : undefined);
+        throw err;
+      }
+    },
+    [createName, createId, createDescription, createFormat, applyUpdate, onUnauthorized],
+  );
+
+  const handleTestSelected = useCallback(
+    async (payload: ProviderSubmitPayload): Promise<TestProviderResponse | null> => {
+      if (!selectedProvider) return null;
+      try {
+        return await api.testProvider(selectedProvider.meta.id, {
+          ...(selectedProvider.meta.isCustom ? { apiFormat: editFormat } : {}),
+          ...payload,
+        });
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 401) {
+          onUnauthorized();
+          return null;
+        }
+        throw err;
+      }
+    },
+    [selectedProvider, editFormat, onUnauthorized],
   );
 
   const handleSaveSelected = useCallback(
     async (payload: ProviderSubmitPayload, setActive: boolean) => {
       if (!selectedProvider) return;
+      const isCustom = Boolean(selectedProvider.meta.isCustom);
+      if (isCustom && !editName.trim()) {
+        toast.warning('请填写模型配置名称');
+        return;
+      }
       try {
         const res = await api.updateProviderConfig(selectedProvider.meta.id, {
+          ...(isCustom
+            ? {
+                name: editName.trim(),
+                description: editDescription.trim(),
+                apiFormat: editFormat,
+              }
+            : {}),
           ...payload,
           setActive,
         });
@@ -141,8 +455,33 @@ export function AdminModelsPanel({
         throw err;
       }
     },
-    [selectedProvider, applyUpdate, onUnauthorized],
+    [selectedProvider, editName, editDescription, editFormat, applyUpdate, onUnauthorized],
   );
+
+  const handleDeleteCustom = async (provider: ProviderSettingsItem) => {
+    if (!provider.meta.isCustom || deleting) return;
+    setDeleting(true);
+    try {
+      const res = await api.deleteCustomProvider(provider.meta.id);
+      setProviders((prev) =>
+        prev
+          .filter((p) => p.meta.id !== res.deletedId)
+          .map((p) => ({ ...p, isActive: p.meta.id === res.activeProviderId })),
+      );
+      setActiveProviderId(res.activeProviderId);
+      setSelectedId(res.activeProviderId);
+      setConfirmDeleteId(null);
+      toast.success(`已删除自定义模型「${provider.meta.name}」`);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('删除自定义模型失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const handleQuickSetDefault = async (provider: ProviderSettingsItem) => {
     if (settingDefault) return;
@@ -183,6 +522,85 @@ export function AdminModelsPanel({
       ? activeProvider.config.model.trim()
       : null;
 
+  const customCount = useMemo(
+    () => providers.filter((p) => p.meta.isCustom).length,
+    [providers],
+  );
+
+  // 编辑自定义模型切换协议时实时切换字段结构并保留已有配置
+  const effectiveEditSchema = useMemo(() => {
+    if (!selectedProvider) return [];
+    if (selectedProvider.meta.isCustom) {
+      return getCustomSchemaForFormat(editFormat);
+    }
+    return selectedProvider.meta.configSchema;
+  }, [selectedProvider, editFormat]);
+
+  const effectiveEditDefaultModels = useMemo(() => {
+    if (!selectedProvider) return [];
+    if (selectedProvider.meta.isCustom) {
+      return getDefaultModelsForFormat(editFormat);
+    }
+    return selectedProvider.meta.defaultModels;
+  }, [selectedProvider, editFormat]);
+
+  const effectiveEditInitialConfig = useMemo(() => {
+    if (!selectedProvider) return {};
+    if (selectedProvider.meta.isCustom && editFormat !== (selectedProvider.meta.apiFormat ?? 'openai')) {
+      return {
+        ...getDefaultInitialConfigForFormat(editFormat),
+        ...selectedProvider.config,
+      };
+    }
+    return selectedProvider.config;
+  }, [selectedProvider, editFormat]);
+
+  const renderFormatSelector = (
+    value: ProviderApiFormat,
+    onChange: (next: ProviderApiFormat) => void,
+  ) => (
+    <div className="space-y-1.5">
+      <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+        API 协议格式 <span className="text-[var(--status-danger)]">*</span>
+      </label>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {API_FORMAT_OPTIONS.map((opt) => {
+          const active = value === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => onChange(opt.id)}
+              className={cn(
+                'flex flex-col items-start gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                active
+                  ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)]/70 shadow-xs'
+                  : 'border-[var(--border-default)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]',
+              )}
+            >
+              <div className="flex w-full items-center justify-between gap-1.5">
+                <span
+                  className={cn(
+                    'text-[12.5px] font-semibold',
+                    active ? 'text-[var(--accent-focus)]' : 'text-[var(--text-primary)]',
+                  )}
+                >
+                  {opt.label}
+                </span>
+              </div>
+              <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                {opt.endpointHint}
+              </span>
+              <span className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                {opt.description}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-5">
       {/* 顶栏 */}
@@ -192,11 +610,19 @@ export function AdminModelsPanel({
             平台内置模型与 API 配置
           </h2>
           <p className="text-[12px] text-[var(--text-muted)]">
-            统一维护全站托管模型接口、加密 API Key 与默认推理模型，保存后立即生效
+            支持自定义添加多个模型渠道，自由选择 OpenAI 格式、Anthropic（A格式）或 Gemini 协议并一键切换全站默认
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleStartCreate}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>新增自定义模型</span>
+          </button>
           {onNavigatePlugins && (
             <button
               type="button"
@@ -225,7 +651,7 @@ export function AdminModelsPanel({
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-focus)]" />
           <div className="space-y-0.5 leading-relaxed">
             <div>
-              此处配置的是<strong>全站平台内置/托管模型 API</strong>；普通用户默认使用此配置，也可在站点允许 BYOK 时自行填写个人密钥。
+              此处配置的是<strong>全站平台内置/托管模型 API</strong>（已创建 <strong>{customCount}</strong> 个自定义渠道）；普通用户默认使用当前全站默认模型，也可在站点允许 BYOK 时自行填写个人密钥。
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--text-secondary)]">
               <span>
@@ -233,6 +659,11 @@ export function AdminModelsPanel({
                 <strong className="font-medium text-[var(--text-primary)]">
                   {activeProvider ? activeProvider.meta.name : '未设置'}
                 </strong>
+                {activeProvider?.meta.apiFormat && (
+                  <span className="ml-1.5 inline-flex whitespace-nowrap rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                    {getApiFormatShortLabel(activeProvider.meta.apiFormat)}
+                  </span>
+                )}
                 {activeModelName && (
                   <code className="ml-1.5 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                     {activeModelName}
@@ -272,7 +703,7 @@ export function AdminModelsPanel({
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
             {activeProvider?.meta.id === 'demo'
-              ? '当前全站默认提供方为「内置演示模式 (Demo)」，生成结果仅作本地示例。建议在下方配置 OpenAI 兼容接口、Claude 或 Gemini 并设为全站默认。'
+              ? '当前全站默认提供方为「内置演示模式 (Demo)」，生成结果仅作本地示例。建议配置内置渠道或点击「新增自定义模型」接入 OpenAI / Anthropic（A格式）接口并设为默认。'
               : '当前全站默认模型尚未配置有效密钥，普通用户可能无法发起真实 AI 生成，请尽快完成下方配置并测试连通性。'}
           </span>
         </div>
@@ -300,24 +731,42 @@ export function AdminModelsPanel({
           </button>
         </div>
       ) : (
-        /* 主体：左侧/顶部提供方列表 + 右侧配置表单 */
+        /* 主体：左侧/顶部提供方列表 + 右侧配置表单或新建面板 */
         <div className="flex flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:flex-row">
           {/* 左侧 / 移动端顶部提供方列表 */}
-          <div className="flex shrink-0 flex-row gap-1.5 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2.5 lg:w-68 lg:flex-col lg:overflow-y-auto lg:border-r lg:border-b-0">
+          <div className="flex shrink-0 flex-row gap-1.5 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2.5 lg:w-72 lg:flex-col lg:overflow-y-auto lg:border-r lg:border-b-0">
+            <button
+              type="button"
+              onClick={handleStartCreate}
+              className={cn(
+                'flex w-44 lg:w-full shrink-0 items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-2.5 text-[12.5px] font-medium transition-colors cursor-pointer',
+                creating
+                  ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                  : 'border-[var(--border-default)] bg-[var(--bg-surface)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新增自定义模型</span>
+            </button>
+
             {providers.map((item) => {
-              const isSelected = selectedProvider?.meta.id === item.meta.id;
+              const isSelected = !creating && selectedProvider?.meta.id === item.meta.id;
               const isActive = item.meta.id === activeProviderId || item.isActive;
               const ready = isProviderReady(item);
               const modelLabel =
                 typeof item.config.model === 'string' && item.config.model.trim()
                   ? item.config.model.trim()
                   : null;
+              const formatLabel = getApiFormatShortLabel(item.meta.apiFormat);
 
               return (
                 <button
                   key={item.meta.id}
                   type="button"
-                  onClick={() => setSelectedId(item.meta.id)}
+                  onClick={() => {
+                    setCreating(false);
+                    setSelectedId(item.meta.id);
+                  }}
                   className={cn(
                     'flex w-52 lg:w-full shrink-0 flex-col gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
                     isSelected
@@ -361,21 +810,27 @@ export function AdminModelsPanel({
                         未配置
                       </span>
                     )}
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px]',
-                        item.meta.isBuiltin
-                          ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
-                          : 'bg-[var(--accent-soft)] text-[var(--accent-focus)]',
-                      )}
-                    >
-                      {item.meta.isBuiltin ? (
+                    {item.meta.isCustom ? (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
+                        <Layers className="h-2.5 w-2.5" />
+                        <span>自定义</span>
+                      </span>
+                    ) : item.meta.isBuiltin ? (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                         <Plug className="h-2.5 w-2.5" />
-                      ) : (
+                        <span>内置</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-focus)]">
                         <Puzzle className="h-2.5 w-2.5" />
-                      )}
-                      <span>{item.meta.isBuiltin ? '内置' : '插件'}</span>
-                    </span>
+                        <span>插件</span>
+                      </span>
+                    )}
+                    {formatLabel && (
+                      <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {formatLabel}
+                      </span>
+                    )}
                   </div>
 
                   {modelLabel && (
@@ -391,7 +846,102 @@ export function AdminModelsPanel({
 
           {/* 右侧详情与配置表单 */}
           <div className="min-w-0 flex-1 p-4 sm:p-6">
-            {selectedProvider ? (
+            {creating ? (
+              <div className="space-y-5">
+                <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Layers className="h-4 w-4 text-[var(--accent-focus)]" />
+                      <h3 className="text-[15.5px] font-semibold text-[var(--text-primary)]">
+                        新增自定义平台模型与 API
+                      </h3>
+                    </div>
+                    <p className="text-[12px] text-[var(--text-secondary)]">
+                      可添加任意多个独立模型端点与密钥；选择 OpenAI 格式、Anthropic（A格式）或 Gemini 协议后即可测试连接并保存
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCreating(false)}
+                    className="inline-flex h-8 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>取消</span>
+                  </button>
+                </div>
+
+                {/* 协议格式选择 */}
+                {renderFormatSelector(createFormat, setCreateFormat)}
+
+                {/* 名称 / 可选 ID / 备注 */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      配置名称 <span className="text-[var(--status-danger)]">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={createName}
+                      onChange={(e) => setCreateName(e.target.value)}
+                      placeholder={
+                        createFormat === 'anthropic'
+                          ? '例如：Claude Sonnet 4 中转主力'
+                          : createFormat === 'gemini'
+                            ? '例如：Gemini 2.5 Pro 通道'
+                            : '例如：DeepSeek V3 官方 / Grok 中转'
+                      }
+                      className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      唯一标识 ID <span className="text-[11px] font-normal text-[var(--text-muted)]">（可选，留空自动生成）</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={createId}
+                      onChange={(e) => setCreateId(e.target.value)}
+                      placeholder="例如：claude-relay-main"
+                      className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    备注说明 <span className="text-[11px] font-normal text-[var(--text-muted)]">（可选）</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={createDescription}
+                    onChange={(e) => setCreateDescription(e.target.value)}
+                    placeholder="用于记录中转商来源、用途或速率限制备注…"
+                    className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                  />
+                </div>
+
+                {/* 协议动态表单（切换 OpenAI / Anthropic / Gemini 自动重置默认地址与推荐模型） */}
+                <ProviderConfigForm
+                  providerId={`new-custom-${createFormat}`}
+                  resetKey={`create-${createFormat}`}
+                  schema={getCustomSchemaForFormat(createFormat)}
+                  initialConfig={getDefaultInitialConfigForFormat(createFormat)}
+                  maskedSecrets={{}}
+                  defaultModels={getDefaultModelsForFormat(createFormat)}
+                  onTest={handleTestCreate}
+                  onSave={(payload) => handleSaveCreate(payload, false)}
+                  saveLabel="保存配置"
+                  onSecondarySave={(payload) => handleSaveCreate(payload, true)}
+                  secondarySaveLabel="保存并设为全站默认"
+                  footerLeftSlot={
+                    <span className="text-[11.5px] text-[var(--text-muted)]">
+                      保存前可直接点击「测试连接」验证 Base URL、协议格式与 API Key 是否匹配。
+                    </span>
+                  }
+                />
+              </div>
+            ) : selectedProvider ? (
               <div className="space-y-5">
                 {/* 提供方头部信息 */}
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
@@ -403,6 +953,11 @@ export function AdminModelsPanel({
                       <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
                         {selectedProvider.meta.id}
                       </span>
+                      {selectedProvider.meta.apiFormat && (
+                        <span className="rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-focus)]">
+                          {getApiFormatShortLabel(selectedProvider.meta.apiFormat)}
+                        </span>
+                      )}
                       {selectedIsActive && (
                         <span className="inline-flex items-center gap-1 rounded-full border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-success)]">
                           <CheckCircle2 className="h-3 w-3" />
@@ -439,31 +994,101 @@ export function AdminModelsPanel({
                     </div>
                   </div>
 
-                  {!selectedIsActive && selectedReady && (
-                    <button
-                      type="button"
-                      disabled={settingDefault}
-                      onClick={() => void handleQuickSetDefault(selectedProvider)}
-                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--accent-focus)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-focus)] hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer"
-                    >
-                      {settingDefault ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!selectedIsActive && selectedReady && (
+                      <button
+                        type="button"
+                        disabled={settingDefault}
+                        onClick={() => void handleQuickSetDefault(selectedProvider)}
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--accent-focus)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-focus)] hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer"
+                      >
+                        {settingDefault ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Star className="h-3.5 w-3.5" />
+                        )}
+                        <span>设为全站默认提供方</span>
+                      </button>
+                    )}
+
+                    {selectedProvider.meta.isCustom &&
+                      (confirmDeleteId === selectedProvider.meta.id ? (
+                        <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1">
+                          <span className="text-[11.5px] text-[var(--status-danger)]">确认删除？</span>
+                          <button
+                            type="button"
+                            disabled={deleting}
+                            onClick={() => void handleDeleteCustom(selectedProvider)}
+                            className="inline-flex h-6 items-center gap-1 rounded bg-[var(--status-danger)] px-2 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            {deleting && <Loader2 className="h-3 w-3 animate-spin" />}
+                            <span>删除</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="inline-flex h-6 items-center rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            取消
+                          </button>
+                        </div>
                       ) : (
-                        <Star className="h-3.5 w-3.5" />
-                      )}
-                      <span>设为全站默认提供方</span>
-                    </button>
-                  )}
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(selectedProvider.meta.id)}
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>删除</span>
+                        </button>
+                      ))}
+                  </div>
                 </div>
+
+                {/* 自定义模型专属：可随时修改名称、备注与切换协议格式（OpenAI / Anthropic A格式 / Gemini） */}
+                {selectedProvider.meta.isCustom && (
+                  <div className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4">
+                    {renderFormatSelector(editFormat, setEditFormat)}
+
+                    <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                          配置名称 <span className="text-[var(--status-danger)]">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="配置名称"
+                          className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                          备注说明
+                        </label>
+                        <input
+                          type="text"
+                          value={editDescription}
+                          onChange={(e) => setEditDescription(e.target.value)}
+                          placeholder="可选备注…"
+                          className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* 通用模型配置表单（无 Store 依赖） */}
                 <ProviderConfigForm
                   providerId={selectedProvider.meta.id}
-                  resetKey={selectedProvider.updatedAt ?? 'none'}
-                  schema={selectedProvider.meta.configSchema}
-                  initialConfig={selectedProvider.config}
+                  resetKey={`${selectedProvider.updatedAt ?? 'none'}-${editFormat}`}
+                  schema={effectiveEditSchema}
+                  initialConfig={effectiveEditInitialConfig}
                   maskedSecrets={selectedProvider.maskedSecrets}
-                  defaultModels={selectedProvider.meta.defaultModels}
+                  defaultModels={effectiveEditDefaultModels}
                   emptySchemaHint={
                     selectedIsActive
                       ? '当前提供方无需填写密钥或外部地址，并已设为全站默认提供方。'
@@ -471,14 +1096,14 @@ export function AdminModelsPanel({
                   }
                   onTest={handleTestSelected}
                   onSave={
-                    selectedProvider.meta.configSchema.length === 0
+                    effectiveEditSchema.length === 0
                       ? undefined
                       : (payload) => handleSaveSelected(payload, selectedIsActive)
                   }
                   saveLabel={selectedIsActive ? '保存配置' : '仅保存配置'}
                   onSecondarySave={(payload) => handleSaveSelected(payload, true)}
                   secondarySaveLabel={
-                    selectedProvider.meta.configSchema.length === 0
+                    effectiveEditSchema.length === 0
                       ? '设为全站默认提供方'
                       : '保存并设为全站默认'
                   }

@@ -27,6 +27,9 @@ const ANTHROPIC_VERSION = '2023-06-01';
 
 function buildMessagesEndpoint(baseUrl: string): string {
   const clean = normalizeBaseUrl(baseUrl, DEFAULT_BASE_URL);
+  if (/\/messages$/i.test(clean)) {
+    return clean;
+  }
   return clean.endsWith('/v1') ? `${clean}/messages` : `${clean}/v1/messages`;
 }
 

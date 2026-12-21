@@ -1255,7 +1255,15 @@ export function ModelSettingsModal() {
                           ) : (
                             <Puzzle className="h-2.5 w-2.5" />
                           )}
-                          {item.meta.isBuiltin ? '内置' : '扩展插件'}
+                          {item.meta.isCustom
+                            ? item.meta.apiFormat === 'anthropic'
+                              ? '自定义 · A格式'
+                              : item.meta.apiFormat === 'gemini'
+                                ? '自定义 · Gemini'
+                                : '自定义 · OpenAI'
+                            : item.meta.isBuiltin
+                              ? '内置'
+                              : '扩展插件'}
                         </span>
                         {!configured && (
                           <span className="text-[10px] text-[var(--status-warning)]">未配置</span>

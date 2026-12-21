@@ -13,7 +13,7 @@ import type {
 } from './marketplace.js';
 import type { McpServerItem } from './mcp.js';
 import type { Message, Session, SessionSummary, Version, VersionFile } from './models.js';
-import type { ProviderSettingsItem } from './providers.js';
+import type { ProviderApiFormat, ProviderSettingsItem } from './providers.js';
 import type { SharedArtifact } from './shares.js';
 import type { SkillItem } from './skills.js';
 import type { BackendStack, FrontendStack, StackOption } from './stacks.js';
@@ -140,7 +140,20 @@ export interface ProviderSettingsListResponse {
   allowUserByok?: boolean;
 }
 
+export interface CreateCustomProviderRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  apiFormat: ProviderApiFormat;
+  config?: Record<string, string | number | boolean>;
+  secrets?: Record<string, string>;
+  setActive?: boolean;
+}
+
 export interface UpdateProviderConfigRequest {
+  name?: string;
+  description?: string;
+  apiFormat?: ProviderApiFormat;
   config?: Record<string, string | number | boolean>;
   secrets?: Record<string, string>;
   clearSecrets?: string[];
@@ -150,6 +163,19 @@ export interface UpdateProviderConfigRequest {
 export interface UpdateProviderConfigResponse {
   provider: ProviderSettingsItem;
   activeProviderId: string;
+}
+
+export interface DeleteCustomProviderResponse {
+  ok: true;
+  deletedId: string;
+  activeProviderId: string;
+}
+
+export interface TestCustomProviderRequest {
+  apiFormat: ProviderApiFormat;
+  config?: Record<string, string | number | boolean>;
+  secrets?: Record<string, string>;
+  clearSecrets?: string[];
 }
 
 export interface TestProviderResponse {

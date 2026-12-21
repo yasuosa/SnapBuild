@@ -955,6 +955,27 @@ function runMigrations(db: DatabaseSync): void {
       db.exec('PRAGMA foreign_keys = ON;');
     }
   }
+
+  if (!applied.has(11)) {
+    withTransaction(db, () => {
+      const providerCols = getTableColumns(db, 'provider_configs');
+      if (!providerCols.has('is_custom')) {
+        db.exec('ALTER TABLE provider_configs ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!providerCols.has('api_format')) {
+        db.exec('ALTER TABLE provider_configs ADD COLUMN api_format TEXT NULL;');
+      }
+      if (!providerCols.has('display_name')) {
+        db.exec('ALTER TABLE provider_configs ADD COLUMN display_name TEXT NULL;');
+      }
+      if (!providerCols.has('description')) {
+        db.exec('ALTER TABLE provider_configs ADD COLUMN description TEXT NULL;');
+      }
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (11, '011_v091_custom_platform_providers', ?)`,
+      ).run(Date.now());
+    });
+  }
 }
 
 export function initDatabase(customPath?: string): DatabaseSync {

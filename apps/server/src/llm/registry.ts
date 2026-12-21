@@ -1,13 +1,20 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  CreateCustomProviderRequest,
+  DeleteCustomProviderResponse,
+  ProviderApiFormat,
+  ProviderConfigField,
   ProviderSettingsItem,
+  TestCustomProviderRequest,
   TestProviderResponse,
   UpdateProviderConfigRequest,
 } from '@snapbuild/shared';
 import {
+  deleteProviderConfigRow,
   getProviderConfigRow,
   listProviderConfigRows,
   upsertProviderConfigAtomic,
@@ -25,12 +32,221 @@ import { isLocalhostUrl } from './providers/streamHelpers.js';
 
 type ConfigMap = Record<string, string | number | boolean>;
 
+const CUSTOM_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
+const MAX_CUSTOM_PROVIDERS = 50;
+
+const BUILTIN_FORMAT_MAP: Record<string, ProviderApiFormat | undefined> = {
+  'openai-compatible': 'openai',
+  claude: 'anthropic',
+  gemini: 'gemini',
+};
+
 const BUILTIN_PLUGINS: LLMProviderPlugin[] = [
   demoPlugin,
-  openaiCompatiblePlugin,
-  claudePlugin,
-  geminiPlugin,
+  {
+    ...openaiCompatiblePlugin,
+    meta: { ...openaiCompatiblePlugin.meta, apiFormat: 'openai' },
+  },
+  {
+    ...claudePlugin,
+    meta: { ...claudePlugin.meta, apiFormat: 'anthropic' },
+  },
+  {
+    ...geminiPlugin,
+    meta: { ...geminiPlugin.meta, apiFormat: 'gemini' },
+  },
 ];
+
+function getProtocolDelegatePlugin(apiFormat: ProviderApiFormat): LLMProviderPlugin {
+  if (apiFormat === 'anthropic') {
+    return claudePlugin;
+  }
+  if (apiFormat === 'gemini') {
+    return geminiPlugin;
+  }
+  return openaiCompatiblePlugin;
+}
+
+function getCustomProtocolConfigSchema(apiFormat: ProviderApiFormat): ProviderConfigField[] {
+  if (apiFormat === 'anthropic') {
+    return [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://api.anthropic.com',
+        placeholder: 'https://api.anthropic.com（或 Anthropic / A格式中转地址）',
+        description: '支持官方地址或第三方 Claude / A格式中转代理（自动拼接 /v1/messages）',
+      },
+      {
+        key: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'sk-ant-...',
+        description: '通过 x-api-key 请求头鉴权，密钥加密落盘',
+      },
+      {
+        key: 'model',
+        label: '默认模型名称',
+        type: 'text',
+        required: true,
+        defaultValue: 'claude-sonnet-4-20250514',
+        placeholder: 'claude-sonnet-4-20250514 / claude-3-7-sonnet-latest',
+      },
+    ];
+  }
+
+  if (apiFormat === 'gemini') {
+    return [
+      {
+        key: 'baseUrl',
+        label: '接口 Base URL',
+        type: 'url',
+        required: true,
+        defaultValue: 'https://generativelanguage.googleapis.com',
+        placeholder: 'https://generativelanguage.googleapis.com',
+        description: '支持官方 Gemini 地址或兼容代理网关',
+      },
+      {
+        key: 'apiKey',
+        label: 'API Key',
+        type: 'password',
+        secret: true,
+        required: true,
+        placeholder: 'AIza...',
+      },
+      {
+        key: 'model',
+        label: '默认模型名称',
+        type: 'text',
+        required: true,
+        defaultValue: 'gemini-2.5-flash',
+        placeholder: 'gemini-2.5-flash / gemini-2.5-pro',
+      },
+    ];
+  }
+
+  return [
+    {
+      key: 'baseUrl',
+      label: '接口 Base URL',
+      type: 'url',
+      required: true,
+      defaultValue: 'https://api.openai.com/v1',
+      placeholder: 'https://api.openai.com/v1（或 DeepSeek / Grok / 中转 / Ollama 地址）',
+      description: 'OpenAI 兼容接口根地址（自动请求 /chat/completions，本机 Ollama 可免填 Key）',
+    },
+    {
+      key: 'apiKey',
+      label: 'API Key',
+      type: 'password',
+      secret: true,
+      required: false,
+      placeholder: 'sk-...',
+      description: '云端模型必填；使用本机回环地址（如 Ollama / vLLM）时可留空',
+    },
+    {
+      key: 'model',
+      label: '默认模型名称',
+      type: 'text',
+      required: true,
+      defaultValue: 'gpt-4o',
+      placeholder: 'gpt-4o / deepseek-chat / grok-4.7',
+    },
+    {
+      key: 'reasoningEffort',
+      label: '思考深度（推理模型）',
+      type: 'select',
+      defaultValue: 'low',
+      description: '针对 Grok / o3 / 推理模型控制思维链时长；不支持该参数的普通模型会自动兼容忽略',
+      options: [
+        { label: '快速模式（low · 推荐，秒级出代码）', value: 'low' },
+        { label: '均衡模式（medium）', value: 'medium' },
+        { label: '深度推理（high · 耗时较长）', value: 'high' },
+        { label: '不传该参数（由模型默认决定）', value: 'off' },
+      ],
+    },
+  ];
+}
+
+function getCustomProtocolDefaultModels(
+  apiFormat: ProviderApiFormat,
+): Array<{ id: string; label: string }> {
+  if (apiFormat === 'anthropic') {
+    return [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
+      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet' },
+      { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
+    ];
+  }
+  if (apiFormat === 'gemini') {
+    return [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+    ];
+  }
+  return [
+    { id: 'deepseek-chat', label: 'DeepSeek Chat (V3)' },
+    { id: 'gpt-4o', label: 'GPT-4o' },
+    { id: 'gpt-4.1', label: 'GPT-4.1' },
+    { id: 'grok-4.7', label: 'Grok 4.7' },
+  ];
+}
+
+function getDefaultCustomDescription(apiFormat: ProviderApiFormat): string {
+  if (apiFormat === 'anthropic') {
+    return '自定义 Anthropic (Claude / A格式) 协议接口，支持原生流式与工具调用';
+  }
+  if (apiFormat === 'gemini') {
+    return '自定义 Google Gemini 原生协议接口，支持流式输出与工具调用';
+  }
+  return '自定义 OpenAI 兼容协议接口，支持流式输出、视觉图片与工具调用';
+}
+
+function createCustomProtocolPlugin(opts: {
+  id: string;
+  name: string;
+  description?: string | null;
+  apiFormat: ProviderApiFormat;
+}): LLMProviderPlugin {
+  const delegate = getProtocolDelegatePlugin(opts.apiFormat);
+  const desc = opts.description?.trim() || getDefaultCustomDescription(opts.apiFormat);
+  return {
+    meta: {
+      id: opts.id,
+      name: opts.name.trim(),
+      description: desc,
+      isBuiltin: false,
+      isCustom: true,
+      apiFormat: opts.apiFormat,
+      requiresApiKey: true,
+      supportsStreaming: delegate.meta.supportsStreaming,
+      supportsToolCalling: delegate.meta.supportsToolCalling,
+      configSchema: getCustomProtocolConfigSchema(opts.apiFormat),
+      defaultModels: getCustomProtocolDefaultModels(opts.apiFormat),
+    },
+    testConnection: (config, signal) => delegate.testConnection(config, signal),
+    streamGenerate: (req) => delegate.streamGenerate(req),
+    ...(delegate.streamAgentTurn
+      ? { streamAgentTurn: (req) => delegate.streamAgentTurn!(req) }
+      : {}),
+  };
+}
+
+function slugifyProviderName(name: string): string {
+  const ascii = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return ascii ? `custom-${ascii}-${suffix}` : `custom-${suffix}`;
+}
 
 function isValidPlugin(candidate: unknown): candidate is LLMProviderPlugin {
   if (!candidate || typeof candidate !== 'object') {
@@ -130,6 +346,7 @@ export interface ResolvedProviderRuntime {
 class ProviderPluginRegistry {
   private readonly plugins = new Map<string, LLMProviderPlugin>();
   private readonly builtinIds = new Set<string>();
+  private readonly customIds = new Set<string>();
   private db: DatabaseSync | null = null;
   private initialized = false;
 
@@ -137,6 +354,7 @@ class ProviderPluginRegistry {
     this.db = db;
     this.plugins.clear();
     this.builtinIds.clear();
+    this.customIds.clear();
 
     for (const plugin of BUILTIN_PLUGINS) {
       this.plugins.set(plugin.meta.id, plugin);
@@ -145,8 +363,32 @@ class ProviderPluginRegistry {
 
     const pluginsDir = customPluginsDir ?? getPluginsDir();
     await this.scanExternalPlugins(pluginsDir);
+    this.loadCustomProvidersFromDb();
     this.ensureDefaultActiveProvider();
     this.initialized = true;
+  }
+
+  private loadCustomProvidersFromDb(): void {
+    const db = this.requireDb();
+    const rows = listProviderConfigRows(db);
+    for (const row of rows) {
+      if (!row.isCustom) {
+        continue;
+      }
+      if (this.builtinIds.has(row.providerId) || this.plugins.has(row.providerId)) {
+        continue;
+      }
+      const apiFormat: ProviderApiFormat = row.apiFormat ?? 'openai';
+      const displayName = row.displayName?.trim() || row.providerId;
+      const adapter = createCustomProtocolPlugin({
+        id: row.providerId,
+        name: displayName,
+        description: row.description,
+        apiFormat,
+      });
+      this.plugins.set(row.providerId, adapter);
+      this.customIds.add(row.providerId);
+    }
   }
 
   private async scanExternalPlugins(pluginsDir: string): Promise<void> {
@@ -251,6 +493,10 @@ class ProviderPluginRegistry {
     return this.builtinIds.has(providerId);
   }
 
+  isCustomProvider(providerId: string): boolean {
+    return this.customIds.has(providerId);
+  }
+
   /**
    * 动态热注册第三方或市场 Provider 插件（禁止覆盖内置插件）。
    */
@@ -301,7 +547,7 @@ class ProviderPluginRegistry {
       return true;
     }
 
-    if (plugin.meta.id === 'openai-compatible') {
+    if (plugin.meta.id === 'openai-compatible' || plugin.meta.apiFormat === 'openai') {
       const baseUrl = String(config.baseUrl ?? '').trim();
       const model = String(config.model ?? '').trim();
       const isLocal = isLocalhostUrl(baseUrl) || config.preset === 'ollama';
@@ -403,7 +649,14 @@ class ProviderPluginRegistry {
     }
 
     return {
-      meta: plugin.meta,
+      meta: {
+        ...plugin.meta,
+        ...(plugin.meta.apiFormat
+          ? { apiFormat: plugin.meta.apiFormat }
+          : BUILTIN_FORMAT_MAP[plugin.meta.id]
+            ? { apiFormat: BUILTIN_FORMAT_MAP[plugin.meta.id] }
+            : {}),
+      },
       isActive: activeProviderId === providerId,
       isConfigured: resolved.isConfigured,
       config: resolved.config,
@@ -445,17 +698,152 @@ class ProviderPluginRegistry {
     };
   }
 
+  createCustomProvider(
+    req: CreateCustomProviderRequest,
+  ): { provider: ProviderSettingsItem; activeProviderId: string } {
+    const db = this.requireDb();
+    const name = req.name.trim();
+    if (!name || name.length > 80) {
+      throw new AppError(400, 'INVALID_PROVIDER_NAME', '模型配置名称需为 1~80 个字符');
+    }
+    const apiFormat = req.apiFormat;
+    if (apiFormat !== 'openai' && apiFormat !== 'anthropic' && apiFormat !== 'gemini') {
+      throw new AppError(400, 'INVALID_API_FORMAT', '仅支持 openai、anthropic 或 gemini 协议格式');
+    }
+    if (this.customIds.size >= MAX_CUSTOM_PROVIDERS) {
+      throw new AppError(
+        400,
+        'CUSTOM_PROVIDER_LIMIT_EXCEEDED',
+        `自定义平台模型配置数量已达上限（最多 ${MAX_CUSTOM_PROVIDERS} 个）`,
+      );
+    }
+
+    let providerId = typeof req.id === 'string' && req.id.trim() ? req.id.trim().toLowerCase() : '';
+    if (providerId) {
+      if (!CUSTOM_PROVIDER_ID_RE.test(providerId)) {
+        throw new AppError(
+          400,
+          'INVALID_PROVIDER_ID',
+          '自定义 ID 须以小写字母或数字开头，长度 2~60，仅允许小写字母、数字和连字符',
+        );
+      }
+      if (this.plugins.has(providerId) || getProviderConfigRow(db, providerId)) {
+        throw new AppError(409, 'PROVIDER_ID_CONFLICT', `已存在相同标识的模型配置：${providerId}`);
+      }
+    } else {
+      let candidate = slugifyProviderName(name);
+      while (this.plugins.has(candidate) || getProviderConfigRow(db, candidate)) {
+        candidate = slugifyProviderName(name);
+      }
+      providerId = candidate;
+    }
+
+    const description =
+      typeof req.description === 'string' && req.description.trim()
+        ? req.description.trim().slice(0, 300)
+        : null;
+
+    const adapter = createCustomProtocolPlugin({
+      id: providerId,
+      name,
+      description,
+      apiFormat,
+    });
+
+    const secretFieldKeys = new Set(
+      adapter.meta.configSchema.filter((f) => f.secret).map((f) => f.key),
+    );
+    const nextConfig: ConfigMap = { ...getSchemaDefaults(adapter) };
+    if (req.config) {
+      for (const [k, v] of Object.entries(req.config)) {
+        if (secretFieldKeys.has(k)) {
+          continue;
+        }
+        nextConfig[k] = v;
+      }
+    }
+
+    const nextSecrets: Record<string, string> = {};
+    if (req.secrets) {
+      for (const [k, v] of Object.entries(req.secrets)) {
+        const trimmed = v.trim();
+        if (trimmed) {
+          nextSecrets[k] = trimmed;
+        }
+      }
+    }
+
+    upsertProviderConfigAtomic(db, {
+      providerId,
+      configJson: JSON.stringify(nextConfig),
+      encryptedSecrets: encryptSecrets(nextSecrets),
+      setActive: req.setActive,
+      isCustom: true,
+      apiFormat,
+      displayName: name,
+      description,
+    });
+
+    this.plugins.set(providerId, adapter);
+    this.customIds.add(providerId);
+
+    const activeProviderId = this.getActiveProviderId();
+    return {
+      provider: this.getProviderSettingsItem(providerId),
+      activeProviderId,
+    };
+  }
+
   updateProviderConfig(
     providerId: string,
     req: UpdateProviderConfigRequest,
   ): { provider: ProviderSettingsItem; activeProviderId: string } {
     const db = this.requireDb();
-    const plugin = this.plugins.get(providerId);
+    let plugin = this.plugins.get(providerId);
     if (!plugin) {
       throw new AppError(404, 'PROVIDER_NOT_FOUND', `未找到 AI 模型插件：${providerId}`);
     }
 
     const existingRow = getProviderConfigRow(db, providerId);
+    const isCustom = this.customIds.has(providerId) || Boolean(existingRow?.isCustom);
+
+    let nextApiFormat: ProviderApiFormat | null | undefined = undefined;
+    let nextDisplayName: string | null | undefined = undefined;
+    let nextDescription: string | null | undefined = undefined;
+
+    if (isCustom) {
+      const currentFormat: ProviderApiFormat =
+        plugin.meta.apiFormat ?? existingRow?.apiFormat ?? 'openai';
+      const resolvedFormat = req.apiFormat ?? currentFormat;
+      if (
+        resolvedFormat !== 'openai' &&
+        resolvedFormat !== 'anthropic' &&
+        resolvedFormat !== 'gemini'
+      ) {
+        throw new AppError(400, 'INVALID_API_FORMAT', '仅支持 openai、anthropic 或 gemini 协议格式');
+      }
+      const resolvedName =
+        req.name !== undefined ? req.name.trim() : (existingRow?.displayName ?? plugin.meta.name);
+      if (!resolvedName || resolvedName.length > 80) {
+        throw new AppError(400, 'INVALID_PROVIDER_NAME', '模型配置名称需为 1~80 个字符');
+      }
+      const resolvedDesc =
+        req.description !== undefined
+          ? req.description.trim().slice(0, 300) || null
+          : (existingRow?.description ?? null);
+
+      nextApiFormat = resolvedFormat;
+      nextDisplayName = resolvedName;
+      nextDescription = resolvedDesc;
+
+      plugin = createCustomProtocolPlugin({
+        id: providerId,
+        name: resolvedName,
+        description: resolvedDesc,
+        apiFormat: resolvedFormat,
+      });
+    }
+
     const existingConfig = parseSavedConfigJson(existingRow?.configJson);
     const existingSecrets = decryptSecrets(existingRow?.encryptedSecrets);
 
@@ -497,7 +885,20 @@ class ProviderPluginRegistry {
       configJson: JSON.stringify(nextConfig),
       encryptedSecrets: encryptSecrets(nextSecrets),
       setActive: req.setActive,
+      ...(isCustom
+        ? {
+            isCustom: true,
+            apiFormat: nextApiFormat,
+            displayName: nextDisplayName,
+            description: nextDescription,
+          }
+        : {}),
     });
+
+    if (isCustom) {
+      this.plugins.set(providerId, plugin);
+      this.customIds.add(providerId);
+    }
 
     const activeProviderId = this.getActiveProviderId();
     return {
@@ -506,9 +907,35 @@ class ProviderPluginRegistry {
     };
   }
 
+  deleteCustomProvider(providerId: string): DeleteCustomProviderResponse {
+    const db = this.requireDb();
+    if (!this.plugins.has(providerId)) {
+      throw new AppError(404, 'PROVIDER_NOT_FOUND', `未找到模型配置：${providerId}`);
+    }
+    if (!this.customIds.has(providerId)) {
+      throw new AppError(400, 'CANNOT_DELETE_BUILTIN_PROVIDER', '仅支持删除自定义平台模型配置');
+    }
+
+    deleteProviderConfigRow(db, providerId);
+    this.plugins.delete(providerId);
+    this.customIds.delete(providerId);
+    this.ensureDefaultActiveProvider();
+
+    return {
+      ok: true,
+      deletedId: providerId,
+      activeProviderId: this.getActiveProviderId(),
+    };
+  }
+
   async testProviderConnection(
     providerId: string,
-    overrides?: { config?: ConfigMap; secrets?: Record<string, string>; clearSecrets?: string[] },
+    overrides?: {
+      apiFormat?: ProviderApiFormat;
+      config?: ConfigMap;
+      secrets?: Record<string, string>;
+      clearSecrets?: string[];
+    },
     signal?: AbortSignal,
   ): Promise<TestProviderResponse> {
     const start = Date.now();
@@ -517,8 +944,34 @@ class ProviderPluginRegistry {
       ...runtime.config,
       ...runtime.secrets,
     };
+    const testPlugin =
+      this.customIds.has(providerId) && overrides?.apiFormat
+        ? getProtocolDelegatePlugin(overrides.apiFormat)
+        : runtime.plugin;
     try {
-      return await runtime.plugin.testConnection(mergedForPlugin, signal);
+      return await testPlugin.testConnection(mergedForPlugin, signal);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '连接探测失败';
+      return {
+        ok: false,
+        message: msg,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
+  async testAdhocCustomProvider(
+    req: TestCustomProviderRequest,
+    signal?: AbortSignal,
+  ): Promise<TestProviderResponse> {
+    const start = Date.now();
+    const delegate = getProtocolDelegatePlugin(req.apiFormat);
+    const mergedForPlugin: Record<string, unknown> = {
+      ...(req.config ?? {}),
+      ...(req.secrets ?? {}),
+    };
+    try {
+      return await delegate.testConnection(mergedForPlugin, signal);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '连接探测失败';
       return {
