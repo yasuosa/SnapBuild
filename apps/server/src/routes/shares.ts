@@ -238,6 +238,8 @@ export function createShareRoutes(): Hono {
       headerPassword: c.req.header('x-share-password'),
       unlockCookieToken: getUnlockCookieToken(c, slug),
       actorKey: resolveLikeActorKey(c),
+      // 作品广场卡片缩略图等场景传 ?track=0，仅读取快照不累加浏览量
+      trackView: c.req.query('track') !== '0',
     });
     return c.json(detail);
   });

@@ -51,6 +51,8 @@ import { UserAvatar } from '../auth/UserAvatar';
 import { FileTree, type FileTreeEntry } from '../code/FileTree';
 import { StackBadge } from '../common/StackBadge';
 import { compileSandboxHtml } from '../preview/sandboxCompiler';
+import { ExploreLiveThumbnail } from './ExploreLiveThumbnail';
+import { peekExploreShareCache, putExploreShareCache } from './exploreThumbnailCache';
 
 export interface ExplorePageProps {
   onNavigate?: (path: string) => void;
@@ -366,7 +368,7 @@ function ExploreCardCover({ item }: { item: PublicShowcaseItem }) {
   return (
     <div
       className={cn(
-        'relative aspect-[16/10] w-full overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-stage)] bg-gradient-to-br p-3.5 select-none',
+        'relative aspect-[16/10] w-full overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-stage)] bg-gradient-to-br select-none',
         tone.surface,
       )}
     >
@@ -380,23 +382,10 @@ function ExploreCardCover({ item }: { item: PublicShowcaseItem }) {
         }}
       />
 
-      {/* 顶角状态标识：左侧精选徽标 + 右侧分类胶囊 */}
-      <div className="relative z-10 mb-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          {item.featured && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-focus)]/30 bg-[var(--bg-surface)]/92 px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)] shadow-xs backdrop-blur-xs">
-              <Sparkles className="h-2.5 w-2.5" />
-              <span>精选</span>
-            </span>
-          )}
-        </div>
-        <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--text-secondary)] backdrop-blur-xs">
-          {categoryLabel}
-        </span>
-      </div>
-
+      {/* 骨架层：实时缩略图就绪后淡入覆盖在其上方 */}
+      <div className="absolute inset-0 px-3.5 pb-3.5 pt-[42px]">
       {/* 迷你浏览器骨架预览卡 */}
-      <div className="relative z-10 flex h-[calc(100%-26px)] flex-col overflow-hidden rounded-lg border border-[var(--border-default)]/80 bg-[var(--bg-surface)]/95 shadow-xs transition-transform duration-300 group-hover:scale-[1.015]">
+      <div className="relative z-10 flex h-full flex-col overflow-hidden rounded-lg border border-[var(--border-default)]/80 bg-[var(--bg-surface)]/95 shadow-xs transition-transform duration-300 group-hover:scale-[1.015]">
         <div className="flex h-5 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-2">
           <div className="flex items-center gap-1">
             <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)]/70" />
@@ -410,6 +399,25 @@ function ExploreCardCover({ item }: { item: PublicShowcaseItem }) {
         <div className="min-h-0 flex-1 p-2">
           <CategoryWireframe category={category} tone={tone} />
         </div>
+      </div>
+      </div>
+
+      {/* 视口懒加载的实时沙箱缩略图（不可交互，点击仍打开快速预览抽屉） */}
+      <ExploreLiveThumbnail item={item} />
+
+      {/* 顶角状态标识（实时缩略图之上仍保持可见） */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-2 p-3.5">
+        <div className="flex items-center gap-1.5">
+          {item.featured && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-focus)]/30 bg-[var(--bg-surface)]/92 px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)] shadow-xs backdrop-blur-xs">
+              <Sparkles className="h-2.5 w-2.5" />
+              <span>精选</span>
+            </span>
+          )}
+        </div>
+        <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--text-secondary)] backdrop-blur-xs">
+          {categoryLabel}
+        </span>
       </div>
 
       {/* 悬停快速预览浮层 */}
@@ -486,33 +494,53 @@ function ExplorePreviewDrawer({
   // 拉取作品完整公开快照
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setError(null);
-    setDetail(null);
     setSrcdoc('');
     setSandboxError(null);
     setActiveTab('preview');
+
+    // 缩略图已缓存的快照先直接渲染；仍会发起一次计浏览量的请求以记录真实浏览并校验版本
+    const cached = peekExploreShareCache(item.slug);
+    const applySelection = (res: PublicShareDetail) => {
+      const fs = res.files ?? [];
+      setSelectedFilePath(
+        fs.some((f) => f.path === res.share.entryFile) ? res.share.entryFile : (fs[0]?.path ?? null),
+      );
+    };
+    if (cached && !cached.locked) {
+      setDetail(cached);
+      setLoading(false);
+      applySelection(cached);
+    } else {
+      setLoading(true);
+      setDetail(null);
+    }
 
     void api
       .getPublicShare(item.slug)
       .then((res) => {
         if (cancelled) return;
-        setDetail(res);
+        putExploreShareCache(item.slug, res);
+        const sameSnapshot =
+          cached &&
+          !cached.locked &&
+          !res.locked &&
+          cached.share.versionNumber === res.share.versionNumber &&
+          cached.share.allowCodeView === res.share.allowCodeView;
+        if (!sameSnapshot) {
+          setDetail(res);
+          applySelection(res);
+        }
         if (typeof res.share.likeCount === 'number') {
           setLikeCount(res.share.likeCount);
         }
         if (typeof res.share.likedByMe === 'boolean') {
           setLiked(res.share.likedByMe);
         }
-        const files = res.files ?? [];
-        setSelectedFilePath(
-          files.some((f) => f.path === res.share.entryFile)
-            ? res.share.entryFile
-            : (files[0]?.path ?? null),
-        );
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        if (cached && !cached.locked) return;
         setError(err instanceof Error ? err.message : '加载作品预览失败');
       })
       .finally(() => {

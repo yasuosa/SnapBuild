@@ -619,13 +619,19 @@ export const api = {
     return requestJson<PublicShowcaseResponse>(`/api/public/showcase?${params.toString()}`);
   },
 
-  getPublicShare(slug: string, password?: string): Promise<PublicShareDetail> {
+  getPublicShare(
+    slug: string,
+    password?: string,
+    options?: { trackView?: boolean },
+  ): Promise<PublicShareDetail> {
     const headers: Record<string, string> = {};
     if (password) {
       headers['X-Share-Password'] = password;
     }
+    // trackView: false 用于作品广场卡片缩略图等非真实浏览场景，不累加 view_count
+    const query = options?.trackView === false ? '?track=0' : '';
     return requestJson<PublicShareDetail>(
-      `/api/public/shares/${encodeURIComponent(slug)}`,
+      `/api/public/shares/${encodeURIComponent(slug)}${query}`,
       Object.keys(headers).length > 0 ? { headers } : undefined,
     );
   },

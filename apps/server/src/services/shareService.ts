@@ -620,6 +620,8 @@ export function getPublicShare(
     headerPassword?: string;
     unlockCookieToken?: string;
     actorKey?: string;
+    /** 为 false 时不记录浏览事件、不累加 view_count（默认 true） */
+    trackView?: boolean;
   },
 ): PublicShareDetail {
   const share = assertShareAccessibleForPublic(getShareRecordBySlug(db, params.slug));
@@ -638,7 +640,10 @@ export function getPublicShare(
   }
 
   const viewerHash = buildPvViewerHash(params.clientIp, params.userAgent);
-  const viewCount = recordShareViewIfNotRecent(db, share.id, viewerHash);
+  const viewCount =
+    params.trackView === false
+      ? share.viewCount
+      : recordShareViewIfNotRecent(db, share.id, viewerHash);
   const meta = {
     ...toPublicShareMeta(share, likedByMe),
     viewCount,
