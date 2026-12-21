@@ -50,6 +50,7 @@ export const READ_ONLY_TOOLS = new Set([
   'load_skill',
   'read_skill_resource',
   'read_attachment',
+  'fetch_url',
 ]);
 
 /**

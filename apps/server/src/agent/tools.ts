@@ -22,6 +22,11 @@ import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillSe
 import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
 import { runSkillScript } from './skillScriptRunner.js';
 import type { VirtualWorkspace } from './virtualWorkspace.js';
+import {
+  extractedTextLength,
+  fetchUrlReadable,
+  formatFetchUrlOutput,
+} from './webFetch.js';
 
 export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
@@ -242,6 +247,26 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
     },
   },
   {
+    name: 'fetch_url',
+    description:
+      '只读抓取用户提供的公开网页（http/https），返回页面标题、描述、主题色、标题层级结构、主要配色与可见正文文本，用于参考目标网站的布局、文案与视觉风格；内网、本机与保留地址会被安全策略拒绝',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: '要查看的公开网页地址，例如 https://example.com/about',
+        },
+        maxChars: {
+          type: 'integer',
+          description: '可选，返回正文的最大字符数，默认 12000，范围 1000~24000',
+        },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'import_attachment',
     description:
       '将本会话用户上传的文本/代码附件直接导入到虚拟工作区指定路径（免逐字重写，省 Token），或为已上传图片生成引用真实 `/__snap_asset__/...` 地址的源码模块',
@@ -405,6 +430,7 @@ export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
   'load_skill',
   'read_skill_resource',
   'read_attachment',
+  'fetch_url',
   'ask_user_question',
   'submit_plan',
 ]);
@@ -1152,6 +1178,46 @@ export async function executeAgentTool(
           llmOutput: `Attachment: ${found.relativePath} (Lines ${clampedStart}-${clampedEnd} of ${totalLines}, ${found.sizeBytes} B)\n${body}`,
           durationMs: Date.now() - start,
         };
+      }
+
+      case 'fetch_url': {
+        const rawUrl = asString(args.url ?? args.href ?? args.link).trim();
+        if (!rawUrl) {
+          throw new Error('缺少必填参数 url');
+        }
+        try {
+          const fetched = await fetchUrlReadable(rawUrl, {
+            maxChars: args.maxChars ?? args.max_chars,
+            signal: ctx.signal,
+          });
+          const target = truncatePreview(fetched.displayTarget, 80);
+          let summary: string;
+          if (fetched.binary) {
+            summary = `抓取网页 ${target}（状态 ${fetched.status}，二进制内容无法读取）`;
+          } else if (!fetched.ok) {
+            summary = `抓取网页 ${target} 失败（状态 ${fetched.status}）`;
+          } else {
+            summary = `抓取网页 ${target}（状态 ${fetched.status}，提取 ${extractedTextLength(fetched)} 字）`;
+          }
+          return {
+            ok: fetched.ok,
+            toolName: call.name,
+            toolSource,
+            summary,
+            llmOutput: formatFetchUrlOutput(fetched),
+            durationMs: Date.now() - start,
+          };
+        } catch (fetchErr) {
+          const message = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+          return {
+            ok: false,
+            toolName: call.name,
+            toolSource,
+            summary: `抓取网页失败：${truncatePreview(message, 80)}`,
+            llmOutput: `fetch_url 抓取失败：${message}。如需参考该网站，可请用户提供页面截图或复制关键文案。`,
+            durationMs: Date.now() - start,
+          };
+        }
       }
 
       case 'import_attachment': {
