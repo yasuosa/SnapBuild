@@ -38,6 +38,7 @@ export const STAGE_WRAPUP_REMAINING_SEC = 45;
 export const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
 export const MAX_EXTERNAL_AGENT_TOOLS = 40;
 export const ARCHITECT_BRIEF_MAX_CHARS = 3500;
+export const VISION_BRIDGE_MAX_CHARS = 4000;
 export const STUCK_CONSULT_MAX_CHARS = 2400;
 export const STUCK_CONSULT_MAX_PER_RUN = 1;
 
@@ -997,4 +998,177 @@ export function formatConsultGuidanceMessage(
     '',
     '请严格采纳上述根因诊断与新修复策略，立刻通过 `patch_file` / `write_file` 完成修复并重新运行 `verify_build`，切勿重复此前已失败的修改方式。',
   ].join('\n');
+}
+
+/**
+ * 构造视觉组合桥接前置阶段（Vision Bridge）的独立多模态解析请求：
+ * 当下游规划/写码模型为纯文本模型时，先由具备视觉能力的模型逐张高保真解析图片，
+ * 并准确回写每张图片的文件名与 /__snap_asset__/... 虚拟路径供下游模型还原或直接引用。
+ */
+export function buildVisionBridgeRequest(params: {
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  userPrompt: string;
+  images: LLMAttachmentImage[];
+  imageAssets?: LLMSessionImageAsset[];
+}): {
+  systemPrompt: string;
+  messages: LLMGenerateRequest['messages'];
+} {
+  const feOpt = getFrontendStackOption(params.frontendStack);
+  const beOpt = getBackendStackOption(params.backendStack);
+
+  const systemPrompt = [
+    '你是 SnapBuild 多模态视觉组合管线中的【视觉设计解析专家】。',
+    '下游负责架构规划与代码编写的模型为纯文本模型，无法直接看到图片；你的唯一职责是结合用户需求，逐张高保真解析用户上传的全部图片，产出一份高密度、结构化的中文【多模态视觉解析报告】。',
+    '',
+    '## 目标应用技术栈',
+    `- 前端：${feOpt.label} (\`${params.frontendStack}\`)`,
+    `- 后端：${beOpt.label} (\`${params.backendStack}\`)`,
+    '',
+    '## 解析与输出规范（严格遵守）',
+    '1. 仅输出清晰的结构化中文视觉解析报告，总字数控制在 500~2800 字（绝不超过 3800 字）。',
+    '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（代码实现将由下游模型完成）。',
+    '3. 请逐张图片分节描述，每张图片标题必须准确标明**文件名**与对应的**虚拟路径 `assetUrl`（如 `/__snap_asset__/...`）**，并涵盖以下要点：',
+    '   - **图片角色与用途判定**：明确是「UI 设计参考稿 / 页面截图」「需直接嵌入页面的真实照片/头像/封面/插图素材」「报错截图」还是「流程图/草图」。',
+    '   - **布局与栅格结构**：顶部导航、侧边栏、主视觉区、多列卡片栅格、对齐方式、间距留白与视觉层次。',
+    '   - **配色与视觉规范**：背景色、主色、辅色、边框色、强调色（尽量给出精确 Hex 色值或清晰 Tailwind 色阶）、圆角、阴影与渐变效果。',
+    '   - **字体层次与关键文案**：逐字准确提取大标题、副标题、导航项、按钮文案、卡片指标数字、表头、表单标签或报错文本。',
+    '   - **组件明细与交互状态**：图标形态、图表类型与数据趋势、筛选器、弹窗/抽屉、高亮选中态、徽章与可点击入口。',
+    '   - **素材引用指引**：若该图需要在页面中以真实图片呈现，必须显式提示下游代码模型在对应区域直接使用 `<img src="<assetUrl>" />`，严禁手绘 SVG 或伪造外链替代。',
+  ].join('\n');
+
+  const assetById = new Map<string, LLMSessionImageAsset>();
+  for (const asset of params.imageAssets ?? []) {
+    assetById.set(asset.id, asset);
+  }
+
+  const sections: string[] = [
+    `【本次上传图片清单（共 ${params.images.length} 张，解析时请务必准确引用文件名与 assetUrl）】`,
+  ];
+  params.images.forEach((img, idx) => {
+    const matched = assetById.get(img.id);
+    const displayName = matched?.relativePath || img.relativePath || img.name;
+    const width = matched?.width ?? img.width;
+    const height = matched?.height ?? img.height;
+    const dims = width && height ? `, ${width}x${height}` : '';
+    const turnTag =
+      (matched ? matched.isCurrentTurn : img.isCurrentTurn !== false) ? '本轮上传' : '历史轮次上传';
+    const assetUrl = matched?.assetUrl || img.assetUrl || '';
+    const urlText = assetUrl ? ` -> assetUrl: \`${assetUrl}\`` : '';
+    sections.push(`${idx + 1}. ${displayName} [${img.mimeType}${dims}, ${turnTag}]${urlText}`);
+  });
+  sections.push('');
+
+  const includedIds = new Set(params.images.map((img) => img.id));
+  const extraAssets = (params.imageAssets ?? []).filter((asset) => !includedIds.has(asset.id));
+  if (extraAssets.length > 0) {
+    sections.push('【本会话其余历史图片素材（仅作路径关联参考）】');
+    for (const asset of extraAssets.slice(0, 12)) {
+      const dims = asset.width && asset.height ? `, ${asset.width}x${asset.height}` : '';
+      sections.push(`- ${asset.relativePath} [${asset.mimeType}${dims}] -> assetUrl: \`${asset.assetUrl}\``);
+    }
+    sections.push('');
+  }
+
+  sections.push(`【本轮用户需求】\n${params.userPrompt}`);
+  sections.push(
+    '',
+    '请结合用户需求逐张高保真解析上述图片，输出结构化中文视觉解析报告供下游纯文本模型构建应用。',
+  );
+
+  return {
+    systemPrompt,
+    messages: [
+      {
+        role: 'user',
+        content: sections.join('\n'),
+        images: params.images,
+      },
+    ],
+  };
+}
+
+function formatVisionReportBlock(
+  visionReport: string,
+  meta?: { providerName?: string; model?: string; imageCount?: number },
+): string {
+  const trimmed = visionReport.trim();
+  const bounded =
+    trimmed.length > VISION_BRIDGE_MAX_CHARS
+      ? `${trimmed.slice(0, VISION_BRIDGE_MAX_CHARS - 12).trimEnd()}\n...(已截断)`
+      : trimmed;
+  const modelLabel = [meta?.providerName, meta?.model].filter(Boolean).join(' / ');
+  const header = modelLabel
+    ? `【多模态视觉解析报告（由视觉组合模型 ${modelLabel} 生成）】`
+    : '【多模态视觉解析报告（由视觉组合模型生成）】';
+  const note =
+    typeof meta?.imageCount === 'number' && meta.imageCount > 0
+      ? `（已由视觉模型完成 ${meta.imageCount} 张上传图片的高保真解析；请结合下方设计细节与上方素材清单中的 \`/__snap_asset__/...\` 虚拟路径完成还原与引用。）`
+      : '（请结合下方视觉解析细节与素材清单中的 `/__snap_asset__/...` 虚拟路径完成还原与引用。）';
+  return [header, note, bounded].join('\n');
+}
+
+/**
+ * 将视觉组合模型产出的解析报告注入 Agent/Plan 初始消息中，
+ * 默认剥离下游纯文本目标的原始 images（保留 sessionImageAssets 文本目录以免丢失 /__snap_asset__/... URL）。
+ */
+export function injectVisionReportIntoAgentMessages(
+  messages: LLMAgentMessage[],
+  visionReport: string | undefined,
+  meta?: {
+    providerName?: string;
+    model?: string;
+    imageCount?: number;
+    stripImages?: boolean;
+  },
+): LLMAgentMessage[] {
+  const trimmed = visionReport?.trim();
+  if (!trimmed || messages.length === 0) {
+    return messages;
+  }
+
+  const reportBlock = formatVisionReportBlock(trimmed, meta);
+  const shouldStripImages = meta?.stripImages !== false;
+
+  const out: LLMAgentMessage[] = messages.map((msg) => {
+    if (shouldStripImages && msg.role === 'user' && msg.images && msg.images.length > 0) {
+      const { images: _dropped, ...rest } = msg;
+      return rest;
+    }
+    return msg;
+  });
+
+  for (let i = out.length - 1; i >= 0; i--) {
+    const msg = out[i];
+    if (msg.role === 'user') {
+      const marker = '【本轮用户需求】';
+      const idx = msg.content.lastIndexOf(marker);
+      const nextContent =
+        idx !== -1
+          ? `${msg.content.slice(0, idx)}${reportBlock}\n\n${msg.content.slice(idx)}`
+          : `${msg.content}\n\n${reportBlock}`;
+      out[i] = { ...msg, content: nextContent };
+      break;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 将视觉组合模型产出的解析报告追加到纯文本提示词（Fast 模式 / Thinker Brief）末尾，
+ * 保持用户原始需求位于开头，避免影响自动会话标题提取。
+ */
+export function appendVisionReportToPrompt(
+  prompt: string,
+  visionReport: string | undefined,
+  meta?: { providerName?: string; model?: string; imageCount?: number },
+): string {
+  const trimmed = visionReport?.trim();
+  if (!trimmed) {
+    return prompt;
+  }
+  const reportBlock = formatVisionReportBlock(trimmed, meta);
+  return prompt.trim() ? `${prompt}\n\n${reportBlock}` : reportBlock;
 }

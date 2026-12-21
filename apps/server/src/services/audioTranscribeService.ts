@@ -1,5 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { AudioTranscribeResponse } from '@snapbuild/shared';
+import type {
+  AudioTranscribeResponse,
+  TestProviderResponse,
+  TestSpeechServiceConfigRequest,
+} from '@snapbuild/shared';
 import { validateExternalUrl } from '../security/urlGuard.js';
 import { AppError } from '../utils/httpError.js';
 import {
@@ -7,10 +11,12 @@ import {
   MAX_AUDIO_FILE_SIZE_BYTES,
   modelRoutingService,
 } from './modelRoutingService.js';
+import { isLoopbackSpeechUrl, speechConfigService } from './speechConfigService.js';
 
 export const AUDIO_RATE_LIMIT_WINDOW_MS = 60_000;
 export const AUDIO_RATE_LIMIT_MAX_REQUESTS = 10;
 export const AUDIO_UPSTREAM_TIMEOUT_MS = 25_000;
+export const AUDIO_TEST_TIMEOUT_MS = 15_000;
 
 const RATE_LIMIT_PRUNE_INTERVAL_MS = 60_000;
 const RATE_LIMIT_PRUNE_SIZE_THRESHOLD = 500;
@@ -206,6 +212,59 @@ function normalizePromptParam(raw?: string): string | undefined {
   return trimmed || undefined;
 }
 
+function extractRuntimeDefaultLanguage(runtime: unknown): string | undefined {
+  if (!runtime || typeof runtime !== 'object') {
+    return undefined;
+  }
+  const raw = (runtime as { language?: unknown }).language;
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return undefined;
+  }
+  return LANGUAGE_CODE_RE.test(trimmed) ? trimmed : undefined;
+}
+
+let cachedSilentProbeWav: Uint8Array | null = null;
+
+/**
+ * 在内存中构造 16kHz 单声道 16-bit PCM 静音 .wav（44 字节 WAV 头 + 3200 字节静音样本 = 0.1 秒），
+ * 专用于连通性探测，不落盘任何临时文件。
+ */
+function getSilentProbeWavBytes(): Uint8Array {
+  if (cachedSilentProbeWav) {
+    return cachedSilentProbeWav;
+  }
+
+  const sampleRate = 16_000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const bytesPerSample = bitsPerSample / 8;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = 3_200; // 0.1 秒 * 16000Hz * 2 字节
+  const buffer = Buffer.alloc(44 + dataSize);
+
+  buffer.write('RIFF', 0, 'ascii');
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write('WAVE', 8, 'ascii');
+  buffer.write('fmt ', 12, 'ascii');
+  buffer.writeUInt32LE(16, 16); // PCM Subchunk1Size
+  buffer.writeUInt16LE(1, 20); // AudioFormat = 1 (PCM)
+  buffer.writeUInt16LE(numChannels, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(byteRate, 28);
+  buffer.writeUInt16LE(blockAlign, 32);
+  buffer.writeUInt16LE(bitsPerSample, 34);
+  buffer.write('data', 36, 'ascii');
+  buffer.writeUInt32LE(dataSize, 40);
+
+  cachedSilentProbeWav = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  return cachedSilentProbeWav;
+}
+
 function toBlobPart(data: ArrayBuffer | Uint8Array): ArrayBuffer {
   if (data instanceof ArrayBuffer) {
     return data;
@@ -322,7 +381,7 @@ function mapUpstreamHttpError(status: number, rawBody: string, apiKey: string): 
     return new AppError(
       502,
       'AUDIO_UPSTREAM_AUTH_FAILED',
-      `语音转写服务密钥无效或无访问权限，请检查模型配置中的 API Key${suffix}`,
+      `语音识别服务密钥无效或无访问权限，请检查语音服务配置中的 API Key${suffix}`,
     );
   }
   if (status === 404) {
@@ -500,6 +559,166 @@ class AudioTranscribeService {
   }
 
   /**
+   * 独立语音识别服务连通性探测：纯内存构造 0.1 秒静音 WAV 发送至上游 /audio/transcriptions，
+   * 仅测试凭证、路径与模型可用性（15 秒超时、禁用重定向，错误消息严格脱敏剥离密钥）。
+   */
+  async testSpeechConnection(
+    db: DatabaseSync,
+    draft?: TestSpeechServiceConfigRequest,
+    signal?: AbortSignal,
+  ): Promise<TestProviderResponse> {
+    const startedAt = Date.now();
+    const elapsed = () => Math.max(0, Date.now() - startedAt);
+
+    let resolved: { baseUrl: string; model: string; apiKey: string; providerName: string };
+    try {
+      resolved = speechConfigService.resolveDraftForTest(db, draft);
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : '语音识别配置参数无效',
+        latencyMs: elapsed(),
+      };
+    }
+
+    const baseUrl = resolved.baseUrl.trim();
+    const model = resolved.model.trim();
+    const apiKey = resolved.apiKey.trim();
+
+    if (!baseUrl) {
+      return {
+        ok: false,
+        message: '请先填写语音识别服务接口地址（Base URL）',
+        latencyMs: elapsed(),
+      };
+    }
+    if (!model) {
+      return {
+        ok: false,
+        message: '请先填写语音识别模型名称',
+        latencyMs: elapsed(),
+      };
+    }
+
+    let validatedEndpoint: string;
+    try {
+      const rawEndpoint = resolveTranscriptionEndpoint(baseUrl);
+      validatedEndpoint = await validateSpeechEndpoint(rawEndpoint, false);
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : '语音识别服务接口地址无效',
+        latencyMs: elapsed(),
+      };
+    }
+
+    if (!isLoopbackSpeechUrl(validatedEndpoint) && !apiKey) {
+      return {
+        ok: false,
+        message: '请先填写 API Key 再测试语音识别服务连接',
+        latencyMs: elapsed(),
+      };
+    }
+
+    const probeForm = new FormData();
+    const silentWav = getSilentProbeWavBytes();
+    probeForm.append('file', new Blob([toBlobPart(silentWav)], { type: 'audio/wav' }), 'probe.wav');
+    probeForm.append('model', model);
+    probeForm.append('response_format', 'json');
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain',
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(AUDIO_TEST_TIMEOUT_MS);
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal;
+
+    let response: Response;
+    try {
+      // 禁用自动重定向，防止误配或恶意端点通过 302/307 跳转绕过边界校验
+      response = await fetch(validatedEndpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        body: probeForm,
+        signal: combinedSignal,
+      });
+    } catch (err) {
+      if (timeoutSignal.aborted || (err instanceof Error && err.name === 'TimeoutError')) {
+        return {
+          ok: false,
+          message: '语音识别服务连接探测超时（15秒），请检查网络或接口地址',
+          latencyMs: elapsed(),
+        };
+      }
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          message: '语音识别服务连接探测已取消',
+          latencyMs: elapsed(),
+        };
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeDetail = sanitizeUpstreamErrorDetail(rawMsg, apiKey);
+      return {
+        ok: false,
+        message: safeDetail
+          ? `无法连接语音识别服务：${safeDetail}`
+          : '无法连接语音识别服务，请检查网络或接口地址配置',
+        latencyMs: elapsed(),
+      };
+    }
+
+    if (!response.ok) {
+      const errorText = await readResponseTextBounded(
+        response,
+        MAX_UPSTREAM_ERROR_BODY_BYTES,
+        false,
+      ).catch(() => '');
+      const mapped = mapUpstreamHttpError(response.status, errorText, apiKey);
+      return {
+        ok: false,
+        message: mapped.message,
+        latencyMs: elapsed(),
+      };
+    }
+
+    // 读取有限响应体防止连接泄漏，并识别反向代理误配返回 200 HTML 页面的假阳性
+    const rawBody = await readResponseTextBounded(
+      response,
+      MAX_UPSTREAM_ERROR_BODY_BYTES,
+      false,
+    ).catch(() => '');
+    const contentType = (response.headers.get('content-type') ?? '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const trimmedBody = rawBody.trim();
+    if (
+      contentType === 'text/html' ||
+      /^<!doctype\s+html/i.test(trimmedBody) ||
+      /^<html[\s>]/i.test(trimmedBody)
+    ) {
+      return {
+        ok: false,
+        message: '语音识别上游返回了非预期 HTML 页面，请检查接口地址配置是否正确',
+        latencyMs: elapsed(),
+      };
+    }
+
+    return {
+      ok: true,
+      message: `语音识别服务连接成功（模型：${model}）`,
+      latencyMs: elapsed(),
+    };
+  }
+
+  /**
    * 纯内存语音转写代理：严禁写磁盘临时文件，校验音频格式/体积与上游地址后直接通过 multipart 转发。
    */
   async transcribeAudio(
@@ -523,7 +742,9 @@ class AudioTranscribeService {
     }
 
     const audioFormat = resolveAudioFormat(input.mimeType, input.fileName);
-    const language = normalizeLanguageParam(input.language);
+    const explicitLanguageProvided =
+      typeof input.language === 'string' && input.language.trim().length > 0;
+    const requestedLanguage = normalizeLanguageParam(input.language);
     const prompt = normalizePromptParam(input.prompt);
 
     const runtime = modelRoutingService.resolveSpeechRuntime(db);
@@ -531,21 +752,32 @@ class AudioTranscribeService {
       throw new AppError(
         503,
         'SPEECH_NOT_CONFIGURED',
-        '当前站点尚未配置可用的服务端语音转写模型，请联系管理员或在模型设置中配置',
+        '当前站点尚未配置可用的服务端语音转写服务，请联系管理员在设置中配置',
       );
     }
 
     const rawEndpoint = resolveTranscriptionEndpoint(runtime.baseUrl);
     const validatedEndpoint = await validateSpeechEndpoint(rawEndpoint, runtime.isByok);
     const apiKey = (runtime.apiKey ?? '').trim();
+    if (!apiKey && !isLoopbackSpeechUrl(validatedEndpoint)) {
+      throw new AppError(
+        503,
+        'SPEECH_NOT_CONFIGURED',
+        '当前站点语音识别服务缺少 API Key，请联系管理员在语音服务设置中配置',
+      );
+    }
+
+    const effectiveLanguage = explicitLanguageProvided
+      ? requestedLanguage
+      : extractRuntimeDefaultLanguage(runtime);
 
     const upstreamForm = new FormData();
     const audioBlob = new Blob([toBlobPart(input.audioData)], { type: audioFormat.mimeType });
     upstreamForm.append('file', audioBlob, audioFormat.cleanFileName);
     upstreamForm.append('model', runtime.model.trim());
     upstreamForm.append('response_format', 'json');
-    if (language) {
-      upstreamForm.append('language', language);
+    if (effectiveLanguage) {
+      upstreamForm.append('language', effectiveLanguage);
     }
     if (prompt) {
       upstreamForm.append('prompt', prompt);
@@ -645,3 +877,11 @@ class AudioTranscribeService {
 }
 
 export const audioTranscribeService = new AudioTranscribeService();
+
+export async function testSpeechConnection(
+  db: DatabaseSync,
+  draft?: TestSpeechServiceConfigRequest,
+  signal?: AbortSignal,
+): Promise<TestProviderResponse> {
+  return audioTranscribeService.testSpeechConnection(db, draft, signal);
+}

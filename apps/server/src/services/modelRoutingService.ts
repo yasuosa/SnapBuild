@@ -12,9 +12,14 @@ import type {
 import { getDb } from '../db/index.js';
 import { getAppSetting, setAppSetting } from '../db/repositories.js';
 import type { LLMProviderPlugin } from '../llm/plugin.js';
-import { providerRegistry, type ResolvedProviderRuntime } from '../llm/registry.js';
+import {
+  providerRegistry,
+  resolveProviderSupportsVision,
+  type ResolvedProviderRuntime,
+} from '../llm/registry.js';
 import { AppError } from '../utils/httpError.js';
 import { hasActiveUserByok, resolveRuntimeProviderForOwner } from './byokService.js';
+import { speechConfigService } from './speechConfigService.js';
 
 export const MODEL_ROUTING_CONFIG_KEY = 'model_routing_config';
 export const MAX_AUDIO_DURATION_SEC = 60;
@@ -25,8 +30,10 @@ export const MAX_ROUTING_PROVIDER_ID_LEN = 80;
 export const DEFAULT_MODEL_ROUTING_CONFIG: ModelRoutingConfig = {
   enableDualAgent: true,
   enableStuckConsult: true,
+  enableVisionBridge: true,
   thinking: { providerId: null, model: null },
   execution: { providerId: null, model: null },
+  vision: { providerId: null, model: null },
   speech: { providerId: null, model: null },
 };
 
@@ -36,6 +43,7 @@ export interface ResolvedSpeechRuntime {
   model: string;
   baseUrl: string;
   apiKey: string;
+  language?: string;
   isByok: boolean;
 }
 
@@ -55,7 +63,7 @@ export interface ResolvedRoleTarget {
   summary: ResolvedModelTargetSummary;
 }
 
-const ROLE_SLOTS: readonly ModelRole[] = ['thinking', 'execution', 'speech'];
+const ROLE_SLOTS: readonly ModelRole[] = ['thinking', 'execution', 'vision', 'speech'];
 
 function cloneSlot(slot: ModelRoleSlotConfig): ModelRoleSlotConfig {
   return {
@@ -68,8 +76,10 @@ function cloneRoutingConfig(cfg: ModelRoutingConfig): ModelRoutingConfig {
   return {
     enableDualAgent: cfg.enableDualAgent,
     enableStuckConsult: cfg.enableStuckConsult,
+    enableVisionBridge: cfg.enableVisionBridge,
     thinking: cloneSlot(cfg.thinking),
     execution: cloneSlot(cfg.execution),
+    vision: cloneSlot(cfg.vision),
     speech: cloneSlot(cfg.speech),
   };
 }
@@ -102,8 +112,12 @@ function normalizeStoredConfig(raw: unknown): ModelRoutingConfig {
   if (typeof obj.enableStuckConsult === 'boolean') {
     base.enableStuckConsult = obj.enableStuckConsult;
   }
+  if (typeof obj.enableVisionBridge === 'boolean') {
+    base.enableVisionBridge = obj.enableVisionBridge;
+  }
   base.thinking = normalizeStoredSlot(obj.thinking);
   base.execution = normalizeStoredSlot(obj.execution);
+  base.vision = normalizeStoredSlot(obj.vision);
   base.speech = normalizeStoredSlot(obj.speech);
   return base;
 }
@@ -158,11 +172,13 @@ function buildTargetSummary(
   isFallback: boolean,
 ): ResolvedModelTargetSummary {
   const apiFormat = resolvePluginApiFormat(runtime.plugin);
+  const supportsVision = resolveProviderSupportsVision(runtime.plugin, runtime.config);
   return {
     providerId,
     providerName: runtime.plugin.meta.name,
     model,
     ...(apiFormat ? { apiFormat } : {}),
+    supportsVision,
     ...(isFallback ? { isFallback: true } : {}),
   };
 }
@@ -212,6 +228,16 @@ function validateAndNormalizePatchSlot(
         `语音转写槽位仅支持 OpenAI 兼容协议的模型提供方，当前「${plugin.meta.name}」不兼容 /audio/transcriptions 接口`,
       );
     }
+    if (role === 'vision') {
+      const runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
+      if (!resolveProviderSupportsVision(plugin, runtime.config)) {
+        throw new AppError(
+          400,
+          'INVALID_VISION_PROVIDER',
+          '视觉组合模型仅支持已勾选「支持多模态」的渠道，请先勾选或更换渠道',
+        );
+      }
+    }
   } else {
     // 槽位清空为回落默认时，避免残留原提供方的模型覆盖名导致跨协议错配
     model = null;
@@ -244,11 +270,17 @@ class ModelRoutingService {
     if (patch.enableStuckConsult !== undefined) {
       next.enableStuckConsult = Boolean(patch.enableStuckConsult);
     }
+    if (patch.enableVisionBridge !== undefined) {
+      next.enableVisionBridge = Boolean(patch.enableVisionBridge);
+    }
     if (patch.thinking !== undefined) {
       next.thinking = validateAndNormalizePatchSlot('thinking', patch.thinking);
     }
     if (patch.execution !== undefined) {
       next.execution = validateAndNormalizePatchSlot('execution', patch.execution);
+    }
+    if (patch.vision !== undefined) {
+      next.vision = validateAndNormalizePatchSlot('vision', patch.vision);
     }
     if (patch.speech !== undefined) {
       next.speech = validateAndNormalizePatchSlot('speech', patch.speech);
@@ -279,6 +311,20 @@ class ModelRoutingService {
   }
 
   resolveSpeechRuntime(db: DatabaseSync = getDb()): ResolvedSpeechRuntime | null {
+    // 优先读取独立语音识别服务配置，未启用或未配置时平滑兼容旧版 routing.speech 槽位
+    const dedicatedSpeech = speechConfigService.getRuntime(db);
+    if (dedicatedSpeech) {
+      return {
+        providerId: dedicatedSpeech.providerId,
+        providerName: dedicatedSpeech.providerName,
+        model: dedicatedSpeech.model,
+        baseUrl: dedicatedSpeech.baseUrl,
+        apiKey: dedicatedSpeech.apiKey,
+        ...(dedicatedSpeech.language ? { language: dedicatedSpeech.language } : {}),
+        isByok: dedicatedSpeech.isByok,
+      };
+    }
+
     const routing = this.getConfig(db);
     const speechProviderId = routing.speech.providerId?.trim() || null;
     if (!speechProviderId) {
@@ -383,6 +429,28 @@ class ModelRoutingService {
     }
   }
 
+  private resolvePlatformVisionSummary(db: DatabaseSync): ResolvedModelTargetSummary | null {
+    try {
+      const routing = this.getConfig(db);
+      const providerId = routing.vision.providerId?.trim() || null;
+      if (!providerId || providerId === 'demo') {
+        return null;
+      }
+      const plugin = providerRegistry.getPlugin(providerId);
+      if (!plugin) {
+        return null;
+      }
+      const runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
+      if (!runtime.isConfigured || !resolveProviderSupportsVision(runtime.plugin, runtime.config)) {
+        return null;
+      }
+      const model = routing.vision.model?.trim() || runtime.model;
+      return buildTargetSummary(providerId, runtime, model, false);
+    } catch {
+      return null;
+    }
+  }
+
   getModelRoutingResponse(db: DatabaseSync, isAdmin: boolean): ModelRoutingResponse {
     const routing = this.getConfig(db);
     const speechCapabilities = this.resolveSpeechCapabilities(db);
@@ -408,10 +476,90 @@ class ModelRoutingService {
       resolved: {
         thinking: this.resolvePlatformRoleSummary(db, 'thinking'),
         execution: this.resolvePlatformRoleSummary(db, 'execution'),
+        vision: this.resolvePlatformVisionSummary(db),
         speech: speechSummary,
       },
       speechCapabilities,
       canEditGlobal: isAdmin,
+    };
+  }
+
+  /**
+   * 解析视觉组合（Vision Bridge）模型运行时配置：
+   * - 仅返回已配置且已勾选多模态（supportsVision === true）的渠道，否则返回 null；
+   * - BYOK 严格隔离：用户启用个人 BYOK 时仅按 overrideProviderId 在用户个人已配置的 BYOK 渠道中解析，绝不混用平台密钥；
+   * - 平台托管模式：按 overrideProviderId -> routing.vision.providerId 解析。
+   */
+  resolveVisionTarget(
+    db: DatabaseSync,
+    ownerId: string,
+    options: { overrideProviderId?: string | null; overrideModel?: string | null } = {},
+  ): ResolvedRoleTarget | null {
+    const overrideProviderId = options.overrideProviderId?.trim() || null;
+    const overrideModel = options.overrideModel?.trim() || null;
+
+    if (hasActiveUserByok(db, ownerId)) {
+      if (!overrideProviderId || overrideProviderId === 'demo') {
+        return null;
+      }
+      const resolved = resolveRuntimeProviderForOwner(db, ownerId, overrideProviderId);
+      // 严禁在 BYOK 模式下回落到未指定的其他渠道或平台密钥
+      if (
+        !resolved.isByok ||
+        resolved.providerId !== overrideProviderId ||
+        !resolved.runtime.isConfigured
+      ) {
+        return null;
+      }
+      if (!resolveProviderSupportsVision(resolved.runtime.plugin, resolved.runtime.config)) {
+        return null;
+      }
+      const model = overrideModel || resolved.runtime.model;
+      return {
+        providerId: resolved.providerId,
+        model,
+        runtime: resolved.runtime,
+        isByok: true,
+        isFallback: false,
+        summary: buildTargetSummary(resolved.providerId, resolved.runtime, model, false),
+      };
+    }
+
+    const routing = this.getConfig(db);
+    const targetProviderId = overrideProviderId || routing.vision.providerId?.trim() || null;
+    if (!targetProviderId || targetProviderId === 'demo') {
+      return null;
+    }
+
+    const plugin = providerRegistry.getPlugin(targetProviderId);
+    if (!plugin) {
+      return null;
+    }
+
+    let runtime: ResolvedProviderRuntime;
+    try {
+      runtime = providerRegistry.getResolvedRuntimeConfig(targetProviderId);
+    } catch {
+      return null;
+    }
+
+    if (!runtime.isConfigured || !resolveProviderSupportsVision(runtime.plugin, runtime.config)) {
+      return null;
+    }
+
+    const slotScopedModel =
+      routing.vision.providerId && routing.vision.providerId === targetProviderId
+        ? routing.vision.model?.trim() || null
+        : null;
+    const model = overrideModel || slotScopedModel || runtime.model;
+
+    return {
+      providerId: targetProviderId,
+      model,
+      runtime,
+      isByok: false,
+      isFallback: false,
+      summary: buildTargetSummary(targetProviderId, runtime, model, false),
     };
   }
 

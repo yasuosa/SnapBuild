@@ -136,7 +136,10 @@ const generateRequestSchema = z
         thinkingModel: z.string().trim().max(160).nullable().optional(),
         executionProviderId: z.string().trim().max(80).nullable().optional(),
         executionModel: z.string().trim().max(160).nullable().optional(),
+        visionProviderId: z.string().trim().max(80).nullable().optional(),
+        visionModel: z.string().trim().max(160).nullable().optional(),
         enableDualAgent: z.boolean().optional(),
+        enableVisionBridge: z.boolean().optional(),
       })
       .optional(),
     errorContext: z

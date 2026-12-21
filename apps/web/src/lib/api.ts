@@ -73,6 +73,7 @@ import type {
   SkillItem,
   SkillListResponse,
   SkillRescanResponse,
+  SpeechServiceConfigResponse,
   StacksResponse,
   SubmitApprovalRequest,
   SubmitApprovalResponse,
@@ -80,6 +81,7 @@ import type {
   SubmitQuestionAnswerResponse,
   TestCustomProviderRequest,
   TestProviderResponse,
+  TestSpeechServiceConfigRequest,
   ToggleShareLikeResponse,
   UpdateInstalledPluginRequest,
   UpdateMcpServerRequest,
@@ -90,6 +92,7 @@ import type {
   UpdateSessionResponse,
   UpdateShareRequest,
   UpdateSkillRequest,
+  UpdateSpeechServiceConfigRequest,
   UpdateUserByokRequest,
   UploadAttachmentsResponse,
   UploadCodePluginRequest,
@@ -783,6 +786,27 @@ export const api = {
 
   getAudioCapabilities(): Promise<AudioTranscriptionCapabilities> {
     return requestJson<AudioTranscriptionCapabilities>('/api/audio/capabilities');
+  },
+
+  // v0.11.0: 独立语音识别服务配置（ASR / STT）
+  getSpeechConfig(): Promise<SpeechServiceConfigResponse> {
+    return requestJson<SpeechServiceConfigResponse>('/api/audio/config');
+  },
+
+  updateSpeechConfig(
+    payload: UpdateSpeechServiceConfigRequest,
+  ): Promise<SpeechServiceConfigResponse> {
+    return requestJson<SpeechServiceConfigResponse>('/api/audio/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testSpeechConfig(payload?: TestSpeechServiceConfigRequest): Promise<TestProviderResponse> {
+    return requestJson<TestProviderResponse>('/api/audio/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
   },
 
   async transcribeAudio(

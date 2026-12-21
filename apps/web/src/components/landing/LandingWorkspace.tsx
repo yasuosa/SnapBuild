@@ -534,6 +534,44 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   onRemoveFolder={(folder) => void removeDraftFolder(folder)}
                   onClearNotice={clearDraftNotice}
                 />
+                {draftAttachments.some((item) => item.kind === 'image') &&
+                  !quota?.isByokActive &&
+                  (agentMode === 'plan'
+                    ? !draftRouting.thinking.supportsVision
+                    : agentMode === 'fast'
+                      ? !draftRouting.execution.supportsVision
+                      : !draftRouting.execution.supportsVision ||
+                        (draftRouting.dualAgentEnabled &&
+                          draftRouting.isDualDistinct &&
+                          !draftRouting.thinking.supportsVision)) && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                        {draftRouting.enableVisionBridge && draftRouting.vision ? (
+                          <span className="truncate">
+                            当前为纯文本模型 · 将自动组合视觉模型（
+                            <span className="font-mono text-[var(--text-primary)]">
+                              {draftRouting.vision.model || draftRouting.vision.providerName}
+                            </span>
+                            ）解析图片
+                          </span>
+                        ) : (
+                          <span className="truncate">
+                            当前模型不支持多模态，图片将按文件名参考
+                          </span>
+                        )}
+                      </span>
+                      {!(draftRouting.enableVisionBridge && draftRouting.vision) && (
+                        <button
+                          type="button"
+                          onClick={() => setSettingsOpen(true)}
+                          className="shrink-0 whitespace-nowrap font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                        >
+                          去组合视觉模型
+                        </button>
+                      )}
+                    </div>
+                  )}
               </div>
             )}
 

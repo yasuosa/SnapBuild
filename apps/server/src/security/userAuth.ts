@@ -319,6 +319,8 @@ function isGlobalAdminConfigRoute(normalizedPath: string): boolean {
   return (
     normalizedPath === '/api/settings' ||
     normalizedPath.startsWith('/api/settings/') ||
+    normalizedPath === '/api/audio/config' ||
+    normalizedPath === '/api/audio/test' ||
     normalizedPath === '/api/mcp' ||
     normalizedPath.startsWith('/api/mcp/') ||
     normalizedPath === '/api/skills' ||

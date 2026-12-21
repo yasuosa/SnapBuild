@@ -38,6 +38,8 @@ export interface ProviderSettingsItem {
   meta: ProviderPluginMeta;
   isActive: boolean;
   isConfigured: boolean;
+  /** 该渠道当前是否声明支持多模态（视觉图片理解） */
+  supportsVision?: boolean;
   config: Record<string, string | number | boolean>;
   maskedSecrets: Record<string, string>;
   updatedAt: number | null;
@@ -68,8 +70,8 @@ export interface UpdateUserByokRequest {
   usePersonalKey?: boolean;
 }
 
-export type ModelRole = 'thinking' | 'execution' | 'speech';
-export type ModelExecutionPhase = 'thinking' | 'execution' | 'consult';
+export type ModelRole = 'thinking' | 'execution' | 'vision' | 'speech';
+export type ModelExecutionPhase = 'vision' | 'thinking' | 'execution' | 'consult';
 
 export interface ModelRoleSlotConfig {
   /** 指向已配置的 providerId；为空或 null 表示回落到默认激活模型 */
@@ -83,11 +85,15 @@ export interface ModelRoutingConfig {
   enableDualAgent: boolean;
   /** 连续同类报错卡壳时，是否触发 1 次思考模型纯文本架构会诊 */
   enableStuckConsult: boolean;
+  /** 当前模型不支持多模态且附带图片时，是否自动组合视觉模型先解析图片 */
+  enableVisionBridge: boolean;
   /** 思考/规划模型槽位 */
   thinking: ModelRoleSlotConfig;
   /** 执行/写码模型槽位 */
   execution: ModelRoleSlotConfig;
-  /** 语音转写模型槽位（需兼容 OpenAI /audio/transcriptions） */
+  /** 视觉/多模态组合模型槽位（用于为不支持多模态的纯文本模型提供看图解析） */
+  vision: ModelRoleSlotConfig;
+  /** 旧版兼容：指向对话渠道的语音槽位（新版本推荐使用独立语音识别配置 speech_service_config） */
   speech: ModelRoleSlotConfig;
 }
 
@@ -96,13 +102,16 @@ export interface ResolvedModelTargetSummary {
   providerName: string;
   model: string;
   apiFormat?: ProviderApiFormat;
+  supportsVision?: boolean;
   isFallback?: boolean;
 }
 
 export interface RunModelRoutingSummary {
   dualAgentEnabled: boolean;
+  visionBridgeEnabled?: boolean;
   thinking?: ResolvedModelTargetSummary;
   execution: ResolvedModelTargetSummary;
+  vision?: ResolvedModelTargetSummary;
 }
 
 export interface SessionModelRoutingOverride {
@@ -110,7 +119,43 @@ export interface SessionModelRoutingOverride {
   thinkingModel?: string | null;
   executionProviderId?: string | null;
   executionModel?: string | null;
+  visionProviderId?: string | null;
+  visionModel?: string | null;
   enableDualAgent?: boolean;
+  enableVisionBridge?: boolean;
+}
+
+export type SpeechServicePreset = 'siliconflow' | 'openai' | 'groq' | 'custom';
+
+export interface SpeechServiceConfigView {
+  enabled: boolean;
+  preset: SpeechServicePreset;
+  providerName: string;
+  baseUrl: string;
+  model: string;
+  language: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  isConfigured: boolean;
+  updatedAt: number | null;
+}
+
+export interface UpdateSpeechServiceConfigRequest {
+  enabled?: boolean;
+  preset?: SpeechServicePreset;
+  providerName?: string;
+  baseUrl?: string;
+  model?: string;
+  language?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface TestSpeechServiceConfigRequest {
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
 }
 
 export interface AudioTranscriptionCapabilities {

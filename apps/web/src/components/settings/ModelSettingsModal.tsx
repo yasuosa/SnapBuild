@@ -35,6 +35,7 @@ import { useAuthStore } from '../../stores/useAuthStore';
 import { toast } from '../../stores/useToastStore';
 import {
   DRAFT_ROUTING_KEY,
+  isProviderVisionCapable,
   resolveEffectivePlatformRouting,
   sanitizeSessionRoutingOverride,
   useWorkspaceStore,
@@ -899,7 +900,7 @@ export function ModelSettingsModal() {
       ? selectedGlobalProvider.config.model
       : null;
 
-  // ========== 本会话模型分工（思考 / 执行）状态解析 ==========
+  // ========== 本会话模型分工（思考 / 执行 / 视觉组合）状态解析 ==========
   const routingKey = currentSession?.id ?? DRAFT_ROUTING_KEY;
   const sessionOverride = sanitizeSessionRoutingOverride(sessionRoutingOverrides[routingKey]);
   const isPersonalByokActive = Boolean(
@@ -908,6 +909,9 @@ export function ModelSettingsModal() {
 
   const readyPlatformProviders = providers.filter(
     (p) => !p.meta.requiresApiKey || p.isConfigured,
+  );
+  const readyVisionPlatformProviders = readyPlatformProviders.filter((p) =>
+    isProviderVisionCapable(p),
   );
   const configuredByokProviders = byokProviderList.filter((p) => p.isConfigured);
 
@@ -942,10 +946,15 @@ export function ModelSettingsModal() {
 
   const platformThinkingDefaultLabel = `${platformDefaultRouting.thinking.providerName}${
     platformDefaultRouting.thinking.model ? ` · ${platformDefaultRouting.thinking.model}` : ''
-  }`;
+  } ${platformDefaultRouting.thinking.supportsVision ? '[多模态]' : '[纯文本]'}`;
   const platformExecutionDefaultLabel = `${platformDefaultRouting.execution.providerName}${
     platformDefaultRouting.execution.model ? ` · ${platformDefaultRouting.execution.model}` : ''
-  }`;
+  } ${platformDefaultRouting.execution.supportsVision ? '[多模态]' : '[纯文本]'}`;
+  const platformVisionDefaultLabel = platformDefaultRouting.vision
+    ? `${platformDefaultRouting.vision.providerName}${
+        platformDefaultRouting.vision.model ? ` · ${platformDefaultRouting.vision.model}` : ''
+      }`
+    : null;
 
   const selectableRoleProviders: Array<{ id: string; label: string }> = isPersonalByokActive
     ? configuredByokProviders.map((item) => {
@@ -963,9 +972,32 @@ export function ModelSettingsModal() {
           typeof item.config.model === 'string' && item.config.model.trim()
             ? item.config.model.trim()
             : '';
+        const visionTag = isProviderVisionCapable(item) ? '[多模态]' : '[纯文本]';
         return {
           id: item.meta.id,
-          label: model ? `${item.meta.name} · ${model}` : item.meta.name,
+          label: `${model ? `${item.meta.name} · ${model}` : item.meta.name} ${visionTag}`,
+        };
+      });
+
+  const selectableVisionProviders: Array<{ id: string; label: string }> = isPersonalByokActive
+    ? configuredByokProviders.map((item) => {
+        const model =
+          typeof item.config.model === 'string' && item.config.model.trim()
+            ? item.config.model.trim()
+            : '';
+        return {
+          id: item.providerId,
+          label: model ? `${item.name} · ${model}` : item.name,
+        };
+      })
+    : readyVisionPlatformProviders.map((item) => {
+        const model =
+          typeof item.config.model === 'string' && item.config.model.trim()
+            ? item.config.model.trim()
+            : '';
+        return {
+          id: item.meta.id,
+          label: `${model ? `${item.meta.name} · ${model}` : item.meta.name} [多模态]`,
         };
       });
 
@@ -979,6 +1011,11 @@ export function ModelSettingsModal() {
     selectableRoleProviders.some((p) => p.id === sessionOverride.executionProviderId)
       ? sessionOverride.executionProviderId
       : '';
+  const visionSelectValue =
+    sessionOverride?.visionProviderId &&
+    selectableVisionProviders.some((p) => p.id === sessionOverride.visionProviderId)
+      ? sessionOverride.visionProviderId
+      : '';
 
   const effectiveDualAgentEnabled =
     sessionOverride?.enableDualAgent !== undefined
@@ -987,10 +1024,43 @@ export function ModelSettingsModal() {
         ? false
         : Boolean(modelRouting?.enableDualAgent);
 
+  const effectiveVisionBridgeEnabled =
+    sessionOverride?.enableVisionBridge !== undefined
+      ? sessionOverride.enableVisionBridge
+      : isPersonalByokActive
+        ? Boolean(visionSelectValue)
+        : effectivePlatformRouting.enableVisionBridge;
+
+  const hasPureTextRoleSelected =
+    !isPersonalByokActive &&
+    (!effectivePlatformRouting.thinking.supportsVision ||
+      !effectivePlatformRouting.execution.supportsVision);
+
+  const effectiveVisionReadyTarget =
+    !isPersonalByokActive &&
+    effectivePlatformRouting.vision &&
+    effectivePlatformRouting.vision.ready &&
+    effectivePlatformRouting.vision.supportsVision
+      ? effectivePlatformRouting.vision
+      : null;
+
   const hasMismatchOverrideInCurrentMode = Boolean(
     (sessionOverride?.thinkingProviderId && !thinkingSelectValue) ||
-      (sessionOverride?.executionProviderId && !executionSelectValue),
+      (sessionOverride?.executionProviderId && !executionSelectValue) ||
+      (sessionOverride?.visionProviderId && !visionSelectValue),
   );
+
+  const renderVisionBadge = (supportsVision: boolean, labelMulti = '多模态') =>
+    supportsVision ? (
+      <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:border-indigo-400/30 dark:bg-indigo-400/15 dark:text-indigo-300">
+        <Eye className="h-2.5 w-2.5" />
+        <span>{labelMulti}</span>
+      </span>
+    ) : (
+      <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+        纯文本
+      </span>
+    );
 
   const handleResetSessionRouting = () => {
     clearSessionRoutingOverride(routingKey);
@@ -1102,8 +1172,8 @@ export function ModelSettingsModal() {
           </div>
         )}
 
-        {/* ==================== 本会话模型分工（思考 / 执行）分区 ==================== */}
-        <div className="shrink-0 max-h-[42dvh] overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-2.5 sm:max-h-none sm:overflow-visible sm:px-5">
+        {/* ==================== 本会话模型分工（思考 / 执行 / 视觉组合）分区 ==================== */}
+        <div className="shrink-0 max-h-[45dvh] overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-2.5 sm:px-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
@@ -1112,7 +1182,7 @@ export function ModelSettingsModal() {
             >
               <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
               <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                本会话模型分工（思考 / 执行）
+                本会话模型分工（思考 / 执行 / 视觉）
               </span>
               <span className="hidden sm:inline shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                 {currentSession ? '当前会话生效' : '新建会话草稿'}
@@ -1144,7 +1214,7 @@ export function ModelSettingsModal() {
                 <button
                   type="button"
                   onClick={openAdminModels}
-                  title="将在新标签打开管理后台修改全站默认思考/执行/语音模型分工"
+                  title="将在新标签打开管理后台修改全站默认思考/执行/视觉组合模型分工"
                   className="inline-flex h-6.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)]/70 px-2 text-[11px] font-medium text-[var(--accent-focus)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
                 >
                   <span>前往后台修改全站默认分工</span>
@@ -1161,31 +1231,49 @@ export function ModelSettingsModal() {
                   <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>
                     已开启个人 BYOK：个人密钥与平台密钥严格隔离，此处仅从你已配置的个人 BYOK 渠道（
-                    {configuredByokProviders.length} 个）中选择思考与执行分工。
+                    {configuredByokProviders.length} 个）中选择模型分工。
                   </span>
                 </div>
               )}
 
               {hasMismatchOverrideInCurrentMode && (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--status-warning)]">
-                  <span>当前会话曾指定其他密钥池的模型渠道，已自动回退默认，可重新选择或一键恢复。</span>
+                  <span>当前会话曾指定其他密钥池或已不可用的模型渠道，已自动回退默认，可重新选择或一键恢复。</span>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {/* 思考 / 规划模型 */}
+              {/* 纯文本模型引导组合多模态视觉模型提示 */}
+              {hasPureTextRoleSelected && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-indigo-500/25 bg-indigo-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-[var(--text-secondary)] dark:border-indigo-400/25 dark:bg-indigo-400/12">
+                  <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                  <span>
+                    {effectiveVisionReadyTarget && effectiveVisionBridgeEnabled
+                      ? `当前已选纯文本模型，上传图片时将自动组合视觉模型（${effectiveVisionReadyTarget.model || effectiveVisionReadyTarget.providerName}）解析图片。`
+                      : effectiveVisionReadyTarget && !effectiveVisionBridgeEnabled
+                        ? '当前已选纯文本模型，开启下方「纯文本模型自动组合视觉模型」开关即可由视觉模型自动看图。'
+                        : '当前已选纯文本模型，可在此组合一个多模态模型负责看图。'}
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {/* 1. 思考 / 规划模型 */}
                 <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
                   <div className="flex items-center justify-between gap-1.5">
                     <label
                       htmlFor="session-routing-thinking"
-                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
                     >
-                      <Brain className="h-3 w-3 text-[var(--accent-focus)]" />
-                      <span>思考 / 规划模型</span>
+                      <Brain className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+                      <span className="truncate">思考 / 规划</span>
                     </label>
-                    <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                      规划与架构简报
-                    </span>
+                    {!isPersonalByokActive ? (
+                      renderVisionBadge(effectivePlatformRouting.thinking.supportsVision)
+                    ) : (
+                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        架构简报
+                      </span>
+                    )}
                   </div>
                   <select
                     id="session-routing-thinking"
@@ -1220,24 +1308,28 @@ export function ModelSettingsModal() {
                         thinkingModel: e.target.value,
                       })
                     }
-                    placeholder="可选：覆盖思考模型名（如 deepseek-reasoner）"
+                    placeholder="可选：覆盖思考模型名"
                     className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
                   />
                 </div>
 
-                {/* 执行 / 写码模型 */}
+                {/* 2. 执行 / 写码模型 */}
                 <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
                   <div className="flex items-center justify-between gap-1.5">
                     <label
                       htmlFor="session-routing-execution"
-                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
                     >
-                      <Code2 className="h-3 w-3 text-[var(--status-success)]" />
-                      <span>执行 / 写码模型</span>
+                      <Code2 className="h-3 w-3 shrink-0 text-[var(--status-success)]" />
+                      <span className="truncate">执行 / 写码</span>
                     </label>
-                    <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                      代码编写与自愈
-                    </span>
+                    {!isPersonalByokActive ? (
+                      renderVisionBadge(effectivePlatformRouting.execution.supportsVision)
+                    ) : (
+                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        代码与自愈
+                      </span>
+                    )}
                   </div>
                   <select
                     id="session-routing-execution"
@@ -1272,55 +1364,155 @@ export function ModelSettingsModal() {
                         executionModel: e.target.value,
                       })
                     }
-                    placeholder="可选：覆盖执行模型名（如 claude-sonnet-4）"
+                    placeholder="可选：覆盖执行模型名"
+                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  />
+                </div>
+
+                {/* 3. 视觉 / 多模态组合模型 */}
+                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label
+                      htmlFor="session-routing-vision"
+                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Eye className="h-3 w-3 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                      <span className="truncate">视觉组合</span>
+                    </label>
+                    <span className="shrink-0 whitespace-nowrap rounded border border-indigo-500/25 bg-indigo-500/10 px-1 py-0.5 text-[9.5px] font-medium text-indigo-600 dark:border-indigo-400/25 dark:bg-indigo-400/15 dark:text-indigo-300">
+                      多模态看图
+                    </span>
+                  </div>
+                  <select
+                    id="session-routing-vision"
+                    value={visionSelectValue}
+                    disabled={
+                      (isPersonalByokActive && configuredByokProviders.length === 0) ||
+                      (!isPersonalByokActive && selectableVisionProviders.length === 0)
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        visionProviderId: val || null,
+                        visionModel: null,
+                        ...(val ? { enableVisionBridge: true } : {}),
+                      });
+                    }}
+                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? '不额外组合视觉模型'
+                        : platformVisionDefaultLabel
+                          ? `跟随平台默认（${platformVisionDefaultLabel}）`
+                          : '暂不组合视觉模型'}
+                    </option>
+                    {selectableVisionProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={sessionOverride?.visionModel ?? ''}
+                    disabled={
+                      (isPersonalByokActive && !visionSelectValue) ||
+                      (!isPersonalByokActive && !visionSelectValue && !platformVisionDefaultLabel)
+                    }
+                    onChange={(e) =>
+                      setSessionRoutingOverride(routingKey, {
+                        visionModel: e.target.value,
+                      })
+                    }
+                    placeholder="可选：覆盖视觉模型名"
                     className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
                   />
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
-                <div className="flex min-w-0 items-center gap-2">
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={effectiveDualAgentEnabled}
-                    aria-label="构建双阶段接力"
-                    onClick={() =>
-                      setSessionRoutingOverride(routingKey, {
-                        enableDualAgent: !effectiveDualAgentEnabled,
-                      })
-                    }
-                    className={cn(
-                      'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
-                      effectiveDualAgentEnabled
-                        ? 'bg-[var(--accent-focus)]'
-                        : 'bg-[var(--border-strong)]',
-                    )}
-                  >
-                    <span
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {/* 开关 1：构建双阶段接力 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={effectiveDualAgentEnabled}
+                      aria-label="构建双阶段接力"
+                      onClick={() =>
+                        setSessionRoutingOverride(routingKey, {
+                          enableDualAgent: !effectiveDualAgentEnabled,
+                        })
+                      }
                       className={cn(
-                        'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
-                        effectiveDualAgentEnabled && 'translate-x-3.5',
+                        'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
+                        effectiveDualAgentEnabled
+                          ? 'bg-[var(--accent-focus)]'
+                          : 'bg-[var(--border-strong)]',
                       )}
-                    />
-                  </button>
-                  <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
-                    构建双阶段接力
-                  </span>
-                  <span className="hidden md:inline truncate text-[11px] text-[var(--text-muted)]">
-                    思考与执行模型不同时，构建前先由思考模型出架构简报
-                  </span>
+                    >
+                      <span
+                        className={cn(
+                          'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                          effectiveDualAgentEnabled && 'translate-x-3.5',
+                        )}
+                      />
+                    </button>
+                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                      构建双阶段接力
+                    </span>
+                  </div>
+
+                  {!isPersonalByokActive && effectivePlatformRouting.isDualDistinct && (
+                    <span className="truncate font-mono text-[10px] text-[var(--accent-focus)]">
+                      {effectivePlatformRouting.thinking.model ||
+                        effectivePlatformRouting.thinking.providerName}{' '}
+                      →{' '}
+                      {effectivePlatformRouting.execution.model ||
+                        effectivePlatformRouting.execution.providerName}
+                    </span>
+                  )}
                 </div>
 
-                {!isPersonalByokActive && effectivePlatformRouting.isDualDistinct && (
-                  <span className="truncate font-mono text-[10.5px] text-[var(--accent-focus)]">
-                    {effectivePlatformRouting.thinking.model ||
-                      effectivePlatformRouting.thinking.providerName}{' '}
-                    →{' '}
-                    {effectivePlatformRouting.execution.model ||
-                      effectivePlatformRouting.execution.providerName}
-                  </span>
-                )}
+                {/* 开关 2：纯文本模型自动组合视觉模型 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={effectiveVisionBridgeEnabled}
+                      aria-label="纯文本模型自动组合视觉模型"
+                      onClick={() =>
+                        setSessionRoutingOverride(routingKey, {
+                          enableVisionBridge: !effectiveVisionBridgeEnabled,
+                        })
+                      }
+                      className={cn(
+                        'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
+                        effectiveVisionBridgeEnabled
+                          ? 'bg-indigo-500 dark:bg-indigo-400'
+                          : 'bg-[var(--border-strong)]',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                          effectiveVisionBridgeEnabled && 'translate-x-3.5',
+                        )}
+                      />
+                    </button>
+                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                      纯文本模型自动组合视觉模型
+                    </span>
+                  </div>
+
+                  {effectiveVisionReadyTarget && effectiveVisionBridgeEnabled && (
+                    <span className="truncate font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+                      {effectiveVisionReadyTarget.model || effectiveVisionReadyTarget.providerName}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1586,7 +1778,8 @@ export function ModelSettingsModal() {
                           />
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {renderVisionBadge(isProviderVisionCapable(item))}
                         <span
                           className={cn(
                             'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]',
@@ -1631,6 +1824,7 @@ export function ModelSettingsModal() {
                         <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
                           {selectedGlobalProvider.meta.id}
                         </span>
+                        {renderVisionBadge(isProviderVisionCapable(selectedGlobalProvider))}
                         {selectedGlobalProvider.meta.id === activeProviderId && (
                           <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
                             当前托管激活
@@ -1682,7 +1876,11 @@ export function ModelSettingsModal() {
 
                         <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                           <span className="text-[var(--text-muted)]">能力支持</span>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            {renderVisionBadge(
+                              isProviderVisionCapable(selectedGlobalProvider),
+                              '多模态看图',
+                            )}
                             {selectedGlobalProvider.meta.supportsStreaming && (
                               <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
                                 流式输出

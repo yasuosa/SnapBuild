@@ -68,6 +68,27 @@ function getProtocolDelegatePlugin(apiFormat: ProviderApiFormat): LLMProviderPlu
   return openaiCompatiblePlugin;
 }
 
+const SUPPORTS_VISION_CONFIG_FIELD: ProviderConfigField = {
+  key: 'supportsVision',
+  label: '支持多模态（视觉看图）',
+  type: 'boolean',
+  defaultValue: true,
+  description: '勾选表示可直接读取上传图片；取消勾选后上传图片时将跳过直传，并可自动交由视觉组合模型解析',
+};
+
+export function resolveProviderSupportsVision(
+  plugin: LLMProviderPlugin,
+  config: Record<string, string | number | boolean>,
+): boolean {
+  if (plugin.meta.id === 'demo') {
+    return false;
+  }
+  if (typeof config.supportsVision === 'boolean') {
+    return config.supportsVision;
+  }
+  return true;
+}
+
 function getCustomProtocolConfigSchema(apiFormat: ProviderApiFormat): ProviderConfigField[] {
   if (apiFormat === 'anthropic') {
     return [
@@ -97,6 +118,7 @@ function getCustomProtocolConfigSchema(apiFormat: ProviderApiFormat): ProviderCo
         defaultValue: 'claude-sonnet-4-20250514',
         placeholder: 'claude-sonnet-4-20250514 / claude-3-7-sonnet-latest',
       },
+      { ...SUPPORTS_VISION_CONFIG_FIELD },
     ];
   }
 
@@ -127,6 +149,7 @@ function getCustomProtocolConfigSchema(apiFormat: ProviderApiFormat): ProviderCo
         defaultValue: 'gemini-2.5-flash',
         placeholder: 'gemini-2.5-flash / gemini-2.5-pro',
       },
+      { ...SUPPORTS_VISION_CONFIG_FIELD },
     ];
   }
 
@@ -170,6 +193,7 @@ function getCustomProtocolConfigSchema(apiFormat: ProviderApiFormat): ProviderCo
         { label: '不传该参数（由模型默认决定）', value: 'off' },
       ],
     },
+    { ...SUPPORTS_VISION_CONFIG_FIELD },
   ];
 }
 
@@ -661,6 +685,7 @@ class ProviderPluginRegistry {
       },
       isActive: activeProviderId === providerId,
       isConfigured: resolved.isConfigured,
+      supportsVision: resolveProviderSupportsVision(plugin, resolved.config),
       config: resolved.config,
       maskedSecrets,
       updatedAt: resolved.updatedAt,
