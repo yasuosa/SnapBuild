@@ -285,6 +285,7 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
       normalizedPath === '/api/health' ||
       normalizedPath === '/api/stacks' ||
       normalizedPath === '/api/site/config' ||
+      normalizedPath === '/api/audio/capabilities' ||
       normalizedPath === '/api/public/showcase' ||
       normalizedPath === '/api/public/explore'
     ) {
@@ -373,6 +374,7 @@ function evaluateGuestTrialRoute(
         /^\/api\/runs\/[^/]+\/stream$/.test(normalizedPath) ||
         /^\/api\/runs\/[^/]+\/steps$/.test(normalizedPath) ||
         normalizedPath === '/api/settings/providers' ||
+        normalizedPath === '/api/settings/model-routing' ||
         normalizedPath === '/api/skills' ||
         normalizedPath === '/api/mcp/servers' ||
         normalizedPath === '/api/templates')) ||

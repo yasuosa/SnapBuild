@@ -4,6 +4,7 @@ import type {
   AgentMode,
   AgentPlanSummary,
   AgentTaskItem,
+  AudioTranscriptionCapabilities,
   BackendStack,
   ContextCompactionStatus,
   ContinueRunRequest,
@@ -11,15 +12,18 @@ import type {
   FrontendStack,
   GenerateSSEEvent,
   GenerationRun,
+  GenerationStep,
   InstalledPluginItem,
   McpServerItem,
   Message,
   MessageAttachment,
+  ModelRoutingConfig,
   PendingQuestionSnapshot,
   ProviderSettingsItem,
   PublicSiteConfigResponse,
   QuestionAnswerItem,
   Session,
+  SessionModelRoutingOverride,
   SessionSummary,
   SharedArtifact,
   SkillItem,
@@ -51,6 +55,7 @@ import {
   useStreamStore,
   type LiveBuildOverlayMode,
   type LiveContinuationInfo,
+  type LiveModelPhaseEvent,
   type StreamDataState,
   type StreamingFileState,
 } from './useStreamStore';
@@ -101,9 +106,328 @@ export {
   stripPlanCommentFromContent,
   type LiveBuildOverlayMode,
   type LiveContinuationInfo,
+  type LiveModelPhaseEvent,
   type RunOutcomeInfo,
   type StreamingFileState,
 };
+
+export const DRAFT_ROUTING_KEY = '__draft__';
+const SESSION_ROUTING_STORAGE_KEY = 'snapbuild_session_routing_overrides_v1';
+const MAX_PERSISTED_ROUTING_OVERRIDES = 60;
+
+export function sanitizeSessionRoutingOverride(
+  input?: Partial<SessionModelRoutingOverride> | null,
+): SessionModelRoutingOverride | null {
+  if (!input || typeof input !== 'object') return null;
+  const next: SessionModelRoutingOverride = {};
+  if (typeof input.thinkingProviderId === 'string' && input.thinkingProviderId.trim()) {
+    next.thinkingProviderId = input.thinkingProviderId.trim();
+  }
+  if (typeof input.thinkingModel === 'string' && input.thinkingModel.trim()) {
+    next.thinkingModel = input.thinkingModel.trim();
+  }
+  if (typeof input.executionProviderId === 'string' && input.executionProviderId.trim()) {
+    next.executionProviderId = input.executionProviderId.trim();
+  }
+  if (typeof input.executionModel === 'string' && input.executionModel.trim()) {
+    next.executionModel = input.executionModel.trim();
+  }
+  if (typeof input.enableDualAgent === 'boolean') {
+    next.enableDualAgent = input.enableDualAgent;
+  }
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+function readInitialSessionRoutingOverrides(): Record<string, SessionModelRoutingOverride> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(SESSION_ROUTING_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, SessionModelRoutingOverride> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanKey = key.trim();
+      if (!cleanKey) continue;
+      const sanitized = sanitizeSessionRoutingOverride(
+        value as Partial<SessionModelRoutingOverride>,
+      );
+      if (sanitized) {
+        out[cleanKey] = sanitized;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistSessionRoutingOverrides(
+  overrides: Record<string, SessionModelRoutingOverride>,
+): Record<string, SessionModelRoutingOverride> {
+  const entries = Object.entries(overrides);
+  const draftEntry = entries.find(([k]) => k === DRAFT_ROUTING_KEY);
+  const sessionEntries = entries
+    .filter(([k]) => k !== DRAFT_ROUTING_KEY)
+    .slice(-MAX_PERSISTED_ROUTING_OVERRIDES);
+  const compact: Record<string, SessionModelRoutingOverride> = {};
+  if (draftEntry) {
+    compact[DRAFT_ROUTING_KEY] = draftEntry[1];
+  }
+  for (const [k, v] of sessionEntries) {
+    compact[k] = v;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SESSION_ROUTING_STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return compact;
+}
+
+export interface EffectiveRoleTarget {
+  providerId: string;
+  providerName: string;
+  model: string;
+  ready: boolean;
+  isOverridden: boolean;
+}
+
+export interface EffectiveRoutingDisplay {
+  thinking: EffectiveRoleTarget;
+  execution: EffectiveRoleTarget;
+  dualAgentEnabled: boolean;
+  isDualDistinct: boolean;
+  hasSessionOverride: boolean;
+}
+
+function getProviderDefaultModel(provider: ProviderSettingsItem | null | undefined): string {
+  if (!provider) return '';
+  return typeof provider.config.model === 'string' && provider.config.model.trim()
+    ? provider.config.model.trim()
+    : '';
+}
+
+export function resolveEffectivePlatformRouting(params: {
+  providers: ProviderSettingsItem[];
+  activeProviderId: string;
+  modelRouting: ModelRoutingConfig | null;
+  sessionOverride?: SessionModelRoutingOverride | null;
+}): EffectiveRoutingDisplay {
+  const { providers, activeProviderId, modelRouting } = params;
+  const cleanOverride = sanitizeSessionRoutingOverride(params.sessionOverride);
+  const fallbackProvider =
+    providers.find((p) => p.meta.id === activeProviderId) ??
+    providers.find((p) => p.isActive) ??
+    providers[0] ??
+    null;
+
+  const resolveSlot = (
+    overrideProviderId: string | null | undefined,
+    overrideModel: string | null | undefined,
+    platformSlot: ModelRoutingConfig['thinking'] | undefined,
+  ): EffectiveRoleTarget => {
+    const cleanOverProv = overrideProviderId?.trim() || '';
+    const cleanOverModel = overrideModel?.trim() || '';
+    const platformProvId = platformSlot?.providerId?.trim() || '';
+    const platformModel = platformSlot?.model?.trim() || '';
+    const targetId = cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || 'demo';
+    const provider = providers.find((p) => p.meta.id === targetId) ?? fallbackProvider;
+    const defaultModel = getProviderDefaultModel(provider);
+    const model =
+      cleanOverModel ||
+      (cleanOverProv ? defaultModel : platformModel || defaultModel);
+
+    return {
+      providerId: provider?.meta.id ?? targetId,
+      providerName: provider?.meta.name ?? targetId,
+      model,
+      ready: provider ? !provider.meta.requiresApiKey || provider.isConfigured : true,
+      isOverridden: Boolean(cleanOverProv || cleanOverModel),
+    };
+  };
+
+  const thinking = resolveSlot(
+    cleanOverride?.thinkingProviderId,
+    cleanOverride?.thinkingModel,
+    modelRouting?.thinking,
+  );
+  const execution = resolveSlot(
+    cleanOverride?.executionProviderId,
+    cleanOverride?.executionModel,
+    modelRouting?.execution,
+  );
+  const dualAgentEnabled =
+    cleanOverride?.enableDualAgent !== undefined
+      ? cleanOverride.enableDualAgent
+      : Boolean(modelRouting?.enableDualAgent);
+  const isDualDistinct =
+    thinking.providerId !== execution.providerId ||
+    (Boolean(thinking.model) && Boolean(execution.model) && thinking.model !== execution.model);
+
+  return {
+    thinking,
+    execution,
+    dualAgentEnabled,
+    isDualDistinct,
+    hasSessionOverride: Boolean(cleanOverride),
+  };
+}
+
+function formatPhaseSwitchStepSummary(
+  data: Extract<GenerateSSEEvent, { event: 'model_phase_switched' }>['data'],
+): string {
+  const modelLabel = data.model || data.providerName || data.providerId || '默认模型';
+  if (data.fallback) {
+    return data.reason
+      ? `已自动降级为执行模型 ${modelLabel}（${data.reason}）`
+      : `已自动降级为执行模型 ${modelLabel}`;
+  }
+  if (data.phase === 'thinking') {
+    return data.reason || `架构思考阶段 · ${modelLabel}`;
+  }
+  if (data.phase === 'consult') {
+    return data.reason || `卡壳架构会诊 · ${modelLabel}`;
+  }
+  if (data.fromPhase === 'thinking') {
+    return data.reason || `思考完成，交由 ${modelLabel} 执行写码`;
+  }
+  if (data.fromPhase === 'consult') {
+    return data.reason || `会诊完成，交由 ${modelLabel} 继续修复`;
+  }
+  return data.reason || `切换至执行模型 · ${modelLabel}`;
+}
+
+function createPhaseAwareStreamHandler(params: {
+  processor: ReturnType<typeof createRunStreamProcessor>;
+  runMeta: RunStreamMeta;
+  set: (
+    partial:
+      | Partial<WorkspaceState>
+      | ((state: WorkspaceState) => Partial<WorkspaceState>),
+  ) => void;
+  get: () => WorkspaceState;
+}): (evt: GenerateSSEEvent) => void {
+  const { processor, runMeta, set, get } = params;
+
+  return (evt: GenerateSSEEvent) => {
+    if (!processor.isStillActiveRun()) return;
+    processor.handleEvent(evt);
+
+    switch (evt.event) {
+      case 'run_started': {
+        useStreamStore.setState((stream) => ({
+          liveRouting: evt.data.routing ?? stream.liveRouting,
+          liveCurrentProviderId: evt.data.providerId || stream.liveCurrentProviderId,
+          liveCurrentModel: evt.data.model || stream.liveCurrentModel,
+        }));
+        break;
+      }
+      case 'model_phase_switched': {
+        const data = evt.data;
+        if (data.runId) {
+          runMeta.runId = data.runId;
+          if (get().activeRunId !== data.runId) {
+            set({ activeRunId: data.runId });
+          }
+        }
+        useStreamStore.setState((stream) => {
+          const now = Date.now();
+          const durationMs =
+            typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)
+              ? Math.max(0, data.durationMs)
+              : 0;
+          const prevPhase = stream.livePhaseEvents[stream.livePhaseEvents.length - 1];
+          const isDuplicateTail = Boolean(
+            prevPhase &&
+              prevPhase.runId === (data.runId || stream.liveRunId || runMeta.runId) &&
+              prevPhase.phase === data.phase &&
+              prevPhase.fromPhase === data.fromPhase &&
+              prevPhase.providerId === data.providerId &&
+              prevPhase.model === data.model &&
+              Boolean(prevPhase.fallback) === Boolean(data.fallback) &&
+              (prevPhase.durationMs ?? 0) === durationMs &&
+              prevPhase.reason === data.reason &&
+              prevPhase.stepIndex === stream.liveStepIndex,
+          );
+          if (isDuplicateTail) {
+            return {
+              liveRunId: data.runId || stream.liveRunId,
+              liveCurrentPhase: data.phase,
+              liveCurrentProviderId: data.providerId || stream.liveCurrentProviderId,
+              liveCurrentModel: data.model || stream.liveCurrentModel,
+            };
+          }
+
+          const eventId = `live-phase-${stream.livePhaseEvents.length}-${data.phase}-${now}`;
+          const phaseEvent: LiveModelPhaseEvent = {
+            id: eventId,
+            runId: data.runId || stream.liveRunId || runMeta.runId,
+            phase: data.phase,
+            providerId: data.providerId,
+            providerName: data.providerName,
+            model: data.model,
+            ...(data.fromPhase ? { fromPhase: data.fromPhase } : {}),
+            ...(data.reason ? { reason: data.reason } : {}),
+            ...(data.fallback ? { fallback: true } : {}),
+            ...(durationMs > 0 ? { durationMs } : {}),
+            ...(data.usage !== undefined ? { usage: data.usage } : {}),
+            stepIndex: stream.liveStepIndex,
+            createdAt: now,
+          };
+
+          // 使用 kind='fallback' 确保 buildFinalizedRun 的 toolCallCount 不被阶段接力步骤虚增，
+          // AgentTraceTimeline 统一按 toolName === 'model_phase_switch' 识别实时与持久化历史记录。
+          const phaseStep: GenerationStep = {
+            id: eventId,
+            runId: phaseEvent.runId,
+            stepIndex: stream.liveStepIndex,
+            callId: null,
+            kind: 'fallback',
+            toolName: 'model_phase_switch',
+            toolSource: 'builtin',
+            argsPreview: {
+              phase: data.phase,
+              ...(data.fromPhase ? { fromPhase: data.fromPhase } : {}),
+              providerId: data.providerId,
+              providerName: data.providerName,
+              model: data.model,
+              ...(data.reason ? { reason: data.reason } : {}),
+              ...(data.fallback ? { fallback: true } : {}),
+              ...(data.usage ? { usage: data.usage } : {}),
+            },
+            resultSummary: formatPhaseSwitchStepSummary(data),
+            isError: false,
+            durationMs,
+            createdAt: now,
+          };
+
+          return {
+            liveRunId: data.runId || stream.liveRunId,
+            liveCurrentPhase: data.phase,
+            liveCurrentProviderId: data.providerId || stream.liveCurrentProviderId,
+            liveCurrentModel: data.model || stream.liveCurrentModel,
+            livePhaseEvents: [...stream.livePhaseEvents, phaseEvent],
+            liveTraceSteps: [...stream.liveTraceSteps, phaseStep],
+          };
+        });
+        break;
+      }
+      case 'step_start': {
+        if (evt.data.phase || evt.data.providerId || evt.data.model) {
+          useStreamStore.setState((stream) => ({
+            liveCurrentPhase: evt.data.phase ?? stream.liveCurrentPhase,
+            liveCurrentProviderId: evt.data.providerId ?? stream.liveCurrentProviderId,
+            liveCurrentModel: evt.data.model ?? stream.liveCurrentModel,
+          }));
+        }
+        break;
+      }
+    }
+  };
+}
 
 function flushStreamReasoning(
   reasoningByMessage: Record<string, string>,
@@ -161,6 +485,7 @@ export interface SendPromptOptions {
   mentionedFiles?: string[];
   approvedPlanText?: string;
   modeOverride?: AgentMode;
+  routingOverride?: SessionModelRoutingOverride;
   confirmOverwriteDrafts?: boolean;
   errorContext?: {
     message: string;
@@ -187,12 +512,15 @@ export interface WorkspaceState {
   draftFrontendStack: FrontendStack;
   draftBackendStack: BackendStack;
 
-  // 模型插件状态
+  // 模型插件与多模型角色分工状态
   providers: ProviderSettingsItem[];
   activeProviderId: string;
   providersLoading: boolean;
   canEditGlobal: boolean;
   allowUserByok: boolean;
+  modelRouting: ModelRoutingConfig | null;
+  speechCapabilities: AudioTranscriptionCapabilities | null;
+  sessionRoutingOverrides: Record<string, SessionModelRoutingOverride>;
   settingsOpen: boolean;
   settingsTargetProviderId: string | null;
   settingsInitialTab: 'byok' | 'global' | null;
@@ -286,6 +614,12 @@ export interface WorkspaceState {
   abortLocalGenerationForAuth: () => void;
   refreshSessions: () => Promise<void>;
   refreshProviders: () => Promise<void>;
+  refreshModelRouting: () => Promise<void>;
+  setSessionRoutingOverride: (
+    sessionIdOrDraft: string,
+    patch: Partial<SessionModelRoutingOverride>,
+  ) => void;
+  clearSessionRoutingOverride: (sessionIdOrDraft: string) => void;
   refreshSkills: () => Promise<void>;
   refreshMcpServers: () => Promise<void>;
   setMcpServers: (servers: McpServerItem[]) => void;
@@ -465,6 +799,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   providersLoading: false,
   canEditGlobal: false,
   allowUserByok: true,
+  modelRouting: null,
+  speechCapabilities: null,
+  sessionRoutingOverrides: readInitialSessionRoutingOverrides(),
   settingsOpen: false,
   settingsTargetProviderId: null,
   settingsInitialTab: null,
@@ -713,7 +1050,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const res = await api.listProviders();
       const authState = useAuthStore.getState();
       const fallbackCanEdit = authState.user?.role === 'admin' || authState.isAdminSession;
-      set({
+      set((state) => ({
         providers: res.providers,
         activeProviderId: res.activeProviderId,
         canEditGlobal:
@@ -722,7 +1059,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           res.allowUserByok !== undefined
             ? Boolean(res.allowUserByok)
             : (authState.authConfig.allowUserByok ?? true),
-      });
+        ...(res.modelRouting !== undefined ? { modelRouting: res.modelRouting } : {}),
+        ...(res.speechCapabilities !== undefined
+          ? { speechCapabilities: res.speechCapabilities }
+          : {}),
+        // 保持未返回字段原值，随后按需回退拉取
+        ...(res.modelRouting === undefined && state.modelRouting === null ? {} : {}),
+      }));
+
+      // 兼容回退：若 /api/settings/providers 未内联下发 modelRouting 或 speechCapabilities，则补拉一次
+      if (res.modelRouting === undefined) {
+        void get().refreshModelRouting();
+      } else if (res.speechCapabilities === undefined) {
+        void api
+          .getAudioCapabilities()
+          .then((caps) => set({ speechCapabilities: caps }))
+          .catch(() => {});
+      }
     } catch (err) {
       if (
         !useAuthStore.getState().authenticated &&
@@ -737,6 +1090,101 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     } finally {
       set({ providersLoading: false });
     }
+  },
+
+  refreshModelRouting: async () => {
+    try {
+      const res = await api.getModelRouting();
+      set({
+        modelRouting: res.routing,
+        speechCapabilities: res.speechCapabilities,
+      });
+    } catch {
+      // 兼容后端未升级或游客只读场景：静默尝试单独拉取语音能力
+      try {
+        const caps = await api.getAudioCapabilities();
+        set({ speechCapabilities: caps });
+      } catch {
+        // 静默忽略
+      }
+    }
+  },
+
+  setSessionRoutingOverride: (sessionIdOrDraft, patch) => {
+    const key = sessionIdOrDraft.trim() || DRAFT_ROUTING_KEY;
+    set((state) => {
+      const prev = state.sessionRoutingOverrides[key] ?? {};
+      const merged: Partial<SessionModelRoutingOverride> = { ...prev };
+
+      if ('thinkingProviderId' in patch) {
+        const val = patch.thinkingProviderId?.trim() || '';
+        if (val) {
+          merged.thinkingProviderId = val;
+        } else {
+          delete merged.thinkingProviderId;
+          if (!('thinkingModel' in patch)) {
+            delete merged.thinkingModel;
+          }
+        }
+      }
+      if ('thinkingModel' in patch) {
+        const val = patch.thinkingModel?.trim() || '';
+        if (val) {
+          merged.thinkingModel = val;
+        } else {
+          delete merged.thinkingModel;
+        }
+      }
+      if ('executionProviderId' in patch) {
+        const val = patch.executionProviderId?.trim() || '';
+        if (val) {
+          merged.executionProviderId = val;
+        } else {
+          delete merged.executionProviderId;
+          if (!('executionModel' in patch)) {
+            delete merged.executionModel;
+          }
+        }
+      }
+      if ('executionModel' in patch) {
+        const val = patch.executionModel?.trim() || '';
+        if (val) {
+          merged.executionModel = val;
+        } else {
+          delete merged.executionModel;
+        }
+      }
+      if ('enableDualAgent' in patch) {
+        if (typeof patch.enableDualAgent === 'boolean') {
+          merged.enableDualAgent = patch.enableDualAgent;
+        } else {
+          delete merged.enableDualAgent;
+        }
+      }
+
+      const cleaned = sanitizeSessionRoutingOverride(merged);
+      const nextMap = { ...state.sessionRoutingOverrides };
+      if (cleaned) {
+        nextMap[key] = cleaned;
+      } else {
+        delete nextMap[key];
+      }
+      return {
+        sessionRoutingOverrides: persistSessionRoutingOverrides(nextMap),
+      };
+    });
+  },
+
+  clearSessionRoutingOverride: (sessionIdOrDraft) => {
+    const key = sessionIdOrDraft.trim() || DRAFT_ROUTING_KEY;
+    set((state) => {
+      if (!(key in state.sessionRoutingOverrides)) return {};
+      const nextMap = { ...state.sessionRoutingOverrides };
+      delete nextMap[key];
+      return {
+        sessionRoutingOverrides: persistSessionRoutingOverrides(nextMap),
+      };
+    });
   },
 
   refreshSkills: async () => {
@@ -1574,8 +2022,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       syncSessionTitleOnStart: false,
     });
 
+    const onStreamEvent = createPhaseAwareStreamHandler({
+      processor,
+      runMeta,
+      set,
+      get,
+    });
+
     try {
-      await streamRunReconnect(snapshot.runId, 0, processor.handleEvent, abortController.signal);
+      await streamRunReconnect(snapshot.runId, 0, onStreamEvent, abortController.signal);
 
       if (!processor.hasReceivedTerminal() && processor.isStillActiveRun()) {
         // 续传流结束但未收到终态事件时，先回写已收流式文本与思考过程，再从数据库拉取最新状态兜底对齐
@@ -1755,10 +2210,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       });
 
       const session = res.session;
+      const draftRouting = sanitizeSessionRoutingOverride(
+        get().sessionRoutingOverrides[DRAFT_ROUTING_KEY],
+      );
       syncSessionUrl(session.id);
       useStreamStore.getState().resetStreamState();
       set((state) => ({
         currentSession: session,
+        ...(draftRouting
+          ? {
+              sessionRoutingOverrides: persistSessionRoutingOverrides({
+                ...state.sessionRoutingOverrides,
+                [session.id]: { ...draftRouting },
+              }),
+            }
+          : {}),
         sessions: upsertSessionSummary(state.sessions, toSessionSummary(session, null)),
         messages: [],
         versions: [],
@@ -1796,6 +2262,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       await get().sendPrompt(trimmed, {
         ignoreDraftAttachments,
+        ...(draftRouting ? { routingOverride: draftRouting } : {}),
         ...(inspectAnchors ? { inspectAnchors } : {}),
         ...(mentionedFiles ? { mentionedFiles } : {}),
         ...(approvedPlanText ? { approvedPlanText } : {}),
@@ -1889,9 +2356,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (get().currentSession?.id === sessionId) {
         get().goHome();
       }
-      set((state) => ({
-        sessions: state.sessions.filter((item) => item.id !== sessionId),
-      }));
+      set((state) => {
+        const nextOverrides = { ...state.sessionRoutingOverrides };
+        const hadOverride = sessionId in nextOverrides;
+        if (hadOverride) {
+          delete nextOverrides[sessionId];
+        }
+        return {
+          sessions: state.sessions.filter((item) => item.id !== sessionId),
+          ...(hadOverride
+            ? { sessionRoutingOverrides: persistSessionRoutingOverrides(nextOverrides) }
+            : {}),
+        };
+      });
       toast.success('会话已删除');
     } catch (err) {
       if (useAuthStore.getState().handleAuthError(err)) return;
@@ -2167,6 +2644,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : {}),
     });
 
+    const onStreamEvent = createPhaseAwareStreamHandler({
+      processor,
+      runMeta,
+      set,
+      get,
+    });
+    const effectiveRoutingOverride = sanitizeSessionRoutingOverride(
+      options?.routingOverride ?? get().sessionRoutingOverrides[current.id],
+    );
+
     try {
       await streamGenerate(
         current.id,
@@ -2183,9 +2670,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ...(sanitizedAnchors ? { inspectAnchors: sanitizedAnchors } : {}),
           ...(sanitizedMentionedFiles ? { mentionedFiles: sanitizedMentionedFiles } : {}),
           ...(sanitizedApprovedPlanText ? { approvedPlanText: sanitizedApprovedPlanText } : {}),
+          ...(effectiveRoutingOverride ? { routingOverride: effectiveRoutingOverride } : {}),
           errorContext: options?.errorContext,
         },
-        processor.handleEvent,
+        onStreamEvent,
         abortController.signal,
       );
 
@@ -2622,12 +3110,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : {}),
     };
 
+    const onStreamEvent = createPhaseAwareStreamHandler({
+      processor,
+      runMeta,
+      set,
+      get,
+    });
+
     try {
       await streamContinueRun(
         current.id,
         runId,
         continueBody,
-        processor.handleEvent,
+        onStreamEvent,
         abortController.signal,
       );
 

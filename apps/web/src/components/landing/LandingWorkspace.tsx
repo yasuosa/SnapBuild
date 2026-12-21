@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Blocks,
   Bot,
+  ClipboardList,
   Clock,
   Compass,
   Cpu,
@@ -35,10 +36,20 @@ import {
 import { cn } from '../../lib/cn';
 import { SCENARIO_TEMPLATES, type ScenarioTemplate } from '../../lib/templates';
 import { formatRelativeTime } from '../../lib/time';
+import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { savePendingAction, useAuthStore } from '../../stores/useAuthStore';
 import { toast } from '../../stores/useToastStore';
-import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import {
+  DRAFT_ROUTING_KEY,
+  resolveEffectivePlatformRouting,
+  useWorkspaceStore,
+} from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from '../chat/AttachmentTray';
+import {
+  insertTranscriptAtTextareaCursor,
+  VoiceInputButton,
+  VoiceRecordingStatusBar,
+} from '../chat/VoiceInputButton';
 import { StackBadge } from '../common/StackBadge';
 
 const PREFILL_PROMPT_STORAGE_KEY = 'snapbuild_prefill_prompt';
@@ -57,6 +68,8 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const sessions = useWorkspaceStore((s) => s.sessions);
   const providers = useWorkspaceStore((s) => s.providers);
   const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
+  const modelRouting = useWorkspaceStore((s) => s.modelRouting);
+  const sessionRoutingOverrides = useWorkspaceStore((s) => s.sessionRoutingOverrides);
   const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const agentMode = useWorkspaceStore((s) => s.agentMode);
   const setAgentMode = useWorkspaceStore((s) => s.setAgentMode);
@@ -85,9 +98,30 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const [showcaseItems, setShowcaseItems] = useState<PublicShowcaseItem[]>([]);
   const [showcaseLoading, setShowcaseLoading] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+
+  const voice = useVoiceInput({
+    onResult: (transcript) => {
+      insertTranscriptAtTextareaCursor({
+        textarea: textareaRef.current,
+        currentValue: promptRef.current,
+        transcript,
+        onChange: (nextVal) => setPrompt(nextVal),
+      });
+    },
+  });
+
+  const voiceCancelRef = useRef(voice.cancel);
+  voiceCancelRef.current = voice.cancel;
+  useEffect(() => {
+    if (submitting) {
+      voiceCancelRef.current();
+    }
+  }, [submitting]);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -174,9 +208,13 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
 
   const activeProvider =
     providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
-  const providerReady = activeProvider
-    ? !activeProvider.meta.requiresApiKey || activeProvider.isConfigured
-    : true;
+  const draftRouting = resolveEffectivePlatformRouting({
+    providers,
+    activeProviderId,
+    modelRouting,
+    sessionOverride: sessionRoutingOverrides[DRAFT_ROUTING_KEY],
+  });
+  const providerReady = draftRouting.execution.ready && draftRouting.thinking.ready;
   const isByokActive = Boolean(authenticated && quota?.isByokActive);
 
   // 未登录且开启强制登录：无试玩余额时走延迟登录拦截，有试玩余额时直接放行并提示剩余次数
@@ -507,33 +545,61 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="例如：帮我做一个深色极简风格的 SaaS 财务与订阅看板，或直接 Ctrl+V 粘贴参考设计稿截图 / 拖入整个本地项目文件夹…"
+              placeholder={
+                agentMode === 'plan'
+                  ? '描述你想构建的产品或功能，AI 将先输出结构化执行计划，确认后再开始写码…'
+                  : '例如：帮我做一个深色极简风格的 SaaS 财务与订阅看板，或直接 Ctrl+V 粘贴参考设计稿截图 / 拖入整个本地项目文件夹…'
+              }
               className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
 
+            {/* 语音输入录音 / 转写 / 错误提示条 */}
+            <VoiceRecordingStatusBar voice={voice} className="mx-3 sm:mx-3.5" />
+
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5 sm:px-3.5">
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                <div className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                <div
+                  className="inline-flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5"
+                  role="group"
+                  aria-label="执行模式切换"
+                >
                   <button
                     type="button"
-                    onClick={() => setAgentMode('agent')}
-                    title="Agent 模式：多步工具探索与构建自愈"
+                    disabled={submitting}
+                    onClick={() => setAgentMode('plan')}
+                    title="规划模式：只读分析需求并输出结构化方案，确认后再动手改码"
                     className={cn(
-                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                      agentMode === 'plan'
+                        ? 'bg-[var(--bg-elevated)] text-[var(--accent-focus)] shadow-xs border border-[var(--accent-focus)]/35'
+                        : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <ClipboardList className="h-3 w-3" />
+                    <span>规划</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setAgentMode('agent')}
+                    title="构建模式：多步工具探索、增量改码与构建预检自愈"
+                    className={cn(
+                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
                       agentMode === 'agent'
                         ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
                         : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                     )}
                   >
                     <Bot className="h-3 w-3" />
-                    <span>Agent</span>
+                    <span>构建</span>
                   </button>
                   <button
                     type="button"
+                    disabled={submitting}
                     onClick={() => setAgentMode('fast')}
-                    title="快速模式：单轮流式直出"
+                    title="快速模式：单轮流式直出，延迟最低"
                     className={cn(
-                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                      'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
                       agentMode === 'fast'
                         ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs border border-[var(--border-default)]'
                         : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
@@ -587,27 +653,35 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
-                  className="hidden sm:inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  title={
+                    isByokActive
+                      ? '当前使用个人 Key 模式，点击配置模型与本会话分工'
+                      : draftRouting.isDualDistinct
+                        ? `思考/规划：${draftRouting.thinking.providerName}${draftRouting.thinking.model ? ` (${draftRouting.thinking.model})` : ''}\n执行/写码：${draftRouting.execution.providerName}${draftRouting.execution.model ? ` (${draftRouting.execution.model})` : ''}`
+                        : '配置或切换 AI 模型与角色分工'
+                  }
+                  className="hidden sm:inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <span
                     className={cn(
-                      'h-1.5 w-1.5 rounded-full',
+                      'h-1.5 w-1.5 shrink-0 rounded-full',
                       isByokActive || providerReady
                         ? 'bg-[var(--status-success)]'
                         : 'bg-[var(--status-warning)]',
                     )}
                   />
                   {isByokActive ? (
-                    <KeyRound className="h-3 w-3 text-[var(--status-success)]" />
+                    <KeyRound className="h-3 w-3 shrink-0 text-[var(--status-success)]" />
                   ) : (
-                    <Cpu className="h-3 w-3 text-[var(--text-muted)]" />
+                    <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                   )}
-                  <span>
+                  <span className="truncate">
                     {isByokActive
                       ? '个人 Key 模式'
-                      : activeProvider
-                        ? activeProvider.meta.name
-                        : '内置演示模式'}
+                      : draftRouting.isDualDistinct
+                        ? '思考/执行双模型'
+                        : draftRouting.execution.providerName ||
+                          (activeProvider ? activeProvider.meta.name : '内置演示模式')}
                   </span>
                 </button>
               </div>
@@ -628,11 +702,13 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   </button>
                 )}
 
+                <VoiceInputButton voice={voice} disabled={submitting} size="md" />
+
                 <button
                   type="button"
                   disabled={!canSubmit}
                   onClick={() => void handleSubmit()}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-4 py-1.5 text-[13px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-4 text-[13px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
                   {submitting ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />

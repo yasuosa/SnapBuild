@@ -3,20 +3,27 @@ import {
   AlertCircle,
   AlertTriangle,
   Blocks,
+  Brain,
   CheckCircle2,
+  Code2,
   Cpu,
   Info,
   Layers,
   Loader2,
+  Mic,
   Plug,
   Plus,
   Puzzle,
   RefreshCw,
+  Route,
+  Save,
   Star,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  ModelRoutingConfig,
+  ModelRoutingResponse,
   ProviderApiFormat,
   ProviderConfigField,
   ProviderSettingsItem,
@@ -228,6 +235,50 @@ function isProviderReady(item: ProviderSettingsItem): boolean {
   return !item.meta.requiresApiKey || item.isConfigured;
 }
 
+function isOpenAiCompatibleProvider(item: ProviderSettingsItem): boolean {
+  return item.meta.apiFormat === 'openai' || item.meta.id === 'openai-compatible';
+}
+
+function getProviderModelName(item: ProviderSettingsItem | null | undefined): string {
+  if (!item) return '';
+  return typeof item.config.model === 'string' ? item.config.model.trim() : '';
+}
+
+function createDefaultRoutingConfig(): ModelRoutingConfig {
+  return {
+    enableDualAgent: false,
+    enableStuckConsult: false,
+    thinking: { providerId: null, model: null },
+    execution: { providerId: null, model: null },
+    speech: { providerId: null, model: null },
+  };
+}
+
+function normalizeRoutingForCompare(cfg: ModelRoutingConfig): ModelRoutingConfig {
+  return {
+    enableDualAgent: Boolean(cfg.enableDualAgent),
+    enableStuckConsult: Boolean(cfg.enableStuckConsult),
+    thinking: {
+      providerId: cfg.thinking.providerId?.trim() || null,
+      model: cfg.thinking.model?.trim() || null,
+    },
+    execution: {
+      providerId: cfg.execution.providerId?.trim() || null,
+      model: cfg.execution.model?.trim() || null,
+    },
+    speech: {
+      providerId: cfg.speech.providerId?.trim() || null,
+      model: cfg.speech.model?.trim() || null,
+    },
+  };
+}
+
+const SPEECH_MODEL_PRESETS = [
+  'FunAudioLLM/SenseVoiceSmall',
+  'whisper-1',
+  'gpt-4o-mini-transcribe',
+] as const;
+
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
 
 export function AdminModelsPanel({
@@ -257,16 +308,45 @@ export function AdminModelsPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  // v0.10.0: 多模型角色指派（思考 / 执行 / 语音）
+  const [routingResponse, setRoutingResponse] = useState<ModelRoutingResponse | null>(null);
+  const [routingDraft, setRoutingDraft] = useState<ModelRoutingConfig>(createDefaultRoutingConfig);
+  const [routingSaving, setRoutingSaving] = useState(false);
+  const [routingSavedNotice, setRoutingSavedNotice] = useState<string | null>(null);
+
+  const syncRoutingState = useCallback((res: ModelRoutingResponse | null, fallbackCfg?: ModelRoutingConfig) => {
+    if (res) {
+      setRoutingResponse(res);
+      setRoutingDraft(normalizeRoutingForCompare(res.routing));
+    } else if (fallbackCfg) {
+      setRoutingDraft(normalizeRoutingForCompare(fallbackCfg));
+    }
+  }, []);
+
+  const refreshRoutingOnly = useCallback(async () => {
+    try {
+      const res = await api.getModelRouting();
+      syncRoutingState(res);
+    } catch {
+      // 静默忽略非关键刷新失败
+    }
+  }, [syncRoutingState]);
+
   const loadProviders = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.listProviders();
+      const [res, routingRes] = await Promise.all([
+        api.listProviders(),
+        api.getModelRouting().catch(() => null),
+      ]);
       setProviders(res.providers);
       setActiveProviderId(res.activeProviderId);
       if (typeof res.allowUserByok === 'boolean') {
         setAllowUserByok(res.allowUserByok);
       }
+      syncRoutingState(routingRes, res.modelRouting);
+      setRoutingSavedNotice(null);
       setSelectedId((prev) => {
         if (prev && res.providers.some((p) => p.meta.id === prev)) return prev;
         return res.activeProviderId || res.providers[0]?.meta.id || '';
@@ -282,7 +362,7 @@ export function AdminModelsPanel({
     } finally {
       setLoading(false);
     }
-  }, [onUnauthorized]);
+  }, [onUnauthorized, syncRoutingState]);
 
   useEffect(() => {
     void loadProviders();
@@ -382,6 +462,7 @@ export function AdminModelsPanel({
           setActive,
         });
         applyUpdate(res.provider, res.activeProviderId);
+        void refreshRoutingOnly();
         setSelectedId(res.provider.meta.id);
         setCreating(false);
         toast.success(
@@ -441,6 +522,7 @@ export function AdminModelsPanel({
           setActive,
         });
         applyUpdate(res.provider, res.activeProviderId);
+        void refreshRoutingOnly();
         toast.success(
           setActive
             ? `已保存并设为全站默认模型「${res.provider.meta.name}」`
@@ -471,6 +553,7 @@ export function AdminModelsPanel({
       setActiveProviderId(res.activeProviderId);
       setSelectedId(res.activeProviderId);
       setConfirmDeleteId(null);
+      void refreshRoutingOnly();
       toast.success(`已删除自定义模型「${provider.meta.name}」`);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
@@ -493,6 +576,7 @@ export function AdminModelsPanel({
     try {
       const res = await api.updateProviderConfig(provider.meta.id, { setActive: true });
       applyUpdate(res.provider, res.activeProviderId);
+      void refreshRoutingOnly();
       toast.success(`已将「${res.provider.meta.name}」设为全站默认模型提供方`);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
@@ -526,6 +610,94 @@ export function AdminModelsPanel({
     () => providers.filter((p) => p.meta.isCustom).length,
     [providers],
   );
+
+  const savedRouting = useMemo(
+    () => normalizeRoutingForCompare(routingResponse?.routing ?? createDefaultRoutingConfig()),
+    [routingResponse],
+  );
+
+  const routingDirty = useMemo(() => {
+    const cur = normalizeRoutingForCompare(routingDraft);
+    return JSON.stringify(cur) !== JSON.stringify(savedRouting);
+  }, [routingDraft, savedRouting]);
+
+  const roleCandidateProviders = useMemo(() => {
+    const ready = providers.filter((p) => isProviderReady(p));
+    const extras = new Set(
+      [routingDraft.thinking.providerId, routingDraft.execution.providerId].filter(
+        (id): id is string => Boolean(id),
+      ),
+    );
+    const readyIds = new Set(ready.map((p) => p.meta.id));
+    const extraItems = providers.filter((p) => extras.has(p.meta.id) && !readyIds.has(p.meta.id));
+    return [...ready, ...extraItems];
+  }, [providers, routingDraft.thinking.providerId, routingDraft.execution.providerId]);
+
+  const speechCandidateProviders = useMemo(() => {
+    const readyOpenAi = providers.filter(
+      (p) => isOpenAiCompatibleProvider(p) && isProviderReady(p),
+    );
+    const savedId = routingDraft.speech.providerId;
+    if (savedId && !readyOpenAi.some((p) => p.meta.id === savedId)) {
+      const matched = providers.find((p) => p.meta.id === savedId);
+      if (matched) return [...readyOpenAi, matched];
+    }
+    return readyOpenAi;
+  }, [providers, routingDraft.speech.providerId]);
+
+  const effectiveRoleSummary = useMemo(() => {
+    const resolveTargetText = (
+      resolvedTarget: ModelRoutingResponse['resolved']['thinking'] | undefined,
+      slot: ModelRoutingConfig['thinking'],
+      fallbackToGlobal: boolean,
+    ): string => {
+      if (resolvedTarget) {
+        const model = resolvedTarget.model?.trim();
+        return model ? `${resolvedTarget.providerName} (${model})` : resolvedTarget.providerName;
+      }
+      const targetId = slot.providerId || (fallbackToGlobal ? activeProviderId : null);
+      if (!targetId) return '未启用（降级浏览器原生）';
+      const prov = providers.find((p) => p.meta.id === targetId);
+      if (!prov) return targetId;
+      const model = slot.model?.trim() || getProviderModelName(prov);
+      return model ? `${prov.meta.name} (${model})` : prov.meta.name;
+    };
+
+    return {
+      thinking: resolveTargetText(routingResponse?.resolved.thinking, savedRouting.thinking, true),
+      execution: resolveTargetText(routingResponse?.resolved.execution, savedRouting.execution, true),
+      speech: savedRouting.speech.providerId
+        ? resolveTargetText(routingResponse?.resolved.speech, savedRouting.speech, false)
+        : '未启用（降级浏览器原生）',
+    };
+  }, [routingResponse, savedRouting, providers, activeProviderId]);
+
+  const handleSaveRouting = async () => {
+    if (routingSaving) return;
+    setRoutingSaving(true);
+    setRoutingSavedNotice(null);
+    const normalized = normalizeRoutingForCompare(routingDraft);
+    try {
+      const res = await api.updateModelRouting({
+        enableDualAgent: normalized.enableDualAgent,
+        enableStuckConsult: normalized.enableStuckConsult,
+        thinking: normalized.thinking,
+        execution: normalized.execution,
+        speech: normalized.speech,
+      });
+      syncRoutingState(res);
+      setRoutingSavedNotice('已保存并全站生效');
+      toast.success('模型角色分工已保存', '思考 / 执行 / 语音角色指派已立即生效');
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('保存角色分工失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setRoutingSaving(false);
+    }
+  };
 
   // 编辑自定义模型切换协议时实时切换字段结构并保留已有配置
   const effectiveEditSchema = useMemo(() => {
@@ -618,7 +790,7 @@ export function AdminModelsPanel({
           <button
             type="button"
             onClick={handleStartCreate}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>新增自定义模型</span>
@@ -627,7 +799,7 @@ export function AdminModelsPanel({
             <button
               type="button"
               onClick={onNavigatePlugins}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Blocks className="h-3.5 w-3.5" />
               <span>扩展模型插件</span>
@@ -637,7 +809,7 @@ export function AdminModelsPanel({
             type="button"
             disabled={loading}
             onClick={() => void loadProviders()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
             <span>刷新配置</span>
@@ -683,6 +855,29 @@ export function AdminModelsPanel({
                 </strong>
               </span>
             </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-0.5 text-[11px] text-[var(--text-secondary)]">
+              <span className="inline-flex min-w-0 items-baseline gap-1">
+                <Brain className="h-3 w-3 shrink-0 self-center text-[var(--accent-focus)]" />
+                <span className="shrink-0 whitespace-nowrap">思考：</span>
+                <strong className="min-w-0 break-all font-mono font-medium text-[var(--text-primary)]">
+                  {effectiveRoleSummary.thinking}
+                </strong>
+              </span>
+              <span className="inline-flex min-w-0 items-baseline gap-1">
+                <Code2 className="h-3 w-3 shrink-0 self-center text-[var(--status-success)]" />
+                <span className="shrink-0 whitespace-nowrap">执行：</span>
+                <strong className="min-w-0 break-all font-mono font-medium text-[var(--text-primary)]">
+                  {effectiveRoleSummary.execution}
+                </strong>
+              </span>
+              <span className="inline-flex min-w-0 items-baseline gap-1">
+                <Mic className="h-3 w-3 shrink-0 self-center text-[var(--text-muted)]" />
+                <span className="shrink-0 whitespace-nowrap">语音：</span>
+                <strong className="min-w-0 break-all font-mono font-medium text-[var(--text-primary)]">
+                  {effectiveRoleSummary.speech}
+                </strong>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -690,12 +885,382 @@ export function AdminModelsPanel({
           <button
             type="button"
             onClick={onNavigateSettings}
-            className="shrink-0 text-[11.5px] font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+            className="shrink-0 whitespace-nowrap text-[11.5px] font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
           >
             调整 BYOK 与额度策略 →
           </button>
         )}
       </div>
+
+      {/* v0.10.0: 模型角色指派（思考 / 执行 / 语音）卡片 */}
+      <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-4 py-3">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Route className="h-4 w-4 shrink-0 text-[var(--accent-focus)]" />
+              <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                模型角色指派（思考 / 执行 / 语音）
+              </h3>
+              {routingDirty ? (
+                <span className="rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-warning)]">
+                  有未保存更改
+                </span>
+              ) : routingSavedNotice ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
+                  <CheckCircle2 className="h-3 w-3" />
+                  <span>{routingSavedNotice}</span>
+                </span>
+              ) : null}
+            </div>
+            <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              为不同阶段按需指定最擅长的模型：支持深度推理模型负责架构规划、写码模型高速执行、OpenAI 兼容渠道提供服务端语音转写
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={routingSaving || loading}
+            onClick={() => void handleSaveRouting()}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--action-primary-bg)] px-3.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {routingSaving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            <span>保存角色分工</span>
+          </button>
+        </div>
+
+        <div className="space-y-4 p-4">
+          {/* 三个角色槽位 */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            {/* 思考 / 规划模型 */}
+            <div className="min-w-0 space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-3">
+              <div className="flex items-center gap-1.5">
+                <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  思考 / 规划模型
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-thinking-provider"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  指派渠道
+                </label>
+                <select
+                  id="admin-routing-thinking-provider"
+                  value={routingDraft.thinking.providerId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null;
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      thinking: {
+                        providerId: nextId,
+                        model: nextId === prev.thinking.providerId ? prev.thinking.model : null,
+                      },
+                    }));
+                  }}
+                  className="h-9 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                >
+                  <option value="">
+                    跟随全局默认模型{activeProvider ? `（${activeProvider.meta.name}）` : ''}
+                  </option>
+                  {roleCandidateProviders.map((item) => {
+                    const modelTag = getProviderModelName(item);
+                    const ready = isProviderReady(item);
+                    return (
+                      <option key={item.meta.id} value={item.meta.id}>
+                        {item.meta.name}
+                        {modelTag ? ` · ${modelTag}` : ''}
+                        {!ready ? '（未配置）' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-thinking-model"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  模型名覆盖 <span className="font-normal text-[var(--text-muted)]">（可选）</span>
+                </label>
+                <input
+                  id="admin-routing-thinking-model"
+                  type="text"
+                  value={routingDraft.thinking.model ?? ''}
+                  onChange={(e) => {
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      thinking: { ...prev.thinking, model: e.target.value },
+                    }));
+                  }}
+                  placeholder="留空沿用该渠道默认模型（如 deepseek-reasoner）"
+                  className="h-8.5 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                />
+              </div>
+            </div>
+
+            {/* 执行 / 写码模型 */}
+            <div className="min-w-0 space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-3">
+              <div className="flex items-center gap-1.5">
+                <Code2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  执行 / 写码模型
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-execution-provider"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  指派渠道
+                </label>
+                <select
+                  id="admin-routing-execution-provider"
+                  value={routingDraft.execution.providerId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null;
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      execution: {
+                        providerId: nextId,
+                        model: nextId === prev.execution.providerId ? prev.execution.model : null,
+                      },
+                    }));
+                  }}
+                  className="h-9 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                >
+                  <option value="">
+                    跟随全局默认模型{activeProvider ? `（${activeProvider.meta.name}）` : ''}
+                  </option>
+                  {roleCandidateProviders.map((item) => {
+                    const modelTag = getProviderModelName(item);
+                    const ready = isProviderReady(item);
+                    return (
+                      <option key={item.meta.id} value={item.meta.id}>
+                        {item.meta.name}
+                        {modelTag ? ` · ${modelTag}` : ''}
+                        {!ready ? '（未配置）' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-execution-model"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  模型名覆盖 <span className="font-normal text-[var(--text-muted)]">（可选）</span>
+                </label>
+                <input
+                  id="admin-routing-execution-model"
+                  type="text"
+                  value={routingDraft.execution.model ?? ''}
+                  onChange={(e) => {
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      execution: { ...prev.execution, model: e.target.value },
+                    }));
+                  }}
+                  placeholder="留空沿用该渠道默认模型（如 claude-sonnet-4）"
+                  className="h-8.5 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] outline-none"
+                />
+              </div>
+            </div>
+
+            {/* 语音转写模型（可选） */}
+            <div className="min-w-0 space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-3">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Mic className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                  <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    语音转写模型（可选）
+                  </span>
+                </div>
+                <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                  OpenAI 兼容
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-speech-provider"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  转写渠道
+                </label>
+                <select
+                  id="admin-routing-speech-provider"
+                  value={routingDraft.speech.providerId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null;
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      speech: {
+                        providerId: nextId,
+                        model: nextId
+                          ? prev.speech.model || 'FunAudioLLM/SenseVoiceSmall'
+                          : null,
+                      },
+                    }));
+                  }}
+                  className="h-9 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] outline-none"
+                >
+                  <option value="">未启用服务端转写，降级浏览器原生识别</option>
+                  {speechCandidateProviders.map((item) => {
+                    const ready = isProviderReady(item);
+                    return (
+                      <option key={item.meta.id} value={item.meta.id}>
+                        {item.meta.name}
+                        {!ready ? '（未配置）' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="admin-routing-speech-model"
+                  className="text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  转写模型名
+                </label>
+                <input
+                  id="admin-routing-speech-model"
+                  type="text"
+                  disabled={!routingDraft.speech.providerId}
+                  value={routingDraft.speech.model ?? ''}
+                  onChange={(e) => {
+                    setRoutingSavedNotice(null);
+                    setRoutingDraft((prev) => ({
+                      ...prev,
+                      speech: { ...prev.speech, model: e.target.value },
+                    }));
+                  }}
+                  placeholder="FunAudioLLM/SenseVoiceSmall / whisper-1"
+                  className="h-8.5 w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                />
+                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                  {SPEECH_MODEL_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={!routingDraft.speech.providerId}
+                      onClick={() => {
+                        setRoutingSavedNotice(null);
+                        setRoutingDraft((prev) => ({
+                          ...prev,
+                          speech: { ...prev.speech, model: preset },
+                        }));
+                      }}
+                      className={cn(
+                        'rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                        routingDraft.speech.model === preset
+                          ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 两个简洁策略开关 */}
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-3.5 py-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  构建模式双阶段接力
+                </div>
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  思考与执行模型不同时，构建前先由思考模型出架构简报，再交由执行模型写码
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={routingDraft.enableDualAgent}
+                aria-label="构建模式双阶段接力"
+                onClick={() => {
+                  setRoutingSavedNotice(null);
+                  setRoutingDraft((prev) => ({
+                    ...prev,
+                    enableDualAgent: !prev.enableDualAgent,
+                  }));
+                }}
+                className={cn(
+                  'relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer',
+                  routingDraft.enableDualAgent
+                    ? 'bg-[var(--accent-focus)]'
+                    : 'bg-[var(--border-strong)]',
+                )}
+              >
+                <span
+                  className={cn(
+                    'absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform',
+                    routingDraft.enableDualAgent && 'translate-x-4',
+                  )}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-3.5 py-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  卡壳架构会诊
+                </div>
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  连续构建校验失败时，请思考模型会诊 1 次
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={routingDraft.enableStuckConsult}
+                aria-label="卡壳架构会诊"
+                onClick={() => {
+                  setRoutingSavedNotice(null);
+                  setRoutingDraft((prev) => ({
+                    ...prev,
+                    enableStuckConsult: !prev.enableStuckConsult,
+                  }));
+                }}
+                className={cn(
+                  'relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer',
+                  routingDraft.enableStuckConsult
+                    ? 'bg-[var(--accent-focus)]'
+                    : 'bg-[var(--border-strong)]',
+                )}
+              >
+                <span
+                  className={cn(
+                    'absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform',
+                    routingDraft.enableStuckConsult && 'translate-x-4',
+                  )}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* 若当前默认是 demo 或未配置，提示建议配置真实模型 */}
       {!loading && activeIsDemoOrUnconfigured && (
@@ -799,6 +1364,21 @@ export function AdminModelsPanel({
                     {isActive && (
                       <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
                         当前默认
+                      </span>
+                    )}
+                    {savedRouting.thinking.providerId === item.meta.id && (
+                      <span className="rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
+                        思考
+                      </span>
+                    )}
+                    {savedRouting.execution.providerId === item.meta.id && (
+                      <span className="rounded border border-[var(--status-success)]/30 bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
+                        执行
+                      </span>
+                    )}
+                    {savedRouting.speech.providerId === item.meta.id && (
+                      <span className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)]">
+                        语音
                       </span>
                     )}
                     {ready ? (

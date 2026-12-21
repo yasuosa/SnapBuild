@@ -1,10 +1,13 @@
 import {
+  getBackendStackOption,
   getDefaultEntryFile,
+  getFrontendStackOption,
   type AgentPlanSummary,
   type AgentRunCheckpoint,
   type AskUserQuestionItem,
   type BackendStack,
   type FrontendStack,
+  type SkillItem,
   type TokenUsage,
   type Version,
   type VisualInspectAnchor,
@@ -12,7 +15,16 @@ import {
 import type { ResolvedQuestionAnswer } from '../../agent/questionCoordinator.js';
 import type { AgentMcpToolRoute } from '../../mcp/mcpManager.js';
 import type { AgentPluginToolRoute } from '../../plugins/pluginWorkerRunner.js';
-import type { LLMAgentMessage, LLMToolDefinition } from '../../llm/plugin.js';
+import type {
+  LLMAgentMessage,
+  LLMAttachmentImage,
+  LLMAttachmentTextFile,
+  LLMBaseFile,
+  LLMGenerateRequest,
+  LLMHistoryMessage,
+  LLMSessionImageAsset,
+  LLMToolDefinition,
+} from '../../llm/plugin.js';
 import { ProviderRequestError } from '../../llm/providers/streamHelpers.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
 
@@ -25,6 +37,9 @@ export const AGENT_SOFT_TOKEN_BUDGET = 120_000;
 export const STAGE_WRAPUP_REMAINING_SEC = 45;
 export const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
 export const MAX_EXTERNAL_AGENT_TOOLS = 40;
+export const ARCHITECT_BRIEF_MAX_CHARS = 3500;
+export const STUCK_CONSULT_MAX_CHARS = 2400;
+export const STUCK_CONSULT_MAX_PER_RUN = 1;
 
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
 export const READ_ONLY_TOOLS = new Set([
@@ -531,4 +546,455 @@ export function buildPausedQuestionReplyBubble(
   }
 
   return '已回复澄清问题，继续执行';
+}
+
+export function sanitizePlainTextPhaseOutput(
+  raw: string,
+  providerId: string,
+  maxChars: number,
+): string {
+  let cleaned = raw.trim();
+  if (!cleaned) {
+    return '';
+  }
+  if (providerId === 'demo') {
+    const artifactIdx = cleaned.indexOf('<snap_artifact');
+    if (artifactIdx !== -1) {
+      cleaned = cleaned.slice(0, artifactIdx).trim();
+    }
+  }
+  if (cleaned.length > maxChars) {
+    return `${cleaned.slice(0, Math.max(0, maxChars - 12)).trimEnd()}\n...(已截断)`;
+  }
+  return cleaned;
+}
+
+function getBriefStackConstraintLines(
+  frontendStack: FrontendStack,
+  backendStack: BackendStack,
+  entryFile: string,
+): string[] {
+  const lines: string[] = [`- 默认入口文件：\`${entryFile}\``];
+  if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
+    lines.push(
+      '- 前端沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`framer-motion`、`date-fns`、`zod`（禁止未列入的第三方 npm 包或外部 CSS import）。',
+    );
+  } else if (frontendStack === 'vue-ts') {
+    lines.push(
+      '- Vue 3 运行在浏览器模板编译沙箱中：必须使用 `defineComponent({ setup(), template })`，禁止 `.vue` 单文件 SFC 与 React 图标库。',
+    );
+  } else {
+    lines.push('- 原生 HTML/CSS/JS 零构建直接运行，使用相对路径引用脚本与样式。');
+  }
+
+  if (backendStack !== 'none') {
+    lines.push(
+      '- 全栈模式：前端源码放在 `frontend/`，后端源码放在 `backend/`，且前端须具备离线内存 Mock 降级层以保证沙箱可交互。',
+    );
+  }
+  return lines;
+}
+
+/**
+ * 构造双阶段接力中「思考简报预研阶段（Thinker Brief）」的独立纯文本请求：
+ * 不携带任何工具调用协议与执行历史，兼容 DeepSeek-R1 / Claude / Gemini 任意协议组合。
+ */
+export function buildThinkerBriefRequest(params: {
+  userPrompt: string;
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  baseFiles: LLMBaseFile[];
+  history: LLMHistoryMessage[];
+  stackChanged: boolean;
+  contextSummary?: string;
+  inspectAnchors?: VisualInspectAnchor[];
+  mentionedFiles?: string[];
+  explicitSkills?: SkillItem[];
+  attachments?: {
+    images?: LLMAttachmentImage[];
+    imageAssets?: LLMSessionImageAsset[];
+    textFiles?: LLMAttachmentTextFile[];
+  };
+  errorContext?: { message: string; stack?: string; consoleLogs?: string[]; autoHeal?: boolean };
+}): {
+  systemPrompt: string;
+  messages: LLMGenerateRequest['messages'];
+} {
+  const feOpt = getFrontendStackOption(params.frontendStack);
+  const beOpt = getBackendStackOption(params.backendStack);
+  const entryFile = getDefaultEntryFile(params.frontendStack, params.backendStack);
+
+  const systemPrompt = [
+    '你是 SnapBuild 双模型协作管线中的【思考模型 / 架构预研专家】。',
+    '你的唯一职责是在执行模型开始编写代码前，先分析用户需求与现有项目上下文，产出一份高密度、可直接落地的中文【架构实现简报】。',
+    '',
+    '## 目标技术栈与沙箱约束',
+    `- 前端：${feOpt.label} (\`${params.frontendStack}\`)`,
+    `- 后端：${beOpt.label} (\`${params.backendStack}\`)`,
+    ...getBriefStackConstraintLines(params.frontendStack, params.backendStack, entryFile),
+    '',
+    '## 输出规范（严格遵守）',
+    '1. 仅输出清晰简洁的结构化中文架构简报，总字数控制在 600~1800 字（绝不超过 3200 字）。',
+    '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（写码将由下游执行模型接力完成）。',
+    '3. 请按以下 4 个小节精炼输出：',
+    '   - **一、核心产品目标与主流程**：界定需求范围、关键用户路径与交互亮点。',
+    '   - **二、文件拆分与模块契约**：列出需新增/修改/删除的文件路径、核心组件/数据接口与职责边界。',
+    '   - **三、状态管理与交互细节**：明确核心数据结构、筛选/表单/边界状态处理及逼真中文初始数据要点。',
+    '   - **四、视觉层次与编译避坑**：指出配色排版重点、图片素材路径（若有 `/__snap_asset__/...`）以及需要提前规避的依赖白名单或类型隐患。',
+  ].join('\n');
+
+  const sections: string[] = [];
+
+  if (params.stackChanged) {
+    sections.push('【技术栈切换】目标技术栈已变更，工作区将按新栈重新初始化。', '');
+  } else if (params.baseFiles.length > 0) {
+    sections.push(`【当前项目已有文件概览（共 ${params.baseFiles.length} 个文件）】`);
+    for (const file of params.baseFiles.slice(0, 35)) {
+      const lineCount = file.content ? file.content.split(/\r?\n/).length : 0;
+      sections.push(`- ${file.path} (${lineCount} 行)`);
+    }
+    sections.push('');
+
+    // 若用户显式 @ 文件或画布点选了具体源码文件，附带精简片段帮助思考模型精准判断改动范围
+    const priorityPaths = new Set<string>(params.mentionedFiles ?? []);
+    for (const anchor of params.inspectAnchors ?? []) {
+      if (anchor.sourceLoc) {
+        const cleanPath = anchor.sourceLoc.replace(/:\d+(?::\d+)?$/, '');
+        if (cleanPath) {
+          priorityPaths.add(cleanPath);
+        }
+      }
+    }
+    if (priorityPaths.size > 0) {
+      let snippetBudget = 4800;
+      const snippetLines: string[] = [];
+      for (const file of params.baseFiles) {
+        if (!priorityPaths.has(file.path) || snippetBudget <= 0) {
+          continue;
+        }
+        const cap = Math.min(2000, snippetBudget);
+        const body =
+          file.content.length > cap
+            ? `${file.content.slice(0, cap)}\n...(已截断)`
+            : file.content;
+        snippetLines.push(`--- ${file.path} ---\n${body}`);
+        snippetBudget -= body.length;
+      }
+      if (snippetLines.length > 0) {
+        sections.push('【重点关联文件片段】', ...snippetLines, '');
+      }
+    }
+  } else {
+    sections.push('【当前项目状态】空工作区（首个版本，需要规划完整目录结构）。', '');
+  }
+
+  if (params.contextSummary && params.contextSummary.trim()) {
+    sections.push('【早期对话记忆摘要】', params.contextSummary.trim().slice(0, 1200), '');
+  }
+
+  const recentHistory = params.history
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0)
+    .slice(-4);
+  if (recentHistory.length > 0) {
+    sections.push('【近期对话脉络】');
+    for (const msg of recentHistory) {
+      const roleLabel = msg.role === 'user' ? '用户' : '助手';
+      const clipped =
+        msg.content.length > 320 ? `${msg.content.slice(0, 320)}...(已截断)` : msg.content;
+      sections.push(`- ${roleLabel}：${clipped.replace(/\s+/g, ' ')}`);
+    }
+    sections.push('');
+  }
+
+  if (params.inspectAnchors && params.inspectAnchors.length > 0) {
+    sections.push('【画布视觉点选定位目标】');
+    for (let i = 0; i < params.inspectAnchors.length; i++) {
+      const a = params.inspectAnchors[i];
+      const loc = a.sourceLoc ? `源码位置：\`${a.sourceLoc}\`` : '源码位置未知';
+      const txt = a.textPreview ? `，文案：「${a.textPreview}」` : '';
+      const sel = a.selectorHint ? `，选择器：\`${a.selectorHint}\`` : '';
+      sections.push(`${i + 1}. <${a.tagName}> ${loc}${txt}${sel}`);
+    }
+    sections.push('');
+  }
+
+  if (params.mentionedFiles && params.mentionedFiles.length > 0) {
+    sections.push(
+      '【用户 @ 显式指定文件】',
+      ...params.mentionedFiles.map((p) => `- \`${p}\``),
+      '',
+    );
+  }
+
+  const imageAssets = params.attachments?.imageAssets ?? [];
+  if (imageAssets.length > 0) {
+    sections.push('【本会话已上传图片素材（执行阶段须直接使用对应 /__snap_asset__/ 地址）】');
+    for (const img of imageAssets.slice(0, 12)) {
+      const dims = img.width && img.height ? `, ${img.width}x${img.height}` : '';
+      sections.push(`- ${img.relativePath} [${img.mimeType}${dims}] -> \`${img.assetUrl}\``);
+    }
+    sections.push('');
+  }
+
+  const textFiles = params.attachments?.textFiles ?? [];
+  if (textFiles.length > 0) {
+    sections.push(`【本会话附带文本/代码参考附件（共 ${textFiles.length} 个）】`);
+    let remaining = 3600;
+    for (const file of textFiles.slice(0, 8)) {
+      sections.push(`- ${file.relativePath} (${file.lineCount} 行, ${file.sizeBytes} B)`);
+      if (file.isCurrentTurn !== false && remaining > 200) {
+        const cap = Math.min(1200, remaining);
+        const excerpt =
+          file.content.length > cap
+            ? `${file.content.slice(0, cap)}\n...(已截断)`
+            : file.content;
+        sections.push(`  摘要预览：\n${excerpt}`);
+        remaining -= excerpt.length;
+      }
+    }
+    sections.push('');
+  }
+
+  if (params.explicitSkills && params.explicitSkills.length > 0) {
+    sections.push('【本轮已显式挂载领域技能】');
+    for (const skill of params.explicitSkills) {
+      sections.push(
+        `- ${skill.name} (\`${skill.slug}\`)：${skill.contentMd.slice(0, 480).replace(/\s+/g, ' ')}`,
+      );
+    }
+    sections.push('');
+  }
+
+  if (params.errorContext) {
+    sections.push(
+      '【待修复编译/运行报错上下文】',
+      `错误信息：${params.errorContext.message.slice(0, 1000)}`,
+      ...(params.errorContext.stack ? [`调用栈：\n${params.errorContext.stack.slice(0, 800)}`] : []),
+      '',
+    );
+  }
+
+  sections.push(`【本轮用户需求】\n${params.userPrompt}`);
+
+  const images = params.attachments?.images;
+  return {
+    systemPrompt,
+    messages: [
+      {
+        role: 'user',
+        content: sections.join('\n'),
+        ...(images && images.length > 0 ? { images } : {}),
+      },
+    ],
+  };
+}
+
+/**
+ * 将思考模型产出的架构简报以独立段落注入执行模型初始消息中，
+ * 不与用户手动批准的 approvedPlanText 混淆，同时保持系统提示词静态前缀 100% 不变以保护 Prompt Cache。
+ */
+export function injectArchitectBriefIntoAgentMessages(
+  messages: LLMAgentMessage[],
+  architectBrief: string | undefined,
+  meta?: { providerName?: string; model?: string },
+): LLMAgentMessage[] {
+  const trimmed = architectBrief?.trim();
+  if (!trimmed || messages.length === 0) {
+    return messages;
+  }
+
+  const bounded =
+    trimmed.length > ARCHITECT_BRIEF_MAX_CHARS
+      ? `${trimmed.slice(0, ARCHITECT_BRIEF_MAX_CHARS - 12).trimEnd()}\n...(已截断)`
+      : trimmed;
+
+  const modelLabel = [meta?.providerName, meta?.model].filter(Boolean).join(' / ');
+  const briefBlock = [
+    '【架构思考简报（由思考模型生成）】',
+    modelLabel
+      ? `（由思考模型 ${modelLabel} 预研生成，请以此为实现蓝图结合虚拟工作区实际文件高效落盘代码并完成 verify_build 校验。）`
+      : '（以下为思考模型预研生成的实现蓝图，请结合虚拟工作区实际文件高效落盘代码并完成 verify_build 校验。）',
+    bounded,
+  ].join('\n');
+
+  const out = [...messages];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const msg = out[i];
+    if (msg.role === 'user') {
+      const marker = '【本轮用户需求】';
+      const idx = msg.content.lastIndexOf(marker);
+      const nextContent =
+        idx !== -1
+          ? `${msg.content.slice(0, idx)}${briefBlock}\n\n${msg.content.slice(idx)}`
+          : `${msg.content}\n\n${briefBlock}`;
+      out[i] = { ...msg, content: nextContent };
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * 从当前虚拟工作区中挑选与报错或近期改动最相关的源码片段（限 4 文件 / 10,000 字符），
+ * 供思考模型在卡壳架构会诊时快速精准定位根因。
+ */
+export function extractRelevantFilesForConsult(
+  fileMap: Map<string, string>,
+  errors: string[],
+  changedFiles: string[],
+  entryFile: string,
+): Array<{ path: string; content: string }> {
+  const maxFiles = 4;
+  const maxPerFileChars = 3000;
+  const maxTotalChars = 10_000;
+
+  const allPaths = Array.from(fileMap.keys());
+  const errorBlob = errors.join('\n').toLowerCase();
+  const orderedPaths: string[] = [];
+  const seen = new Set<string>();
+
+  const tryAdd = (filePath: string) => {
+    if (seen.has(filePath) || !fileMap.has(filePath) || orderedPaths.length >= maxFiles) {
+      return;
+    }
+    seen.add(filePath);
+    orderedPaths.push(filePath);
+  };
+
+  for (const filePath of allPaths) {
+    const lowerPath = filePath.toLowerCase();
+    const baseName = lowerPath.split('/').pop() ?? lowerPath;
+    if (errorBlob.includes(lowerPath) || (baseName.length >= 4 && errorBlob.includes(baseName))) {
+      tryAdd(filePath);
+    }
+  }
+
+  for (const filePath of changedFiles) {
+    tryAdd(filePath);
+  }
+  if (entryFile) {
+    tryAdd(entryFile);
+  }
+  for (const filePath of allPaths) {
+    if (orderedPaths.length >= maxFiles) break;
+    tryAdd(filePath);
+  }
+
+  const out: Array<{ path: string; content: string }> = [];
+  let remainingBudget = maxTotalChars;
+  for (const filePath of orderedPaths) {
+    if (remainingBudget <= 200) {
+      break;
+    }
+    const raw = fileMap.get(filePath) ?? '';
+    const cap = Math.min(maxPerFileChars, remainingBudget);
+    const snippet = raw.length > cap ? `${raw.slice(0, cap)}\n...(已截断)` : raw;
+    out.push({ path: filePath, content: snippet });
+    remainingBudget -= snippet.length;
+  }
+  return out;
+}
+
+/**
+ * 构造卡壳架构会诊（Stuck Consult）的纯文本诊断请求。
+ */
+export function buildStuckConsultRequest(params: {
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  userPrompt: string;
+  triggerReason: 'verify_streak' | 'stuck_loop';
+  verifyErrors: string[];
+  changedFiles: string[];
+  remainingTasks: Array<{ title: string; status: string }>;
+  relevantFileSnippets: Array<{ path: string; content: string }>;
+}): {
+  systemPrompt: string;
+  messages: LLMGenerateRequest['messages'];
+} {
+  const feOpt = getFrontendStackOption(params.frontendStack);
+  const beOpt = getBackendStackOption(params.backendStack);
+  const entryFile = getDefaultEntryFile(params.frontendStack, params.backendStack);
+
+  const systemPrompt = [
+    '你是 SnapBuild 双模型协作管线中的【思考模型 / 卡壳架构会诊专家】。',
+    '下游执行模型在连续写码与编译预检中遇到阻塞，请你基于报错与关键文件片段快速定位根因，并输出可直接执行的中文精确修复指导。',
+    '',
+    '## 目标技术栈与沙箱约束',
+    `- 前端：${feOpt.label} (\`${params.frontendStack}\`)`,
+    `- 后端：${beOpt.label} (\`${params.backendStack}\`)`,
+    ...getBriefStackConstraintLines(params.frontendStack, params.backendStack, entryFile),
+    '',
+    '## 会诊输出规范（严格遵守）',
+    '1. 严禁输出整文件重写源码或 `<snap_artifact>` 标签，总字数控制在 300~1200 字（不超过 2200 字）。',
+    '2. 必须包含：',
+    '   - **根因诊断**：精准指出触发报错或无进展打转的直接技术原因（文件、导入、类型、语法或白名单依赖冲突）。',
+    '   - **更换后的修复策略**：给出跳出死胡同的明确替代方案，禁止重复此前同类微调。',
+    '   - **精确操作步骤**：按顺序列出下一步应修改的文件、关键改动点与验证要点。',
+  ].join('\n');
+
+  const sections: string[] = [
+    `【会诊触发原因】${
+      params.triggerReason === 'verify_streak'
+        ? 'verify_build 编译预检连续失败，执行模型修复受阻'
+        : '执行模型出现连续无进展或重复打转，触发卡壳救援'
+    }`,
+    '',
+    `【原始用户需求摘要】\n${params.userPrompt.slice(0, 800)}`,
+    '',
+  ];
+
+  if (params.verifyErrors.length > 0) {
+    sections.push(
+      '【最近 verify_build 编译报错】',
+      ...params.verifyErrors.slice(0, 8).map((err, idx) => `${idx + 1}. ${err}`),
+      '',
+    );
+  }
+
+  if (params.changedFiles.length > 0) {
+    sections.push(
+      `【当前已变更文件（共 ${params.changedFiles.length} 个）】`,
+      ...params.changedFiles.slice(0, 20).map((p) => `- ${p}`),
+      '',
+    );
+  }
+
+  if (params.remainingTasks.length > 0) {
+    sections.push(
+      '【剩余未完成任务】',
+      ...params.remainingTasks.slice(0, 10).map((t) => `- [${t.status}] ${t.title}`),
+      '',
+    );
+  }
+
+  if (params.relevantFileSnippets.length > 0) {
+    sections.push('【相关源码片段】');
+    for (const file of params.relevantFileSnippets) {
+      sections.push(`--- FILE: ${file.path} ---\n${file.content}\n--- END FILE ---`);
+    }
+    sections.push('');
+  }
+
+  sections.push('请立刻给出根因定位与可落地的修复建议，帮助执行模型在下一轮顺利通过 verify_build。');
+
+  return {
+    systemPrompt,
+    messages: [{ role: 'user', content: sections.join('\n') }],
+  };
+}
+
+export function formatConsultGuidanceMessage(
+  advice: string,
+  meta?: { providerName?: string; model?: string },
+): string {
+  const modelLabel = [meta?.providerName, meta?.model].filter(Boolean).join(' / ');
+  const header = modelLabel
+    ? `【思考模型架构会诊建议（由 ${modelLabel} 生成）】`
+    : '【思考模型架构会诊建议】';
+  return [
+    header,
+    advice.trim(),
+    '',
+    '请严格采纳上述根因诊断与新修复策略，立刻通过 `patch_file` / `write_file` 完成修复并重新运行 `verify_build`，切勿重复此前已失败的修改方式。',
+  ].join('\n');
 }

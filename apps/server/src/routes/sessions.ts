@@ -130,6 +130,15 @@ const generateRequestSchema = z
       .max(10, '单次最多 @ 引用 10 个文件')
       .optional(),
     approvedPlanText: z.string().max(4000).optional(),
+    routingOverride: z
+      .object({
+        thinkingProviderId: z.string().trim().max(80).nullable().optional(),
+        thinkingModel: z.string().trim().max(160).nullable().optional(),
+        executionProviderId: z.string().trim().max(80).nullable().optional(),
+        executionModel: z.string().trim().max(160).nullable().optional(),
+        enableDualAgent: z.boolean().optional(),
+      })
+      .optional(),
     errorContext: z
       .object({
         message: z.string().min(1).max(4000),

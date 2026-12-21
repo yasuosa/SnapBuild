@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type {
   DeleteCustomProviderResponse,
+  ModelRoutingResponse,
   ProviderSettingsItem,
   ProviderSettingsListResponse,
   TestProviderResponse,
@@ -23,6 +24,7 @@ import {
   toggleUserByokMode,
   updateUserByokProvider,
 } from '../services/byokService.js';
+import { modelRoutingService } from '../services/modelRoutingService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -76,6 +78,19 @@ const testProviderSchema = z
     clearSecrets: z.array(z.string()).optional(),
   })
   .optional();
+
+const modelRoleSlotSchema = z.object({
+  providerId: z.string().trim().max(80, '模型提供方标识不能超过 80 字符').nullable(),
+  model: z.string().trim().max(160, '模型名称不能超过 160 字符').nullable().optional(),
+});
+
+const updateModelRoutingSchema = z.object({
+  enableDualAgent: z.boolean().optional(),
+  enableStuckConsult: z.boolean().optional(),
+  thinking: modelRoleSlotSchema.optional(),
+  execution: modelRoleSlotSchema.optional(),
+  speech: modelRoleSlotSchema.optional(),
+});
 
 /**
  * 对非管理员请求脱敏全局 Provider 配置：隐藏 maskedSecrets 与自定义代理 URL，
@@ -134,7 +149,42 @@ export function createSettingsRoutes(): Hono {
       activeProviderId: providerRegistry.getActiveProviderId(),
       canEditGlobal: isAdmin,
       allowUserByok,
+      modelRouting: modelRoutingService.getConfig(db),
+      speechCapabilities: modelRoutingService.resolveSpeechCapabilities(db),
     };
+    return c.json(body);
+  });
+
+  router.get('/settings/model-routing', (c) => {
+    const db = getDb();
+    const isAdmin = isAdminRequest(c);
+    const body: ModelRoutingResponse = modelRoutingService.getModelRoutingResponse(db, isAdmin);
+    return c.json(body);
+  });
+
+  router.put('/settings/model-routing', requireAdminRoleMiddleware, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = updateModelRoutingSchema.parse(raw);
+    const db = getDb();
+    const updated = modelRoutingService.updateConfig(db, input);
+
+    recordAdminConfigAudit(c, 'admin.model_routing.update', 'model_routing', 'global', {
+      enableDualAgent: updated.enableDualAgent,
+      enableStuckConsult: updated.enableStuckConsult,
+      thinkingProviderId: updated.thinking.providerId,
+      thinkingModel: updated.thinking.model ?? null,
+      executionProviderId: updated.execution.providerId,
+      executionModel: updated.execution.model ?? null,
+      speechProviderId: updated.speech.providerId,
+      speechModel: updated.speech.model ?? null,
+    });
+
+    const body: ModelRoutingResponse = modelRoutingService.getModelRoutingResponse(db, true);
     return c.json(body);
   });
 
