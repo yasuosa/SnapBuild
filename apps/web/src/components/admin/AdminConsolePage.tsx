@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   ArrowLeft,
+  Blocks,
+  Cpu,
   Eye,
   EyeOff,
   KeyRound,
@@ -27,41 +28,111 @@ import { cn } from '../../lib/cn';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
 import { AdminAuditPanel } from './AdminAuditPanel';
-import { AdminHealthPanel } from './AdminHealthPanel';
+import {
+  AdminExtensionsPanel,
+  type AdminExtensionsSubTab,
+} from './AdminExtensionsPanel';
+import { AdminModelsPanel } from './AdminModelsPanel';
 import { AdminOverviewPanel } from './AdminOverviewPanel';
 import { AdminSettingsPanel } from './AdminSettingsPanel';
 import { AdminSharesPanel } from './AdminSharesPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 
-type AdminTab = 'overview' | 'shares' | 'users' | 'health' | 'audit' | 'settings';
+type AdminTab = 'overview' | 'shares' | 'users' | 'models' | 'extensions' | 'audit' | 'settings';
 
-const NAV_ITEMS: Array<{
+interface AdminNavItem {
   id: AdminTab;
   label: string;
   description: string;
   icon: typeof LayoutDashboard;
+}
+
+const NAV_GROUPS: Array<{
+  title: string;
+  items: AdminNavItem[];
 }> = [
-  { id: 'overview', label: '运营概览', description: '全站指标、趋势与存储', icon: LayoutDashboard },
-  { id: 'shares', label: '分享审核', description: '沙箱直览与上下架处置', icon: Share2 },
-  { id: 'users', label: '用户管理', description: '账号检索、封禁处置与设备下线', icon: Users },
-  { id: 'health', label: '插件与 MCP', description: 'Worker 存活与测活诊断', icon: Activity },
-  { id: 'audit', label: '运行与审计', description: '任务轨迹回放与操作日志', icon: ScrollText },
-  { id: 'settings', label: '站点与备份', description: '热生效策略与在线热备', icon: SlidersHorizontal },
+  {
+    title: '运营与治理',
+    items: [
+      { id: 'overview', label: '运营概览', description: '全站指标、趋势与存储', icon: LayoutDashboard },
+      { id: 'shares', label: '分享审核', description: '沙箱直览与上下架处置', icon: Share2 },
+      { id: 'users', label: '用户管理', description: '账号检索、封禁处置与设备下线', icon: Users },
+    ],
+  },
+  {
+    title: 'AI 与能力配置',
+    items: [
+      { id: 'models', label: '模型与 API', description: '全站托管模型提供方与加密密钥', icon: Cpu },
+      {
+        id: 'extensions',
+        label: '能力与扩展',
+        description: 'Skill 技能库、MCP 连接器与插件市场健康',
+        icon: Blocks,
+      },
+    ],
+  },
+  {
+    title: '运维与审计',
+    items: [
+      { id: 'audit', label: '运行与审计', description: '任务轨迹回放与操作日志', icon: ScrollText },
+      { id: 'settings', label: '站点与备份', description: '热生效策略与在线热备', icon: SlidersHorizontal },
+    ],
+  },
 ];
 
-function parseTabFromPathname(pathname: string): AdminTab {
+const ALL_NAV_ITEMS: AdminNavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+
+function parseExtensionsSubTab(search: string): AdminExtensionsSubTab {
+  const params = new URLSearchParams(search);
+  const tab = params.get('tab');
+  if (tab === 'skills' || tab === 'mcp' || tab === 'plugins') {
+    return tab;
+  }
+  return 'skills';
+}
+
+function parseAdminRoute(
+  pathname: string,
+  search: string,
+): {
+  tab: AdminTab;
+  extensionsSubTab: AdminExtensionsSubTab;
+  redirectedFromHealth: boolean;
+} {
   const seg = pathname.replace(/^\/admin\/?/, '').split('/')[0] ?? '';
+  if (seg === 'health') {
+    return {
+      tab: 'extensions',
+      extensionsSubTab: 'plugins',
+      redirectedFromHealth: true,
+    };
+  }
+  if (seg === 'extensions') {
+    return {
+      tab: 'extensions',
+      extensionsSubTab: parseExtensionsSubTab(search),
+      redirectedFromHealth: false,
+    };
+  }
   if (
     seg === 'overview' ||
     seg === 'shares' ||
     seg === 'users' ||
-    seg === 'health' ||
+    seg === 'models' ||
     seg === 'audit' ||
     seg === 'settings'
   ) {
-    return seg;
+    return {
+      tab: seg,
+      extensionsSubTab: 'skills',
+      redirectedFromHealth: false,
+    };
   }
-  return 'overview';
+  return {
+    tab: 'overview',
+    extensionsSubTab: 'skills',
+    redirectedFromHealth: false,
+  };
 }
 
 function SnapBuildAdminMark() {
@@ -256,38 +327,87 @@ export function AdminConsolePage() {
   const [rateLimited, setRateLimited] = useState(false);
 
   // Admin Shell 状态
-  const [activeTab, setActiveTab] = useState<AdminTab>(() =>
-    typeof window !== 'undefined' ? parseTabFromPathname(window.location.pathname) : 'overview',
+  const [initialRoute] = useState(() =>
+    typeof window !== 'undefined'
+      ? parseAdminRoute(window.location.pathname, window.location.search)
+      : {
+          tab: 'overview' as AdminTab,
+          extensionsSubTab: 'skills' as AdminExtensionsSubTab,
+          redirectedFromHealth: false,
+        },
+  );
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialRoute.tab);
+  const [extensionsSubTab, setExtensionsSubTab] = useState<AdminExtensionsSubTab>(
+    initialRoute.extensionsSubTab,
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [reportedBadgeCount, setReportedBadgeCount] = useState(0);
 
+  // 兼容旧版 /admin/health 地址：自动规范化为 /admin/extensions?tab=plugins
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (initialRoute.redirectedFromHealth) {
+      window.history.replaceState(null, '', '/admin/extensions?tab=plugins');
+    }
+  }, [initialRoute.redirectedFromHealth]);
+
   useEffect(() => {
     if (!authStatus?.authenticated) {
       document.title = 'SnapBuild · 管理后台';
       return;
     }
-    const nav = NAV_ITEMS.find((n) => n.id === activeTab);
+    const nav = ALL_NAV_ITEMS.find((n) => n.id === activeTab);
     document.title = nav ? `SnapBuild · ${nav.label} · 管理后台` : 'SnapBuild · 管理后台';
   }, [activeTab, authStatus?.authenticated]);
 
   useEffect(() => {
     const onPopState = () => {
-      setActiveTab(parseTabFromPathname(window.location.pathname));
+      const parsed = parseAdminRoute(window.location.pathname, window.location.search);
+      setActiveTab(parsed.tab);
+      if (parsed.tab === 'extensions') {
+        setExtensionsSubTab(parsed.extensionsSubTab);
+      }
+      if (parsed.redirectedFromHealth) {
+        window.history.replaceState(null, '', '/admin/extensions?tab=plugins');
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigateTab = useCallback((tab: AdminTab) => {
-    setActiveTab(tab);
-    setMobileNavOpen(false);
+  const navigateTab = useCallback(
+    (tab: AdminTab, options?: { extensionsTab?: AdminExtensionsSubTab }) => {
+      const nextSubTab = options?.extensionsTab ?? extensionsSubTab;
+      setActiveTab(tab);
+      if (tab === 'extensions' && options?.extensionsTab) {
+        setExtensionsSubTab(options.extensionsTab);
+      }
+      setMobileNavOpen(false);
+      if (typeof window !== 'undefined') {
+        const targetUrl =
+          tab === 'overview'
+            ? '/admin'
+            : tab === 'extensions'
+              ? `/admin/extensions?tab=${nextSubTab}`
+              : `/admin/${tab}`;
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (currentUrl !== targetUrl) {
+          window.history.pushState(null, '', targetUrl);
+        }
+      }
+    },
+    [extensionsSubTab],
+  );
+
+  const handleExtensionsSubTabChange = useCallback((nextSub: AdminExtensionsSubTab) => {
+    setExtensionsSubTab(nextSub);
     if (typeof window !== 'undefined') {
-      const targetPath = tab === 'overview' ? '/admin' : `/admin/${tab}`;
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState(null, '', targetPath);
+      const targetUrl = `/admin/extensions?tab=${nextSub}`;
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (currentUrl !== targetUrl) {
+        window.history.replaceState(null, '', targetUrl);
       }
     }
   }, []);
@@ -679,11 +799,11 @@ export function AdminConsolePage() {
   }
 
   // 已认证：Admin Shell
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const currentNav = ALL_NAV_ITEMS.find((n) => n.id === activeTab) ?? ALL_NAV_ITEMS[0];
   const isEnvManaged = authStatus.passwordSource === 'env';
 
   const navRail = (
-    <aside className="flex h-full w-[220px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
+    <aside className="flex h-full w-[224px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
       {/* 品牌头 */}
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
         <div className="flex items-center gap-2">
@@ -704,41 +824,48 @@ export function AdminConsolePage() {
         </button>
       </div>
 
-      {/* 6 大功能模块导航 */}
-      <nav className="flex-1 space-y-1 overflow-y-auto p-2.5">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => navigateTab(item.id)}
-              className={cn(
-                'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer',
-                active
-                  ? 'border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
-                  : 'border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-              )}
-            >
-              <span className="flex min-w-0 items-center gap-2.5">
-                <Icon
+      {/* 3 组 7 项分组功能模块导航 */}
+      <nav className="flex-1 space-y-4 overflow-y-auto p-2.5">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.title} className="space-y-1">
+            <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)]">
+              {group.title}
+            </div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateTab(item.id)}
                   className={cn(
-                    'h-4 w-4 shrink-0',
-                    active ? 'text-[var(--accent-focus)]' : 'text-[var(--text-muted)]',
+                    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer',
+                    active
+                      ? 'border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                      : 'border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                   )}
-                />
-                <span className="truncate text-[12.5px] font-medium">{item.label}</span>
-              </span>
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon
+                      className={cn(
+                        'h-4 w-4 shrink-0',
+                        active ? 'text-[var(--accent-focus)]' : 'text-[var(--text-muted)]',
+                      )}
+                    />
+                    <span className="truncate text-[12.5px] font-medium">{item.label}</span>
+                  </span>
 
-              {item.id === 'shares' && reportedBadgeCount > 0 && (
-                <span className="shrink-0 rounded-full bg-[var(--status-danger)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold leading-none text-white">
-                  {reportedBadgeCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
+                  {item.id === 'shares' && reportedBadgeCount > 0 && (
+                    <span className="shrink-0 rounded-full bg-[var(--status-danger)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold leading-none text-white">
+                      {reportedBadgeCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </nav>
 
       {/* 底部返回主工作台链接 */}
@@ -859,16 +986,26 @@ export function AdminConsolePage() {
             {activeTab === 'overview' && (
               <AdminOverviewPanel
                 onUnauthorized={handleUnauthorized}
-                onNavigateTab={navigateTab}
+                onNavigateTab={(tab) => navigateTab(tab)}
                 onReportedCountChange={setReportedBadgeCount}
               />
             )}
             {activeTab === 'shares' && <AdminSharesPanel onUnauthorized={handleUnauthorized} />}
             {activeTab === 'users' && <AdminUsersPanel onUnauthorized={handleUnauthorized} />}
-            {activeTab === 'health' && (
-              <AdminHealthPanel
+            {activeTab === 'models' && (
+              <AdminModelsPanel
                 onUnauthorized={handleUnauthorized}
                 onNavigateSettings={() => navigateTab('settings')}
+                onNavigatePlugins={() => navigateTab('extensions', { extensionsTab: 'plugins' })}
+              />
+            )}
+            {activeTab === 'extensions' && (
+              <AdminExtensionsPanel
+                subTab={extensionsSubTab}
+                onSubTabChange={handleExtensionsSubTabChange}
+                onUnauthorized={handleUnauthorized}
+                onNavigateSettings={() => navigateTab('settings')}
+                onNavigateModels={() => navigateTab('models')}
               />
             )}
             {activeTab === 'audit' && <AdminAuditPanel onUnauthorized={handleUnauthorized} />}

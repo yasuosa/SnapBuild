@@ -23,6 +23,9 @@ export interface SkillItem {
   files?: SkillFileEntry[];
   hasScripts?: boolean;
   pluginId?: string | null;
+  ownerId?: string | null;
+  scope?: 'global' | 'personal';
+  canEdit?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -36,6 +39,7 @@ export interface CreateSkillRequest {
   stacks?: Array<FrontendStack | BackendStack>;
   tags?: string[];
   enabled?: boolean;
+  scope?: 'global' | 'personal';
 }
 
 export interface UpdateSkillRequest {

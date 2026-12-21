@@ -7,6 +7,9 @@ import type {
   AgentToolSource,
   ApprovalDecision,
   ApprovalRiskLevel,
+  AskUserQuestionItem,
+  QuestionResolutionStatus,
+  QuestionTimeoutAction,
 } from './agent.js';
 import type { TokenUsage, Version, VersionFile } from './models.js';
 
@@ -75,6 +78,35 @@ export type GenerateSSEEvent =
         callId: string;
         decision: ApprovalDecision;
         reason?: string;
+      };
+    }
+  | {
+      event: 'question_required';
+      data: {
+        runId: string;
+        questionId: string;
+        stepIndex: number;
+        callId: string;
+        title?: string;
+        questions: AskUserQuestionItem[];
+        expiresAt: number;
+        timeoutAction: QuestionTimeoutAction;
+      };
+    }
+  | {
+      event: 'question_resolved';
+      data: {
+        runId: string;
+        questionId: string;
+        callId: string;
+        status: QuestionResolutionStatus;
+        summary: string;
+        answers?: Array<{
+          questionId: string;
+          header?: string;
+          selectedLabels: string[];
+          customText?: string;
+        }>;
       };
     }
   | {

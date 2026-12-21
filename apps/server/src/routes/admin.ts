@@ -57,12 +57,14 @@ import {
   MAX_DAILY_TOKEN_LIMIT,
   MAX_GENERATE_RATE_LIMIT_PER_MIN,
   MAX_GUEST_TRIAL_RUNS,
+  MAX_QUESTION_TIMEOUT_SEC,
   MAX_TOTAL_AGENT_STEPS_LIMIT,
   MIN_AGENT_DURATION_SEC,
   MIN_AGENT_STEPS,
   MIN_AUTO_BACKUP_INTERVAL_HOURS,
   MIN_AUTO_BACKUP_RETENTION_COUNT,
   MIN_AUTO_CONTINUATIONS,
+  MIN_QUESTION_TIMEOUT_SEC,
 } from '../services/siteConfigService.js';
 import { createSafeFileWebStream } from '../utils/fileStream.js';
 import { AppError } from '../utils/httpError.js';
@@ -178,6 +180,16 @@ const siteOpsPatchSchema = z.object({
     .min(MIN_AUTO_BACKUP_RETENTION_COUNT, `自动备份保留份数不能小于 ${MIN_AUTO_BACKUP_RETENTION_COUNT}`)
     .max(MAX_AUTO_BACKUP_RETENTION_COUNT, `自动备份保留份数不能超过 ${MAX_AUTO_BACKUP_RETENTION_COUNT}`)
     .optional(),
+  questionTimeoutSec: z
+    .number()
+    .int('反问等待超时秒数必须为整数')
+    .min(MIN_QUESTION_TIMEOUT_SEC, `反问等待超时不能小于 ${MIN_QUESTION_TIMEOUT_SEC} 秒`)
+    .max(MAX_QUESTION_TIMEOUT_SEC, `反问等待超时不能超过 ${MAX_QUESTION_TIMEOUT_SEC} 秒`)
+    .optional(),
+  questionTimeoutAction: z.enum(['auto_proceed', 'pause_wait']).optional(),
+  allowUserCustomSkills: z.boolean().optional(),
+  allowUserCustomMcp: z.boolean().optional(),
+  allowUserSkillScripts: z.boolean().optional(),
 });
 
 const updateAdminUserSchema = z.object({

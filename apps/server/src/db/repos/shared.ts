@@ -9,6 +9,8 @@ import {
   type AgentTaskItem,
   type AgentTaskStatus,
   type AgentToolSource,
+  type AskUserQuestionItem,
+  type AskUserQuestionOption,
   type AttachmentKind,
   type BackendStack,
   type CustomTemplateItem,
@@ -30,6 +32,7 @@ import {
   type MessageRole,
   type MessageStatus,
   type OAuthAccountItem,
+  type PausedQuestionPayload,
   type PluginKind,
   type PluginManifest,
   type PluginPermission,
@@ -336,6 +339,7 @@ export const MAX_CHECKPOINT_JSON_BYTES = 16 * 1024;
 
 const VALID_STOP_REASONS = new Set<AgentStopReason>([
   'completed',
+  'awaiting_question',
   'max_steps',
   'max_duration',
   'stuck_loop',
@@ -344,6 +348,69 @@ const VALID_STOP_REASONS = new Set<AgentStopReason>([
   'aborted',
   'error',
 ]);
+
+function normalizePausedQuestion(raw: unknown): PausedQuestionPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const questionId = typeof obj.questionId === 'string' ? obj.questionId.trim().slice(0, 80) : '';
+  if (!questionId || !Array.isArray(obj.questions)) {
+    return null;
+  }
+  const questions: AskUserQuestionItem[] = [];
+  for (const item of obj.questions) {
+    if (questions.length >= 4) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const qObj = item as Record<string, unknown>;
+    const id = typeof qObj.id === 'string' ? qObj.id.trim().slice(0, 48) : '';
+    const header = typeof qObj.header === 'string' ? qObj.header.trim().slice(0, 48) : '';
+    const question = typeof qObj.question === 'string' ? qObj.question.trim().slice(0, 320) : '';
+    const selectionMode = qObj.selectionMode === 'multi' ? 'multi' : 'single';
+    if (!id || !question || !Array.isArray(qObj.options)) continue;
+    const options: AskUserQuestionOption[] = [];
+    for (const opt of qObj.options) {
+      if (options.length >= 6) break;
+      if (!opt || typeof opt !== 'object' || Array.isArray(opt)) continue;
+      const oObj = opt as Record<string, unknown>;
+      const label = typeof oObj.label === 'string' ? oObj.label.trim().slice(0, 100) : '';
+      if (!label) continue;
+      const description =
+        typeof oObj.description === 'string' && oObj.description.trim()
+          ? oObj.description.trim().slice(0, 180)
+          : undefined;
+      options.push({
+        label,
+        ...(description ? { description } : {}),
+        ...(oObj.recommended === true ? { recommended: true } : {}),
+      });
+    }
+    if (options.length < 2) continue;
+    questions.push({
+      id,
+      header: header || `问题 ${questions.length + 1}`,
+      question,
+      selectionMode,
+      options,
+      ...(qObj.allowCustomText === false ? { allowCustomText: false } : { allowCustomText: true }),
+    });
+  }
+  if (questions.length === 0) {
+    return null;
+  }
+  const title =
+    typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 80) : undefined;
+  const createdAt =
+    typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+      ? Math.floor(obj.createdAt)
+      : Date.now();
+  return {
+    questionId,
+    ...(title ? { title } : {}),
+    questions,
+    createdAt,
+  };
+}
 
 function normalizeTaskList(raw: unknown, maxItems = 20, maxTitleLen = 120): AgentTaskItem[] {
   if (!Array.isArray(raw)) {
@@ -398,6 +465,7 @@ export function parseCheckpointJson(raw: unknown): AgentRunCheckpoint | null {
     typeof obj.stuckHint === 'string' && obj.stuckHint.trim()
       ? obj.stuckHint.trim().slice(0, 300)
       : undefined;
+  const pausedQuestion = normalizePausedQuestion(obj.pausedQuestion);
 
   return {
     version: 1,
@@ -410,6 +478,7 @@ export function parseCheckpointJson(raw: unknown): AgentRunCheckpoint | null {
     changedFiles,
     continuationDepth,
     ...(stuckHint ? { stuckHint } : {}),
+    ...(pausedQuestion ? { pausedQuestion } : {}),
   };
 }
 
@@ -432,6 +501,7 @@ export function toCheckpointSummary(
     changedFilesCount: cp.changedFiles.length,
     continuationDepth: cp.continuationDepth,
     ...(cp.stuckHint ? { stuckHint: cp.stuckHint } : {}),
+    ...(cp.pausedQuestion ? { pausedQuestion: cp.pausedQuestion } : {}),
   };
 }
 
@@ -442,6 +512,7 @@ export function serializeCheckpointBounded(
   cp: AgentRunCheckpoint,
   maxBytes = MAX_CHECKPOINT_JSON_BYTES,
 ): string {
+  const pausedQuestion = normalizePausedQuestion(cp.pausedQuestion);
   const clone: AgentRunCheckpoint = {
     version: 1,
     originalPrompt: cp.originalPrompt.trim().slice(0, 1500),
@@ -464,6 +535,7 @@ export function serializeCheckpointBounded(
     ...(cp.stuckHint && cp.stuckHint.trim()
       ? { stuckHint: cp.stuckHint.trim().slice(0, 300) }
       : {}),
+    ...(pausedQuestion ? { pausedQuestion } : {}),
   };
 
   let serialized = JSON.stringify(clone);
@@ -530,6 +602,7 @@ export function serializeCheckpointBounded(
     lastVerifyErrors: [],
     changedFiles: [],
     continuationDepth: clone.continuationDepth,
+    ...(clone.pausedQuestion ? { pausedQuestion: clone.pausedQuestion } : {}),
   } satisfies AgentRunCheckpoint);
 }
 
@@ -675,6 +748,7 @@ export function mapSkillRecordRow(row: Row): SkillRecord {
     files,
     hasScripts,
     pluginId: row.plugin_id == null ? null : String(row.plugin_id),
+    ownerId: row.owner_id == null ? null : String(row.owner_id),
     storageDir: row.storage_dir == null ? null : String(row.storage_dir),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
@@ -767,6 +841,7 @@ export function mapMcpServerRecordRow(row: Row): McpServerRecord {
     lastError: row.last_error == null ? null : String(row.last_error),
     lastCheckedAt: row.last_checked_at == null ? null : Number(row.last_checked_at),
     pluginId: row.plugin_id == null ? null : String(row.plugin_id),
+    ownerId: row.owner_id == null ? null : String(row.owner_id),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };

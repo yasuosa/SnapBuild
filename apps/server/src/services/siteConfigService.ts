@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {
   AnnouncementType,
   PublicSiteConfigResponse,
+  QuestionTimeoutAction,
   SiteOpsConfig,
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
@@ -26,6 +27,8 @@ export const MIN_AUTO_BACKUP_INTERVAL_HOURS = 1;
 export const MAX_AUTO_BACKUP_INTERVAL_HOURS = 168;
 export const MIN_AUTO_BACKUP_RETENTION_COUNT = 1;
 export const MAX_AUTO_BACKUP_RETENTION_COUNT = 30;
+export const MIN_QUESTION_TIMEOUT_SEC = 60;
+export const MAX_QUESTION_TIMEOUT_SEC = 600;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 
 export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
@@ -51,6 +54,11 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   autoBackupEnabled: true,
   autoBackupIntervalHours: 24,
   autoBackupRetentionCount: 7,
+  questionTimeoutSec: 300,
+  questionTimeoutAction: 'auto_proceed',
+  allowUserCustomSkills: true,
+  allowUserCustomMcp: true,
+  allowUserSkillScripts: false,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -77,6 +85,11 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     autoBackupEnabled: cfg.autoBackupEnabled,
     autoBackupIntervalHours: cfg.autoBackupIntervalHours,
     autoBackupRetentionCount: cfg.autoBackupRetentionCount,
+    questionTimeoutSec: cfg.questionTimeoutSec,
+    questionTimeoutAction: cfg.questionTimeoutAction,
+    allowUserCustomSkills: cfg.allowUserCustomSkills,
+    allowUserCustomMcp: cfg.allowUserCustomMcp,
+    allowUserSkillScripts: cfg.allowUserSkillScripts,
   };
 }
 
@@ -205,6 +218,26 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   ) {
     base.autoBackupRetentionCount = obj.autoBackupRetentionCount;
   }
+  if (
+    typeof obj.questionTimeoutSec === 'number' &&
+    Number.isInteger(obj.questionTimeoutSec) &&
+    obj.questionTimeoutSec >= MIN_QUESTION_TIMEOUT_SEC &&
+    obj.questionTimeoutSec <= MAX_QUESTION_TIMEOUT_SEC
+  ) {
+    base.questionTimeoutSec = obj.questionTimeoutSec;
+  }
+  if (obj.questionTimeoutAction === 'auto_proceed' || obj.questionTimeoutAction === 'pause_wait') {
+    base.questionTimeoutAction = obj.questionTimeoutAction;
+  }
+  if (typeof obj.allowUserCustomSkills === 'boolean') {
+    base.allowUserCustomSkills = obj.allowUserCustomSkills;
+  }
+  if (typeof obj.allowUserCustomMcp === 'boolean') {
+    base.allowUserCustomMcp = obj.allowUserCustomMcp;
+  }
+  if (typeof obj.allowUserSkillScripts === 'boolean') {
+    base.allowUserSkillScripts = obj.allowUserSkillScripts;
+  }
 
   return base;
 }
@@ -232,6 +265,11 @@ export interface SiteOpsConfigPatch {
   autoBackupEnabled?: boolean;
   autoBackupIntervalHours?: number;
   autoBackupRetentionCount?: number;
+  questionTimeoutSec?: number;
+  questionTimeoutAction?: QuestionTimeoutAction;
+  allowUserCustomSkills?: boolean;
+  allowUserCustomMcp?: boolean;
+  allowUserSkillScripts?: boolean;
 }
 
 class SiteConfigService {
@@ -260,6 +298,9 @@ class SiteConfigService {
       requireEmailVerification: cfg.requireEmailVerification,
       allowUserByok: cfg.allowUserByok,
       allowGuestTrialRuns: cfg.allowGuestTrialRuns,
+      allowUserCustomSkills: cfg.allowUserCustomSkills,
+      allowUserCustomMcp: cfg.allowUserCustomMcp,
+      allowUserSkillScripts: cfg.allowUserSkillScripts,
     };
   }
 
@@ -470,6 +511,43 @@ class SiteConfigService {
         );
       }
       next.autoBackupRetentionCount = patch.autoBackupRetentionCount;
+    }
+    if (patch.questionTimeoutSec !== undefined) {
+      if (
+        typeof patch.questionTimeoutSec !== 'number' ||
+        !Number.isInteger(patch.questionTimeoutSec) ||
+        patch.questionTimeoutSec < MIN_QUESTION_TIMEOUT_SEC ||
+        patch.questionTimeoutSec > MAX_QUESTION_TIMEOUT_SEC
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          `questionTimeoutSec 必须为 ${MIN_QUESTION_TIMEOUT_SEC}~${MAX_QUESTION_TIMEOUT_SEC} 之间的整数`,
+        );
+      }
+      next.questionTimeoutSec = patch.questionTimeoutSec;
+    }
+    if (patch.questionTimeoutAction !== undefined) {
+      if (
+        patch.questionTimeoutAction !== 'auto_proceed' &&
+        patch.questionTimeoutAction !== 'pause_wait'
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_SITE_CONFIG',
+          'questionTimeoutAction 仅支持 auto_proceed 或 pause_wait',
+        );
+      }
+      next.questionTimeoutAction = patch.questionTimeoutAction;
+    }
+    if (patch.allowUserCustomSkills !== undefined) {
+      next.allowUserCustomSkills = Boolean(patch.allowUserCustomSkills);
+    }
+    if (patch.allowUserCustomMcp !== undefined) {
+      next.allowUserCustomMcp = Boolean(patch.allowUserCustomMcp);
+    }
+    if (patch.allowUserSkillScripts !== undefined) {
+      next.allowUserSkillScripts = Boolean(patch.allowUserSkillScripts);
     }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);

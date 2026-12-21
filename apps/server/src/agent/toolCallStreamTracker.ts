@@ -345,8 +345,30 @@ export class ToolCallStreamTracker {
   private readonly slots = new Map<number, SlotState>();
   private activeSlotIndex: number | null = null;
   private readonly ignoredIndices = new Set<number>();
+  private suppressFileStreams = false;
 
   constructor(private readonly opts: ToolCallStreamTrackerOptions) {}
+
+  hasSuppressedFileStreams(): boolean {
+    return this.suppressFileStreams;
+  }
+
+  private activateFileStreamSuppression(): void {
+    if (this.suppressFileStreams) {
+      return;
+    }
+    // 一旦同轮检测到 ask_user_question，立即抑制后续写文件流，避免右侧代码画布闪现将被延后跳过的未落地文件
+    this.suppressFileStreams = true;
+    for (const slot of this.slots.values()) {
+      slot.scanner.setTrackContent(false);
+      slot.pendingContentBeforePath = '';
+      slot.pendingDeltaChunk = '';
+      if (slot.fileStartEmitted && !slot.fileEndEmitted && slot.sanitizedFilePath) {
+        slot.fileEndEmitted = true;
+        this.opts.onFileEnd(slot.sanitizedFilePath);
+      }
+    }
+  }
 
   pushDelta(delta: {
     index: number;
@@ -378,6 +400,9 @@ export class ToolCallStreamTracker {
       }
 
       const initialName = delta.name?.trim() ?? '';
+      if (initialName === 'ask_user_question') {
+        this.activateFileStreamSuppression();
+      }
       slot = this.createSlot(index, delta.callId, initialName);
       this.slots.set(index, slot);
     }
@@ -391,7 +416,10 @@ export class ToolCallStreamTracker {
       const nextName = delta.name.trim();
       if (nextName && nextName !== slot.name) {
         slot.name = nextName;
-        slot.scanner.setTrackContent(slot.name === 'write_file');
+        if (slot.name === 'ask_user_question') {
+          this.activateFileStreamSuppression();
+        }
+        slot.scanner.setTrackContent(!this.suppressFileStreams && slot.name === 'write_file');
       }
     }
 
@@ -457,7 +485,9 @@ export class ToolCallStreamTracker {
       contentCompleted: false,
     };
 
-    slot.scanner = new IncrementalToolArgsScanner(name === 'write_file', {
+    slot.scanner = new IncrementalToolArgsScanner(
+      !this.suppressFileStreams && name === 'write_file',
+      {
       onMetaField: (key, value) => {
         slot.meta[key] = value;
         if ((key === 'path' || key === 'filePath' || key === 'file') && slot.name === 'write_file') {
@@ -486,7 +516,7 @@ export class ToolCallStreamTracker {
   }
 
   private tryStartWriteFileStream(slot: SlotState, rawPath: string): void {
-    if (slot.fileStartEmitted) return;
+    if (this.suppressFileStreams || slot.fileStartEmitted) return;
     let cleanPath: string;
     try {
       cleanPath = sanitizeFilePath(rawPath);
@@ -508,7 +538,7 @@ export class ToolCallStreamTracker {
   }
 
   private handleContentDelta(slot: SlotState, textDelta: string): void {
-    if (!textDelta || slot.name !== 'write_file') return;
+    if (this.suppressFileStreams || !textDelta || slot.name !== 'write_file') return;
 
     if (!slot.fileStartEmitted) {
       if (slot.pendingContentBeforePath.length < MAX_PENDING_CONTENT_BUFFER) {
@@ -532,7 +562,12 @@ export class ToolCallStreamTracker {
   }
 
   private flushSlotContent(slot: SlotState, force: boolean): void {
-    if (!slot.fileStartEmitted || !slot.sanitizedFilePath || !slot.pendingDeltaChunk) {
+    if (
+      this.suppressFileStreams ||
+      !slot.fileStartEmitted ||
+      !slot.sanitizedFilePath ||
+      !slot.pendingDeltaChunk
+    ) {
       return;
     }
     const now = Date.now();

@@ -4,8 +4,11 @@ import type {
   AgentRunCheckpointSummary,
   AgentStopReason,
   ApprovalDecision,
+  AskUserQuestionItem,
   GenerationRun,
   Message,
+  QuestionAnswerItem,
+  QuestionResolutionStatus,
   Session,
   SessionSummary,
   Version,
@@ -490,6 +493,113 @@ export function formatApprovalDecisionSummary(
             ? '等待确认超时，已自动跳过'
             : '生成已中止，审批取消';
   return reason?.trim() ? `${base}：${reason.trim()}` : base;
+}
+
+export function formatQuestionResolutionSummary(
+  status: QuestionResolutionStatus,
+  summary?: string,
+): string {
+  const cleaned = summary?.trim();
+  if (cleaned) return cleaned;
+  switch (status) {
+    case 'answered':
+      return '已确认需求细节';
+    case 'skipped':
+      return '已跳过提问，按推荐方案继续';
+    case 'timeout_auto_proceed':
+      return '等待回答超时，已按推荐方案继续';
+    case 'timeout_paused':
+      return '等待回答超时，已暂停并保存进度';
+    case 'aborted':
+      return '生成已中止，提问取消';
+  }
+}
+
+export function buildQuestionAnswersPreview(
+  questions: AskUserQuestionItem[],
+  action: 'submit' | 'skip',
+  answers?: QuestionAnswerItem[],
+  freeformReply?: string,
+): {
+  summary: string;
+  formattedAnswers: Array<{
+    questionId: string;
+    header?: string;
+    selectedLabels: string[];
+    customText?: string;
+  }>;
+} {
+  if (action === 'skip') {
+    return {
+      summary: '已跳过提问，按推荐方案继续',
+      formattedAnswers: [],
+    };
+  }
+
+  const questionMap = new Map(questions.map((q) => [q.id, q]));
+  const formattedAnswers = (answers ?? []).map((ans) => {
+    const matched = questionMap.get(ans.questionId);
+    const trimmedCustom = ans.customText?.trim();
+    return {
+      questionId: ans.questionId,
+      ...(matched?.header ? { header: matched.header } : {}),
+      selectedLabels: [...ans.selectedLabels],
+      ...(trimmedCustom ? { customText: trimmedCustom } : {}),
+    };
+  });
+
+  const parts: string[] = [];
+  for (const item of formattedAnswers) {
+    const values = [
+      ...item.selectedLabels,
+      ...(item.customText ? [item.customText] : []),
+    ];
+    if (values.length === 0) continue;
+    parts.push(item.header ? `${item.header}：${values.join('、')}` : values.join('、'));
+  }
+
+  const trimmedReply = freeformReply?.trim();
+  if (trimmedReply) {
+    parts.push(parts.length > 0 ? `补充：${trimmedReply}` : `直接回复：${trimmedReply}`);
+  }
+
+  return {
+    summary: parts.length > 0 ? parts.join(' · ') : '已确认需求细节',
+    formattedAnswers,
+  };
+}
+
+export function formatPausedQuestionResumeMessage(
+  questions: AskUserQuestionItem[] | undefined,
+  action: 'submit' | 'skip',
+  answers?: QuestionAnswerItem[],
+  userHint?: string,
+): string {
+  const trimmedHint = userHint?.trim();
+  if (action === 'skip') {
+    return trimmedHint
+      ? `跳过提问，按推荐方案继续执行（补充：${trimmedHint}）`
+      : '跳过提问，按推荐方案继续执行';
+  }
+
+  const questionMap = new Map((questions ?? []).map((q) => [q.id, q]));
+  const lines: string[] = [];
+  for (const ans of answers ?? []) {
+    const matched = questionMap.get(ans.questionId);
+    const values = [
+      ...ans.selectedLabels,
+      ...(ans.customText?.trim() ? [ans.customText.trim()] : []),
+    ];
+    if (values.length === 0) continue;
+    const prefix = matched?.header || matched?.question;
+    lines.push(prefix ? `${prefix}：${values.join('、')}` : values.join('、'));
+  }
+
+  if (trimmedHint) {
+    lines.push(trimmedHint);
+  }
+
+  return lines.length > 0 ? lines.join('\n') : '已确认需求细节，继续执行';
 }
 
 export function isServerRunId(runId: string | null | undefined): runId is string {

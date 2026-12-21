@@ -13,6 +13,7 @@ import {
   type SkillItem,
 } from '@snapbuild/shared';
 import {
+  countPersonalSkillsByOwner,
   createCustomSkill,
   deleteSkill,
   deleteSkillsByPluginId,
@@ -22,6 +23,9 @@ import {
   getSkillRecordBySlug,
   listSkillRecordsByPluginId,
   listSkills,
+  normalizePersonalOwnerId,
+  resolveSkillRecordBySlug,
+  toSkillItem,
   updateSkill,
   upsertBuiltinSkill,
   type SkillRecord,
@@ -30,9 +34,11 @@ import { AppError } from '../utils/httpError.js';
 import {
   getSkillsDir,
   getUserSkillsDir,
+  isPathInsideDir,
   resolveStoredProjectPath,
   toProjectRelativePosixPath,
 } from '../utils/paths.js';
+import { siteConfigService } from './siteConfigService.js';
 import {
   MAX_SKILL_BUNDLE_FILES,
   MAX_SKILL_BUNDLE_SINGLE_FILE_BYTES,
@@ -44,6 +50,10 @@ import {
 export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,48}$/;
 export const MAX_SKILL_MD_BYTES = 64 * 1024;
 export const MAX_EXPLICIT_SKILLS = 3;
+export const MAX_PERSONAL_SKILLS_PER_USER = 20;
+export const RESERVED_GLOBAL_SKILL_SLUGS = new Set(['users']);
+
+const SAFE_DIR_SEGMENT_RE = /^[A-Za-z0-9_-]{1,80}$/;
 
 export interface ParsedSkillFile {
   slug: string;
@@ -258,13 +268,22 @@ export function parseSkillMarkdownFlexible(
   };
 }
 
-function isPathInsideDir(targetPath: string, rootDir: string): boolean {
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(targetPath);
-  return (
-    resolvedTarget === resolvedRoot ||
-    resolvedTarget.startsWith(resolvedRoot + path.sep)
-  );
+function getPersonalSkillsUsersRoot(): string {
+  return path.join(getUserSkillsDir(), 'users');
+}
+
+function resolvePersonalSkillDirStrict(ownerId: string, skillId: string): string | null {
+  const cleanOwner = ownerId.trim();
+  const cleanSkillId = skillId.trim();
+  if (!SAFE_DIR_SEGMENT_RE.test(cleanOwner) || !SAFE_DIR_SEGMENT_RE.test(cleanSkillId)) {
+    return null;
+  }
+  const usersRoot = getPersonalSkillsUsersRoot();
+  const target = path.join(usersRoot, cleanOwner, cleanSkillId);
+  if (!isPathInsideDir(target, usersRoot)) {
+    return null;
+  }
+  return target;
 }
 
 /**
@@ -328,15 +347,46 @@ export function scanSkillBundleFiles(skillDir: string): SkillFileEntry[] {
 }
 
 /**
- * 解析并校验 Skill 包的磁盘根目录（内置限定在 skills/ 下，自定义限定在 data/skills/ 下）。
+ * 解析并校验 Skill 包的磁盘根目录：
+ * - 内置技能限定在 skills/<slug>/ 下；
+ * - 个人技能强制隔离在 data/skills/users/<ownerId>/<skillId>/ 下；
+ * - 全局自定义技能限定在 data/skills/<slug>/ 下且严禁落入 data/skills/users/ 目录树。
  */
 export function resolveSkillBundleDir(skill: SkillRecord): string | null {
-  const allowedRoot = skill.source === 'builtin' ? getSkillsDir() : getUserSkillsDir();
+  if (skill.source === 'builtin') {
+    const allowedRoot = getSkillsDir();
+    const candidate = skill.storageDir
+      ? resolveStoredProjectPath(skill.storageDir)
+      : path.join(allowedRoot, skill.slug);
+    return isPathInsideDir(candidate, allowedRoot) ? candidate : null;
+  }
+
+  const userSkillsRoot = getUserSkillsDir();
+  if (skill.ownerId) {
+    const expectedDir = resolvePersonalSkillDirStrict(skill.ownerId, skill.id);
+    if (!expectedDir) {
+      return null;
+    }
+    if (skill.storageDir) {
+      const candidate = resolveStoredProjectPath(skill.storageDir);
+      return isPathInsideDir(candidate, expectedDir) ? candidate : null;
+    }
+    return expectedDir;
+  }
+
+  const usersRoot = getPersonalSkillsUsersRoot();
+  if (RESERVED_GLOBAL_SKILL_SLUGS.has(skill.slug)) {
+    return null;
+  }
   const candidate = skill.storageDir
     ? resolveStoredProjectPath(skill.storageDir)
-    : path.join(allowedRoot, skill.slug);
+    : path.join(userSkillsRoot, skill.slug);
 
-  if (!isPathInsideDir(candidate, allowedRoot)) {
+  if (
+    !isPathInsideDir(candidate, userSkillsRoot) ||
+    path.resolve(candidate).toLowerCase() === path.resolve(userSkillsRoot).toLowerCase() ||
+    isPathInsideDir(candidate, usersRoot)
+  ) {
     return null;
   }
   return candidate;
@@ -414,7 +464,7 @@ export function syncBuiltinSkills(
   }
 
   return {
-    skills: listSkills(db),
+    skills: listSkills(db, { scope: 'global' }),
     syncedCount,
   };
 }
@@ -426,11 +476,15 @@ export function readSkillBundleFile(
   db: DatabaseSync,
   lookup: { id?: string; slug?: string },
   rawRelPath: string,
+  ownerId?: string | null,
 ): SkillFileDetailResponse {
+  const effectiveOwnerId = siteConfigService.getConfig(db).allowUserCustomSkills
+    ? normalizePersonalOwnerId(ownerId)
+    : null;
   const skill = lookup.id
     ? getSkillRecordById(db, lookup.id)
     : lookup.slug
-      ? getSkillRecordBySlug(db, lookup.slug.trim().toLowerCase())
+      ? resolveSkillRecordBySlug(db, lookup.slug.trim().toLowerCase(), effectiveOwnerId, false)
       : null;
 
   if (!skill) {
@@ -509,14 +563,10 @@ export function upsertCustomSkillBundleFile(
     );
   }
 
-  const userSkillsRoot = getUserSkillsDir();
-  const existingAbsDir = existing.storageDir
-    ? resolveStoredProjectPath(existing.storageDir)
-    : null;
-  const bundleDir =
-    existingAbsDir && isPathInsideDir(existingAbsDir, userSkillsRoot)
-      ? existingAbsDir
-      : path.join(userSkillsRoot, existing.slug);
+  const bundleDir = resolveSkillBundleDir(existing);
+  if (!bundleDir) {
+    throw new AppError(400, 'INVALID_SKILL_SLUG', '无法定位技能包存储目录');
+  }
 
   fs.mkdirSync(bundleDir, { recursive: true });
   writeSkillMdToDir(bundleDir, existing);
@@ -628,14 +678,31 @@ export function deleteCustomSkillBundleFile(
 }
 
 function writeSkillBundleToDisk(
-  slug: string,
+  target: { ownerId: string | null; skillId?: string; slug: string },
   skillMd: string,
   files: Array<{ path: string; content: string }>,
 ): { absDir: string; storageDir: string; entries: SkillFileEntry[] } {
   const userSkillsRoot = getUserSkillsDir();
-  const targetDir = path.join(userSkillsRoot, slug);
-  if (!isPathInsideDir(targetDir, userSkillsRoot)) {
-    throw new AppError(400, 'INVALID_SKILL_SLUG', `非法技能目录名：${slug}`);
+  let targetDir: string;
+  if (target.ownerId) {
+    const resolvedPersonal = target.skillId
+      ? resolvePersonalSkillDirStrict(target.ownerId, target.skillId)
+      : null;
+    if (!resolvedPersonal) {
+      throw new AppError(400, 'INVALID_SKILL_SLUG', '非法的个人技能存储目录');
+    }
+    targetDir = resolvedPersonal;
+  } else {
+    if (RESERVED_GLOBAL_SKILL_SLUGS.has(target.slug)) {
+      throw new AppError(400, 'INVALID_SKILL_SLUG', `slug "${target.slug}" 为系统保留名称，请更换其他名称`);
+    }
+    targetDir = path.join(userSkillsRoot, target.slug);
+    if (
+      !isPathInsideDir(targetDir, userSkillsRoot) ||
+      isPathInsideDir(targetDir, getPersonalSkillsUsersRoot())
+    ) {
+      throw new AppError(400, 'INVALID_SKILL_SLUG', `非法技能目录名：${target.slug}`);
+    }
   }
 
   fs.rmSync(targetDir, { recursive: true, force: true });
@@ -667,36 +734,64 @@ function writeSkillBundleToDisk(
 }
 
 /**
- * 从 .zip 字节流导入完整 Skill Bundle 2.0，落盘至 data/skills/<slug>/ 并入库为 custom。
+ * 从 .zip 字节流导入完整 Skill Bundle 2.0：
+ * - 全局技能落盘至 data/skills/<slug>/；
+ * - 个人技能强制隔离落盘至 data/skills/users/<ownerId>/<skillId>/。
  */
 export function importSkillFromZip(
   db: DatabaseSync,
   zipBuffer: Buffer,
   fileName?: string,
+  options?: { ownerId?: string | null },
 ): ImportSkillZipResponse {
+  const ownerId = normalizePersonalOwnerId(options?.ownerId);
+  if (ownerId) {
+    const existingCount = countPersonalSkillsByOwner(db, ownerId);
+    if (existingCount >= MAX_PERSONAL_SKILLS_PER_USER) {
+      throw new AppError(
+        400,
+        'PERSONAL_SKILL_LIMIT_EXCEEDED',
+        `个人技能数量已达上限（最多 ${MAX_PERSONAL_SKILLS_PER_USER} 个），请先删除不需要的个人技能后再导入`,
+      );
+    }
+  }
+
   const extracted = extractSkillZip(zipBuffer);
   const fallbackSlugSource = extracted.suggestedSlug || fileName || 'imported-skill';
   const parsed = parseSkillMarkdownFlexible(extracted.skillMd, fallbackSlugSource);
 
-  const conflict = getSkillBySlug(db, parsed.slug);
+  if (!ownerId && RESERVED_GLOBAL_SKILL_SLUGS.has(parsed.slug)) {
+    throw new AppError(
+      400,
+      'INVALID_SKILL_SLUG',
+      `slug "${parsed.slug}" 为系统保留名称，请修改 SKILL.md 中的 slug 后重新导入`,
+    );
+  }
+
+  const conflict = getSkillBySlug(db, parsed.slug, ownerId);
   if (conflict) {
     throw new AppError(
       409,
       'SKILL_SLUG_CONFLICT',
       conflict.source === 'builtin'
         ? `禁止覆盖内置精选 Skill（slug: ${parsed.slug}），请修改 SKILL.md 中的 slug 后重新导入`
-        : `已存在相同 slug 的技能：${parsed.slug}`,
+        : ownerId
+          ? `你的个人技能中已存在相同 slug：${parsed.slug}`
+          : `已存在相同 slug 的技能：${parsed.slug}`,
     );
   }
 
+  const skillId = crypto.randomUUID();
   const { absDir, storageDir, entries } = writeSkillBundleToDisk(
-    parsed.slug,
+    { ownerId, skillId, slug: parsed.slug },
     extracted.skillMd,
     extracted.files.map((f) => ({ path: f.path, content: f.content })),
   );
 
   try {
     const skill = createCustomSkill(db, {
+      id: skillId,
+      ownerId,
       slug: parsed.slug,
       name: parsed.name,
       description: parsed.description,
@@ -715,12 +810,15 @@ export function importSkillFromZip(
     };
   } catch (err) {
     fs.rmSync(absDir, { recursive: true, force: true });
+    if (ownerId) {
+      pruneEmptyParentDirs(path.dirname(absDir), getPersonalSkillsUsersRoot());
+    }
     throw err;
   }
 }
 
 /**
- * 删除自定义 Skill 并同步清理磁盘上的 data/skills/<slug>/ 目录。
+ * 删除自定义 Skill 并同步清理其受控磁盘目录（全局或个人隔离目录）。
  */
 export function deleteCustomSkillWithDisk(db: DatabaseSync, skillId: string): void {
   const existing = getSkillRecordById(db, skillId);
@@ -737,18 +835,22 @@ export function deleteCustomSkillWithDisk(db: DatabaseSync, skillId: string): vo
 
   deleteSkill(db, skillId);
 
+  const dirToClean = resolveSkillBundleDir(existing);
   const userSkillsRoot = getUserSkillsDir();
-  const dirToClean = existing.storageDir
-    ? resolveStoredProjectPath(existing.storageDir)
-    : path.join(userSkillsRoot, existing.slug);
-
-  if (isPathInsideDir(dirToClean, userSkillsRoot) && dirToClean !== path.resolve(userSkillsRoot)) {
+  if (
+    dirToClean &&
+    isPathInsideDir(dirToClean, userSkillsRoot) &&
+    path.resolve(dirToClean).toLowerCase() !== path.resolve(userSkillsRoot).toLowerCase()
+  ) {
     fs.rmSync(dirToClean, { recursive: true, force: true });
+    if (existing.ownerId) {
+      pruneEmptyParentDirs(path.dirname(dirToClean), getPersonalSkillsUsersRoot());
+    }
   }
 }
 
 /**
- * 供插件市场安装 kind='skill' 技能包插件使用：写入磁盘并入库关联 plugin_id。
+ * 供插件市场安装 kind='skill' 技能包插件使用：写入全局磁盘目录并入库关联 plugin_id。
  */
 export function installMarketplaceSkillBundle(
   db: DatabaseSync,
@@ -761,7 +863,7 @@ export function installMarketplaceSkillBundle(
   enabled = true,
 ): SkillItem {
   const parsed = parseSkillMarkdownFlexible(bundle.skillMd, bundle.slug);
-  const existing = getSkillRecordBySlug(db, parsed.slug);
+  const existing = getSkillRecordBySlug(db, parsed.slug, null);
   if (existing && existing.pluginId !== pluginId) {
     throw new AppError(
       409,
@@ -771,7 +873,7 @@ export function installMarketplaceSkillBundle(
   }
 
   const { storageDir, entries } = writeSkillBundleToDisk(
-    parsed.slug,
+    { ownerId: null, slug: parsed.slug },
     bundle.skillMd,
     bundle.files ?? [],
   );
@@ -793,6 +895,7 @@ export function installMarketplaceSkillBundle(
   }
 
   return createCustomSkill(db, {
+    ownerId: null,
     slug: parsed.slug,
     name: parsed.name,
     description: parsed.description,
@@ -814,10 +917,12 @@ export function removeMarketplaceSkillBundles(db: DatabaseSync, pluginId: string
   deleteSkillsByPluginId(db, pluginId);
 
   for (const rec of records) {
-    const dir = rec.storageDir
-      ? resolveStoredProjectPath(rec.storageDir)
-      : path.join(userSkillsRoot, rec.slug);
-    if (isPathInsideDir(dir, userSkillsRoot) && dir !== path.resolve(userSkillsRoot)) {
+    const dir = resolveSkillBundleDir(rec);
+    if (
+      dir &&
+      isPathInsideDir(dir, userSkillsRoot) &&
+      path.resolve(dir).toLowerCase() !== path.resolve(userSkillsRoot).toLowerCase()
+    ) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
@@ -841,7 +946,7 @@ export function matchesSkillStack(
 }
 
 /**
- * 为本轮 Agent 生成解析两类技能：
+ * 为本轮 Agent 生成解析两类技能（支持多租户隔离：全站公共 + 当前用户个人项，同名 slug 优先取个人项）：
  * - explicitSkills：用户在输入框显式挂载的技能（最多 3 个），将直接注入系统提示词正文；
  * - catalogSkills：其余已启用且匹配当前技术栈的技能，以单行目录供 load_skill 按需调用。
  */
@@ -850,12 +955,30 @@ export function resolveSkillsForGeneration(
   frontendStack: FrontendStack,
   backendStack: BackendStack,
   requestedSlugs?: string[],
+  ownerId?: string | null,
 ): {
   explicitSkills: SkillItem[];
   catalogSkills: SkillItem[];
 } {
-  const allSkills = listSkills(db);
-  const bySlug = new Map(allSkills.map((s) => [s.slug, s]));
+  const effectiveOwnerId = siteConfigService.getConfig(db).allowUserCustomSkills
+    ? normalizePersonalOwnerId(ownerId)
+    : null;
+  const visibleSkills = listSkills(db, {
+    ownerId: effectiveOwnerId,
+    scope: 'workspace',
+  });
+
+  const effectiveBySlug = new Map<string, SkillItem>();
+  for (const skill of visibleSkills) {
+    if (!skill.enabled) {
+      continue;
+    }
+    const prev = effectiveBySlug.get(skill.slug);
+    // 同名 slug 优先采用当前用户的个人技能覆盖全站公共技能
+    if (!prev || (skill.ownerId && !prev.ownerId)) {
+      effectiveBySlug.set(skill.slug, skill);
+    }
+  }
 
   const explicitSkills: SkillItem[] = [];
   const explicitSet = new Set<string>();
@@ -869,17 +992,16 @@ export function resolveSkillsForGeneration(
       if (!slug || explicitSet.has(slug)) {
         continue;
       }
-      const skill = bySlug.get(slug);
-      if (skill && skill.enabled) {
+      const skill = effectiveBySlug.get(slug);
+      if (skill) {
         explicitSkills.push(skill);
         explicitSet.add(slug);
       }
     }
   }
 
-  const catalogSkills = allSkills.filter(
+  const catalogSkills = Array.from(effectiveBySlug.values()).filter(
     (skill) =>
-      skill.enabled &&
       !explicitSet.has(skill.slug) &&
       matchesSkillStack(skill, frontendStack, backendStack),
   );
@@ -887,16 +1009,23 @@ export function resolveSkillsForGeneration(
   return { explicitSkills, catalogSkills };
 }
 
-export function loadEnabledSkillBySlug(db: DatabaseSync, slug: string): SkillItem | null {
+export function loadEnabledSkillBySlug(
+  db: DatabaseSync,
+  slug: string,
+  ownerId?: string | null,
+): SkillItem | null {
   const clean = slug.trim().toLowerCase();
   if (!clean) {
     return null;
   }
-  const skill = getSkillBySlug(db, clean);
-  if (!skill || !skill.enabled) {
+  const effectiveOwnerId = siteConfigService.getConfig(db).allowUserCustomSkills
+    ? normalizePersonalOwnerId(ownerId)
+    : null;
+  const record = resolveSkillRecordBySlug(db, clean, effectiveOwnerId, true);
+  if (!record || !record.enabled) {
     return null;
   }
-  return skill;
+  return toSkillItem(record);
 }
 
 export function getSkillByIdStrict(db: DatabaseSync, id: string): SkillItem {

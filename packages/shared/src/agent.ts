@@ -3,6 +3,7 @@ export type AgentToolSource = 'builtin' | 'skill' | 'mcp' | 'plugin';
 export type GenerationRunStatus = 'running' | 'completed' | 'aborted' | 'error';
 export type AgentStopReason =
   | 'completed'
+  | 'awaiting_question'
   | 'max_steps'
   | 'max_duration'
   | 'stuck_loop'
@@ -10,9 +11,82 @@ export type AgentStopReason =
   | 'quota_exhausted'
   | 'aborted'
   | 'error';
-export type GenerationStepKind = 'tool_call' | 'verify' | 'fallback' | 'approval';
+export type GenerationStepKind = 'tool_call' | 'verify' | 'fallback' | 'approval' | 'question';
 export type ApprovalDecision = 'approve_once' | 'approve_session' | 'reject' | 'timeout' | 'aborted';
 export type ApprovalRiskLevel = 'low' | 'medium' | 'high';
+export type QuestionTimeoutAction = 'auto_proceed' | 'pause_wait';
+export type QuestionResolutionStatus =
+  | 'answered'
+  | 'skipped'
+  | 'timeout_auto_proceed'
+  | 'timeout_paused'
+  | 'aborted';
+
+export interface AskUserQuestionOption {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface AskUserQuestionItem {
+  id: string;
+  header: string;
+  question: string;
+  selectionMode: 'single' | 'multi';
+  options: AskUserQuestionOption[];
+  allowCustomText?: boolean;
+}
+
+export interface QuestionAnswerItem {
+  questionId: string;
+  selectedLabels: string[];
+  customText?: string;
+}
+
+export interface SubmitQuestionAnswerRequest {
+  action: 'submit' | 'skip';
+  answers?: QuestionAnswerItem[];
+  freeformReply?: string;
+}
+
+export interface SubmitQuestionAnswerResponse {
+  ok: true;
+  questionId: string;
+  action: 'submit' | 'skip';
+}
+
+export interface PendingApprovalSnapshot {
+  runId: string;
+  approvalId: string;
+  stepIndex: number;
+  callId: string;
+  toolSource: AgentToolSource;
+  toolName: string;
+  title: string;
+  summary: string;
+  riskLevel: ApprovalRiskLevel;
+  argsPreview: Record<string, unknown>;
+  codePreview?: string;
+  expiresAt: number;
+}
+
+export interface PendingQuestionSnapshot {
+  runId: string;
+  questionId: string;
+  stepIndex: number;
+  callId: string;
+  title?: string;
+  questions: AskUserQuestionItem[];
+  expiresAt: number;
+  timeoutAction: QuestionTimeoutAction;
+}
+
+export interface PausedQuestionPayload {
+  questionId: string;
+  title?: string;
+  questions: AskUserQuestionItem[];
+  createdAt: number;
+}
 
 export interface GenerationStep {
   id: string;
@@ -68,6 +142,7 @@ export interface AgentRunCheckpointSummary {
   changedFilesCount: number;
   continuationDepth: number;
   stuckHint?: string;
+  pausedQuestion?: PausedQuestionPayload | null;
 }
 
 export interface AgentRunCheckpoint {
@@ -81,10 +156,13 @@ export interface AgentRunCheckpoint {
   changedFiles: string[];
   continuationDepth: number;
   stuckHint?: string;
+  pausedQuestion?: PausedQuestionPayload | null;
 }
 
 export interface ContinueRunRequest {
   userHint?: string;
+  questionAction?: 'submit' | 'skip';
+  questionAnswers?: QuestionAnswerItem[];
 }
 
 export interface ActiveRunSnapshot {
@@ -98,6 +176,8 @@ export interface ActiveRunSnapshot {
   lastSeq: number;
   startedAt: number;
   isByok?: boolean;
+  pendingApproval?: PendingApprovalSnapshot | null;
+  pendingQuestion?: PendingQuestionSnapshot | null;
 }
 
 export interface ActiveRunStatusResponse {

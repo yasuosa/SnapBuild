@@ -5,6 +5,8 @@ import type {
   AgentTaskItem,
   AgentTaskStatus,
   AgentToolSource,
+  AskUserQuestionItem,
+  AskUserQuestionOption,
   BackendStack,
   FrontendStack,
 } from '@snapbuild/shared';
@@ -290,6 +292,71 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'ask_user_question',
+    description:
+      '当需求存在会导致高返工成本的关键歧义（如产品形态、核心工作流、风格定位或数据范围不明）时，向用户发起 1~3 个结构化选择题以澄清细节；常规微调、明确需求、点选元素、按计划构建或续跑时禁止调用',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: '可选卡片标题（简明中文，如「开始前先确认 2 个关键细节」）',
+        },
+        questions: {
+          type: 'array',
+          description: '1~3 个澄清问题，按重要程度排序',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '问题唯一短 ID，如 q1、q2' },
+              header: {
+                type: 'string',
+                description: '简短分类标签（2~12字），如「页面风格」「核心功能」',
+              },
+              question: {
+                type: 'string',
+                description: '清晰具体的问题描述（建议 8~80 字）',
+              },
+              selectionMode: {
+                type: 'string',
+                enum: ['single', 'multi'],
+                description: '选择模式：single 单选，multi 多选',
+              },
+              options: {
+                type: 'array',
+                description: '2~4 个清晰可选项，至少标注 1 个 recommended: true 推荐默认项',
+                items: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string', description: '选项简短名称（2~28字）' },
+                    description: {
+                      type: 'string',
+                      description: '可选选项说明（一句话解释适用场景或差异）',
+                    },
+                    recommended: {
+                      type: 'boolean',
+                      description: '是否为推荐默认选项',
+                    },
+                  },
+                  required: ['label'],
+                  additionalProperties: false,
+                },
+              },
+              allowCustomText: {
+                type: 'boolean',
+                description: '是否允许用户输入自定义补充回答，默认 true',
+              },
+            },
+            required: ['id', 'header', 'question', 'selectionMode', 'options'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['questions'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const SUBMIT_PLAN_TOOL: LLMToolDefinition = {
@@ -338,12 +405,190 @@ export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
   'load_skill',
   'read_skill_resource',
   'read_attachment',
+  'ask_user_question',
   'submit_plan',
 ]);
 
-export function getPlanModeTools(): LLMToolDefinition[] {
-  const readonlyBuiltin = AGENT_TOOLS.filter((t) => PLAN_MODE_READONLY_TOOLS.has(t.name));
+export function getPlanModeTools(options?: {
+  allowAskUserQuestion?: boolean;
+}): LLMToolDefinition[] {
+  const allowAsk = options?.allowAskUserQuestion !== false;
+  const readonlyBuiltin = AGENT_TOOLS.filter(
+    (t) => PLAN_MODE_READONLY_TOOLS.has(t.name) && (allowAsk || t.name !== 'ask_user_question'),
+  );
   return [...readonlyBuiltin, SUBMIT_PLAN_TOOL];
+}
+
+export type NormalizeAskUserQuestionsResult =
+  | {
+      ok: true;
+      title?: string;
+      questions: AskUserQuestionItem[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/**
+ * 严格校验并归一化 ask_user_question 入参：
+ * - 裁剪为 1~3 题、每题 2~4 个选项并限制文本长度；
+ * - 默认开启 allowCustomText: true；
+ * - 若某题未标注 recommended，自动将第 1 项设为 recommended: true（单选至多保留 1 个推荐项）；
+ * - 入参完全非法时返回清晰错误提示，交回模型修正或直接推进。
+ */
+export function normalizeAskUserQuestions(
+  rawArgs: Record<string, unknown> | null | undefined,
+): NormalizeAskUserQuestionsResult {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return {
+      ok: false,
+      error: 'ask_user_question 参数无效：入参必须为包含 questions 数组的对象。',
+    };
+  }
+
+  const rawTitle =
+    typeof rawArgs.title === 'string'
+      ? rawArgs.title.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80)
+      : '';
+  const rawQuestions = rawArgs.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    return {
+      ok: false,
+      error:
+        'ask_user_question 参数无效：questions 必须为包含 1~3 个问题的非空数组，每题需包含 question 与 2~4 个 options。',
+    };
+  }
+
+  const normalized: AskUserQuestionItem[] = [];
+  const seenQuestionIds = new Set<string>();
+
+  for (let i = 0; i < rawQuestions.length && normalized.length < 3; i++) {
+    const rawItem = rawQuestions[i];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      continue;
+    }
+    const item = rawItem as Record<string, unknown>;
+    const questionText =
+      typeof item.question === 'string'
+        ? item.question.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 240)
+        : '';
+    if (!questionText) {
+      continue;
+    }
+
+    const rawOptions = Array.isArray(item.options) ? item.options : [];
+    const options: AskUserQuestionOption[] = [];
+    const seenOptionLabels = new Set<string>();
+
+    for (const rawOpt of rawOptions) {
+      if (options.length >= 4) {
+        break;
+      }
+      if (typeof rawOpt === 'string') {
+        const label = rawOpt.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60);
+        const key = label.toLowerCase();
+        if (!label || seenOptionLabels.has(key)) {
+          continue;
+        }
+        seenOptionLabels.add(key);
+        options.push({ label });
+        continue;
+      }
+      if (!rawOpt || typeof rawOpt !== 'object' || Array.isArray(rawOpt)) {
+        continue;
+      }
+      const optObj = rawOpt as Record<string, unknown>;
+      const label =
+        typeof optObj.label === 'string'
+          ? optObj.label.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60)
+          : '';
+      const key = label.toLowerCase();
+      if (!label || seenOptionLabels.has(key)) {
+        continue;
+      }
+      seenOptionLabels.add(key);
+      const description =
+        typeof optObj.description === 'string'
+          ? optObj.description.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160)
+          : '';
+      const recommended = optObj.recommended === true;
+      options.push({
+        label,
+        ...(description ? { description } : {}),
+        ...(recommended ? { recommended: true } : {}),
+      });
+    }
+
+    if (options.length < 2) {
+      continue;
+    }
+
+    const rawMode = String(item.selectionMode ?? item.selection_mode ?? 'single')
+      .trim()
+      .toLowerCase();
+    const selectionMode: 'single' | 'multi' =
+      rawMode === 'multi' || rawMode === 'multiple' ? 'multi' : 'single';
+
+    // 确保每题至少有 1 个推荐项；单选模式至多保留第 1 个推荐项
+    const firstRecIdx = options.findIndex((o) => o.recommended === true);
+    if (firstRecIdx === -1) {
+      options[0] = { ...options[0], recommended: true };
+    } else if (selectionMode === 'single') {
+      for (let j = 0; j < options.length; j++) {
+        if (j !== firstRecIdx && options[j].recommended) {
+          const { recommended: _ignored, ...rest } = options[j];
+          options[j] = rest;
+        }
+      }
+    }
+
+    const rawHeader =
+      typeof item.header === 'string'
+        ? item.header.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32)
+        : '';
+    const header = rawHeader || `问题 ${normalized.length + 1}`;
+
+    const rawId =
+      typeof item.id === 'string'
+        ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+        : '';
+    let id = rawId || `q${normalized.length + 1}`;
+    if (seenQuestionIds.has(id)) {
+      id = `${id}_${normalized.length + 1}`;
+    }
+    seenQuestionIds.add(id);
+
+    const allowCustomText =
+      typeof item.allowCustomText === 'boolean'
+        ? item.allowCustomText
+        : typeof item.allow_custom_text === 'boolean'
+          ? item.allow_custom_text
+          : true;
+
+    normalized.push({
+      id,
+      header,
+      question: questionText,
+      selectionMode,
+      options,
+      allowCustomText,
+    });
+  }
+
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      error:
+        'ask_user_question 参数无效：未解析出有效问题。请提供 1~3 个问题，每题必须包含非空 question 字段与 2~4 个带非空 label 的 options。',
+    };
+  }
+
+  return {
+    ok: true,
+    ...(rawTitle ? { title: rawTitle } : {}),
+    questions: normalized,
+  };
 }
 
 export function getToolSource(toolName: string): AgentToolSource {
@@ -374,9 +619,25 @@ function truncatePreview(text: string, maxLen: number): string {
  * 裁剪持久化与 SSE 展示用的工具参数预览：content/replace 裁剪至 180 字符并附带 contentLength。
  */
 export function sanitizeArgsPreview(
-  _toolName: string,
+  toolName: string,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
+  if (toolName === 'ask_user_question') {
+    const normalized = normalizeAskUserQuestions(args);
+    if (normalized.ok) {
+      return {
+        ...(normalized.title ? { title: normalized.title } : {}),
+        questionCount: normalized.questions.length,
+        questions: normalized.questions.map((q) => ({
+          id: q.id,
+          header: q.header,
+          question: truncatePreview(q.question, 120),
+          selectionMode: q.selectionMode,
+          optionCount: q.options.length,
+        })),
+      };
+    }
+  }
   const preview: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args ?? {})) {
     if (key === 'content' && typeof value === 'string') {
@@ -412,6 +673,8 @@ export interface AgentToolExecutionContext {
   workspace: VirtualWorkspace;
   frontendStack: FrontendStack;
   backendStack: BackendStack;
+  ownerId?: string | null;
+  allowUserSkillScripts?: boolean;
   availableSkillSlugs?: string[];
   attachments?: LLMAttachmentTextFile[];
   imageAttachments?: LLMSessionImageAsset[];
@@ -652,7 +915,7 @@ export async function executeAgentTool(
         if (!slug) {
           throw new Error('缺少必填参数 slug');
         }
-        const skill = loadEnabledSkillBySlug(ctx.db, slug);
+        const skill = loadEnabledSkillBySlug(ctx.db, slug, ctx.ownerId);
         if (!skill) {
           const hint =
             ctx.availableSkillSlugs && ctx.availableSkillSlugs.length > 0
@@ -696,7 +959,7 @@ export async function executeAgentTool(
         if (!relPath) {
           throw new Error('缺少必填参数 path');
         }
-        const skill = loadEnabledSkillBySlug(ctx.db, slug);
+        const skill = loadEnabledSkillBySlug(ctx.db, slug, ctx.ownerId);
         if (!skill) {
           return {
             ok: false,
@@ -708,7 +971,7 @@ export async function executeAgentTool(
           };
         }
 
-        const file = readSkillBundleFile(ctx.db, { slug }, relPath);
+        const file = readSkillBundleFile(ctx.db, { slug }, relPath, ctx.ownerId);
         const maxChars = 24 * 1024;
         const body =
           file.content.length > maxChars
@@ -743,6 +1006,8 @@ export async function executeAgentTool(
           args: args.args,
           input: inputStr,
           signal: ctx.signal,
+          ownerId: ctx.ownerId,
+          allowUserSkillScripts: ctx.allowUserSkillScripts,
         });
 
         return {
@@ -1068,6 +1333,17 @@ export async function executeAgentTool(
             '结构化执行计划已呈递给用户审阅。现在请停止调用任何工具，用 1~2 句简洁中文请用户确认或提出调整意见。',
           durationMs: Date.now() - start,
           submittedPlan: plan,
+        };
+      }
+
+      case 'ask_user_question': {
+        return {
+          ok: false,
+          toolName: call.name,
+          toolSource,
+          summary: 'ask_user_question 需由 Agent 主循环协调执行',
+          llmOutput: '当前调用未能进入交互澄清流程，请按合理默认假设直接推进实现。',
+          durationMs: Date.now() - start,
         };
       }
 

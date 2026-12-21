@@ -28,6 +28,9 @@ export interface McpServerItem {
   lastError: string | null;
   lastCheckedAt: number | null;
   pluginId: string | null;
+  ownerId?: string | null;
+  scope?: 'global' | 'personal';
+  canEdit?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -44,6 +47,7 @@ export interface CreateMcpServerRequest {
   secrets?: Record<string, string>;
   approvalPolicy?: McpApprovalPolicy;
   enabled?: boolean;
+  scope?: 'global' | 'personal';
 }
 
 export interface UpdateMcpServerRequest {

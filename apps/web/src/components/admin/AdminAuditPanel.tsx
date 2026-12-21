@@ -107,6 +107,11 @@ function RunStopReasonBadge({
     Exclude<AgentStopReason, 'completed'>,
     { label: string; title: string; cls: string }
   > = {
+    awaiting_question: {
+      label: '待回复',
+      title: 'Agent 反问等待超时后已暂停，等待用户回复继续',
+      cls: 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)] text-[var(--accent-focus)]',
+    },
     max_steps: {
       label: '触顶',
       title: '达到单次任务步数上限',

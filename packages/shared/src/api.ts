@@ -169,6 +169,8 @@ export interface RunStepsResponse {
 
 export interface SkillListResponse {
   skills: SkillItem[];
+  allowUserCustomSkills?: boolean;
+  allowUserSkillScripts?: boolean;
 }
 
 export interface SkillDetailResponse {
@@ -194,6 +196,8 @@ export interface ReportShareRequest {
 
 export interface McpServerListResponse {
   servers: McpServerItem[];
+  allowUserCustomMcp?: boolean;
+  allowStdioMcp?: boolean;
 }
 
 export interface McpServerDetailResponse {

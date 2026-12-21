@@ -4,6 +4,8 @@ import type {
   GenerateSSEEvent,
   GenerationRunStatus,
 } from '@snapbuild/shared';
+import { approvalCoordinator } from '../agent/approvalCoordinator.js';
+import { questionCoordinator } from '../agent/questionCoordinator.js';
 import { AppError } from '../utils/httpError.js';
 
 export const MAX_ACTIVE_RUNS_PER_OWNER = 2;
@@ -75,6 +77,7 @@ class ActiveRunRegistry {
   private readonly sessionToRunId = new Map<string, string>();
 
   private toSnapshot(run: ManagedRun): ActiveRunSnapshot {
+    const isRunning = run.status === 'running';
     return {
       runId: run.runId,
       sessionId: run.sessionId,
@@ -86,6 +89,8 @@ class ActiveRunRegistry {
       lastSeq: run.seq,
       startedAt: run.startedAt,
       isByok: run.isByok,
+      pendingApproval: isRunning ? approvalCoordinator.getPendingForRun(run.runId) : null,
+      pendingQuestion: isRunning ? questionCoordinator.getPendingForRun(run.runId) : null,
     };
   }
 

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  Blocks,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -291,20 +291,21 @@ export function ModelSettingsModal() {
   const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const settingsTargetProviderId = useWorkspaceStore((s) => s.settingsTargetProviderId);
   const settingsInitialTab = useWorkspaceStore((s) => s.settingsInitialTab);
-  const openMarketplace = useWorkspaceStore((s) => s.openMarketplace);
   const providers = useWorkspaceStore((s) => s.providers);
   const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
   const providersLoading = useWorkspaceStore((s) => s.providersLoading);
   const canEditGlobal = useWorkspaceStore((s) => s.canEditGlobal);
   const allowUserByokFromStore = useWorkspaceStore((s) => s.allowUserByok);
   const refreshProviders = useWorkspaceStore((s) => s.refreshProviders);
-  const applyProviderUpdate = useWorkspaceStore((s) => s.applyProviderUpdate);
 
   const authenticated = useAuthStore((s) => s.authenticated);
+  const user = useAuthStore((s) => s.user);
+  const isAdminSession = useAuthStore((s) => s.isAdminSession);
   const authConfig = useAuthStore((s) => s.authConfig);
   const quota = useAuthStore((s) => s.quota);
   const refreshQuota = useAuthStore((s) => s.refreshQuota);
   const openAuthModal = useAuthStore((s) => s.openAuthModal);
+  const isAdmin = canEditGlobal || isAdminSession || user?.role === 'admin';
 
   // 个人 BYOK 状态
   const [byokSettings, setByokSettings] = useState<UserByokSettingsResponse | null>(null);
@@ -323,18 +324,8 @@ export function ModelSettingsModal() {
   const [byokRevealedSecrets, setByokRevealedSecrets] = useState<Record<string, boolean>>({});
   const initializedByokKeyRef = useRef<string | null>(null);
 
-  // 全站托管模型状态
+  // 全站托管模型只读浏览状态（全局模型写操作统一收归 /admin/models）
   const [selectedGlobalId, setSelectedGlobalId] = useState<string>('');
-  const [globalDraft, setGlobalDraft] = useState<FormDraft>({
-    config: {},
-    secrets: {},
-    clearSecrets: [],
-  });
-  const [globalRevealedSecrets, setGlobalRevealedSecrets] = useState<Record<string, boolean>>({});
-  const [globalTesting, setGlobalTesting] = useState(false);
-  const [globalSaving, setGlobalSaving] = useState(false);
-  const [globalTestResult, setGlobalTestResult] = useState<TestProviderResponse | null>(null);
-  const initializedGlobalIdRef = useRef<string | null>(null);
 
   const effectiveAllowByok =
     byokSettings?.allowUserByok ??
@@ -345,8 +336,7 @@ export function ModelSettingsModal() {
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('global');
 
-  const isBusy =
-    globalSaving || byokSaving || byokDeleting || byokToggling;
+  const isBusy = byokSaving || byokDeleting || byokToggling;
 
   const loadByokSettings = useCallback(async () => {
     if (!authenticated) return;
@@ -368,10 +358,8 @@ export function ModelSettingsModal() {
   // 弹窗打开瞬间初始化 Tab、目标插件并拉取最新数据
   useEffect(() => {
     if (!settingsOpen) {
-      initializedGlobalIdRef.current = null;
       initializedByokKeyRef.current = null;
       setByokTestResult(null);
-      setGlobalTestResult(null);
       return;
     }
 
@@ -379,9 +367,7 @@ export function ModelSettingsModal() {
       if (settingsInitialTab === 'byok' && canShowByokTab) return 'byok';
       if (settingsInitialTab === 'global') return 'global';
       if (settingsTargetProviderId) return 'global';
-      // 普通登录用户默认首屏进入个人自带 Key (BYOK)，管理员默认按需查看全站或个人 Key
-      if (canShowByokTab && !canEditGlobal) return 'byok';
-      if (canShowByokTab && quota?.isByokActive) return 'byok';
+      if (canShowByokTab) return 'byok';
       return 'global';
     })();
 
@@ -498,21 +484,6 @@ export function ModelSettingsModal() {
       ],
     };
   }, [selectedByokItem, providers]);
-
-  // 仅在首次加载或切换全局插件时重置全局草稿
-  useEffect(() => {
-    if (!settingsOpen || !selectedGlobalProvider) return;
-    if (initializedGlobalIdRef.current === selectedGlobalProvider.meta.id) return;
-    initializedGlobalIdRef.current = selectedGlobalProvider.meta.id;
-    setGlobalDraft(
-      buildDraftFromSchema(
-        selectedGlobalProvider.meta.configSchema,
-        selectedGlobalProvider.config,
-      ),
-    );
-    setGlobalRevealedSecrets({});
-    setGlobalTestResult(null);
-  }, [settingsOpen, selectedGlobalProvider]);
 
   // 仅在首次加载或切换个人 BYOK 插件（或服务端更新时间戳变更）时同步 BYOK 草稿
   useEffect(() => {
@@ -638,58 +609,8 @@ export function ModelSettingsModal() {
     }
   };
 
-  // ========== 全站托管模型交互处理（仅 canEditGlobal 可写） ==========
-
-  const handleTestGlobal = async () => {
-    if (!canEditGlobal || !selectedGlobalProvider || globalTesting) return;
-    setGlobalTesting(true);
-    setGlobalTestResult(null);
-    try {
-      const secretsPayload = cleanSecretsMap(globalDraft.secrets);
-      const res = await api.testProvider(selectedGlobalProvider.meta.id, {
-        config: globalDraft.config,
-        secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
-        clearSecrets: globalDraft.clearSecrets.length > 0 ? globalDraft.clearSecrets : undefined,
-      });
-      setGlobalTestResult(res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '连接测试请求失败';
-      setGlobalTestResult({ ok: false, message: msg, latencyMs: 0 });
-    } finally {
-      setGlobalTesting(false);
-    }
-  };
-
-  const handleSaveGlobal = async () => {
-    if (!canEditGlobal || !selectedGlobalProvider || globalSaving) return;
-    const validationErr = validateDraftBySchema(
-      selectedGlobalProvider.meta.configSchema,
-      globalDraft,
-      selectedGlobalProvider.maskedSecrets,
-    );
-    if (validationErr) {
-      toast.warning(validationErr);
-      return;
-    }
-
-    setGlobalSaving(true);
-    try {
-      const secretsPayload = cleanSecretsMap(globalDraft.secrets);
-      const res = await api.updateProviderConfig(selectedGlobalProvider.meta.id, {
-        config: globalDraft.config,
-        secrets: Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
-        clearSecrets: globalDraft.clearSecrets.length > 0 ? globalDraft.clearSecrets : undefined,
-        setActive: true,
-      });
-      applyProviderUpdate(res.provider, res.activeProviderId);
-      toast.success(`已保存并启用全站模型「${res.provider.meta.name}」`);
-      setSettingsOpen(false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存模型配置失败';
-      toast.error('保存配置失败', msg);
-    } finally {
-      setGlobalSaving(false);
-    }
+  const openAdminModels = () => {
+    window.open('/admin/models', '_blank', 'noopener,noreferrer');
   };
 
   // ========== 共享动态字段渲染器 ==========
@@ -1044,12 +965,10 @@ export function ModelSettingsModal() {
                 )}
               >
                 <Server className="h-3.5 w-3.5" />
-                <span>全站托管模型</span>
-                {!canEditGlobal && (
-                  <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--text-muted)]">
-                    只读
-                  </span>
-                )}
+                <span>平台托管模型</span>
+                <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--text-muted)]">
+                  概览
+                </span>
               </button>
             </div>
 
@@ -1250,38 +1169,46 @@ export function ModelSettingsModal() {
             </div>
           </>
         ) : (
-          /* ==================== Tab 2: 全站托管模型 ==================== */
+          /* ==================== Tab 2: 平台托管模型（C 端统一只读概览，配置收归 /admin/models） ==================== */
           <>
-            {!canEditGlobal && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-5 py-2 text-[11.5px] text-[var(--text-secondary)]">
-                <div className="flex items-center gap-1.5">
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                  <span>
-                    全站托管模型由站点管理员统一维护，当前为只读视图。
-                  </span>
-                </div>
-                {canShowByokTab ? (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('byok')}
-                    className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
-                  >
-                    配置个人自带 Key →
-                  </button>
-                ) : !authenticated ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsOpen(false);
-                      openAuthModal('login', '登录后可配置你的个人自带 Key (BYOK)');
-                    }}
-                    className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
-                  >
-                    登录以配置个人 Key →
-                  </button>
-                ) : null}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-5 py-2 text-[11.5px] text-[var(--text-secondary)]">
+              <div className="flex items-center gap-1.5">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                <span>
+                  平台内置模型 API 与密钥统一在管理后台（<code className="font-mono">/admin/models</code>）维护。
+                </span>
               </div>
-            )}
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={openAdminModels}
+                  title="将在新标签打开管理后台（首次访问需验证后台独立口令）"
+                  className="inline-flex items-center gap-1 font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                >
+                  <span>前往后台配置平台模型</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              ) : canShowByokTab ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('byok')}
+                  className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                >
+                  配置个人自带 Key →
+                </button>
+              ) : !authenticated ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    openAuthModal('login', '登录后可配置你的个人自带 Key (BYOK)');
+                  }}
+                  className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                >
+                  登录以配置个人 Key →
+                </button>
+              ) : null}
+            </div>
 
             <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
               {/* 左侧插件清单 */}
@@ -1362,98 +1289,74 @@ export function ModelSettingsModal() {
                       </p>
                     </div>
 
-                    {canEditGlobal ? (
-                      selectedGlobalProvider.meta.configSchema.length === 0 ? (
-                        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                          该插件开箱即用，无需配置 API Key 或外部地址，点击下方「保存并启用」即可切换使用。
-                        </div>
-                      ) : (
-                        <div className="space-y-4">
-                          {selectedGlobalProvider.meta.configSchema.map((field) =>
-                            renderSchemaField({
-                              prefix: `global-${selectedGlobalProvider.meta.id}`,
-                              field,
-                              draft: globalDraft,
-                              setDraft: setGlobalDraft,
-                              maskedSecrets: selectedGlobalProvider.maskedSecrets,
-                              revealedSecrets: globalRevealedSecrets,
-                              setRevealedSecrets: setGlobalRevealedSecrets,
-                              defaultModels: selectedGlobalProvider.meta.defaultModels,
-                              clearTestResult: () => setGlobalTestResult(null),
-                            }),
-                          )}
-                        </div>
-                      )
-                    ) : (
-                      <div className="space-y-3">
-                        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-4 space-y-2.5 text-[12.5px]">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[var(--text-muted)]">站点托管状态</span>
+                    <div className="space-y-3">
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-4 space-y-2.5 text-[12.5px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[var(--text-muted)]">站点托管状态</span>
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1.5 font-medium',
+                              !selectedGlobalProvider.meta.requiresApiKey ||
+                                selectedGlobalProvider.isConfigured
+                                ? 'text-[var(--status-success)]'
+                                : 'text-[var(--status-warning)]',
+                            )}
+                          >
                             <span
                               className={cn(
-                                'inline-flex items-center gap-1.5 font-medium',
+                                'h-1.5 w-1.5 rounded-full',
                                 !selectedGlobalProvider.meta.requiresApiKey ||
                                   selectedGlobalProvider.isConfigured
-                                  ? 'text-[var(--status-success)]'
-                                  : 'text-[var(--status-warning)]',
+                                  ? 'bg-[var(--status-success)]'
+                                  : 'bg-[var(--status-warning)]',
                               )}
-                            >
-                              <span
-                                className={cn(
-                                  'h-1.5 w-1.5 rounded-full',
-                                  !selectedGlobalProvider.meta.requiresApiKey ||
-                                    selectedGlobalProvider.isConfigured
-                                    ? 'bg-[var(--status-success)]'
-                                    : 'bg-[var(--status-warning)]',
-                                )}
-                              />
-                              {!selectedGlobalProvider.meta.requiresApiKey ||
-                              selectedGlobalProvider.isConfigured
-                                ? '已就绪'
-                                : '管理员尚未配置'}
-                            </span>
-                          </div>
-
-                          {selectedGlobalModelName && (
-                            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                              <span className="text-[var(--text-muted)]">当前托管模型</span>
-                              <span className="font-mono text-[12px] text-[var(--text-primary)]">
-                                {selectedGlobalModelName}
-                              </span>
-                            </div>
-                          )}
-
-                          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                            <span className="text-[var(--text-muted)]">能力支持</span>
-                            <div className="flex items-center gap-1.5">
-                              {selectedGlobalProvider.meta.supportsStreaming && (
-                                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                                  流式输出
-                                </span>
-                              )}
-                              {selectedGlobalProvider.meta.supportsToolCalling && (
-                                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                                  Agent 工具调用
-                                </span>
-                              )}
-                            </div>
-                          </div>
+                            />
+                            {!selectedGlobalProvider.meta.requiresApiKey ||
+                            selectedGlobalProvider.isConfigured
+                              ? '已就绪'
+                              : '管理员尚未配置'}
+                          </span>
                         </div>
 
-                        {canShowByokTab && (
-                          <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)]">
-                            <span>想使用自己的模型或跳过每日额度限制？</span>
-                            <button
-                              type="button"
-                              onClick={() => setActiveTab('byok')}
-                              className="shrink-0 rounded-md bg-[var(--action-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
-                            >
-                              配置个人 Key
-                            </button>
+                        {selectedGlobalModelName && (
+                          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                            <span className="text-[var(--text-muted)]">当前托管模型</span>
+                            <span className="font-mono text-[12px] text-[var(--text-primary)]">
+                              {selectedGlobalModelName}
+                            </span>
                           </div>
                         )}
+
+                        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                          <span className="text-[var(--text-muted)]">能力支持</span>
+                          <div className="flex items-center gap-1.5">
+                            {selectedGlobalProvider.meta.supportsStreaming && (
+                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                流式输出
+                              </span>
+                            )}
+                            {selectedGlobalProvider.meta.supportsToolCalling && (
+                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                Agent 工具调用
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                    )}
+
+                      {canShowByokTab && (
+                        <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)]">
+                          <span>想使用自己的模型或跳过每日额度限制？</span>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('byok')}
+                            className="shrink-0 rounded-md bg-[var(--action-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+                          >
+                            配置个人 Key
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
@@ -1463,63 +1366,35 @@ export function ModelSettingsModal() {
               </div>
             </div>
 
-            {/* 全站模型底部操作栏：仅管理员显示测试与保存按钮 */}
+            {/* 平台托管模型底部操作栏：管理配置统一跳转 /admin/models */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
               <div className="flex min-w-0 flex-1 items-center gap-2">
-                {canEditGlobal && globalTestResult ? (
-                  renderTestFeedback(globalTestResult)
-                ) : canEditGlobal ? (
-                  <button
-                    type="button"
-                    disabled={globalSaving}
-                    onClick={() => {
-                      setSettingsOpen(false);
-                      openMarketplace('provider');
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                  >
-                    <Blocks className="h-3.5 w-3.5" />
-                    <span>打开插件与能力市场 →</span>
-                  </button>
-                ) : (
-                  <span className="text-[11.5px] text-[var(--text-muted)]">
-                    站点托管模型配置仅限管理员修改
-                  </span>
-                )}
+                <span className="text-[11.5px] text-[var(--text-muted)]">
+                  {isAdmin
+                    ? '修改全站默认模型、API Base URL 与托管密钥请前往管理后台'
+                    : '平台内置模型由站点管理员在后台统一配置'}
+                </span>
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
-                {canEditGlobal ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={!selectedGlobalProvider || globalTesting || globalSaving}
-                      onClick={() => void handleTestGlobal()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      {globalTesting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>测试连接</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!selectedGlobalProvider || globalSaving}
-                      onClick={() => void handleSaveGlobal()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      {globalSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>保存并启用</span>
-                    </button>
-                  </>
-                ) : (
+                {isAdmin && (
                   <button
                     type="button"
-                    onClick={() => setSettingsOpen(false)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                    onClick={openAdminModels}
+                    title="将在新标签打开管理后台（首次访问需验证后台独立口令）"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
                   >
-                    <span>关闭</span>
+                    <span>前往后台配置</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  <span>关闭</span>
+                </button>
               </div>
             </div>
           </>

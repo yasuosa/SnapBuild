@@ -13,6 +13,7 @@ import {
   type GenerateRequest,
   type GenerateSSEEvent,
   type GenerationRunStatus,
+  type PausedQuestionPayload,
   type Session,
   type TokenUsage,
   type Version,
@@ -20,6 +21,12 @@ import {
   type VisualInspectAnchor,
 } from '@snapbuild/shared';
 import { approvalCoordinator } from '../agent/approvalCoordinator.js';
+import {
+  DEFAULT_QUESTION_TIMEOUT_SEC,
+  formatQuestionAnswersForLlm,
+  normalizeSubmittedQuestionAnswers,
+  questionCoordinator,
+} from '../agent/questionCoordinator.js';
 import {
   readScriptCodePreview,
   validateSkillScriptArgs,
@@ -30,6 +37,7 @@ import {
   executeAgentTool,
   getPlanModeTools,
   getToolSource,
+  normalizeAskUserQuestions,
   sanitizeArgsPreview,
   type AgentToolExecutionResult,
 } from '../agent/tools.js';
@@ -95,6 +103,7 @@ import { ProtocolStreamParser } from './protocolParser.js';
 import {
   assertAndReserveDailyQuota,
   checkMidRunTokenBudget,
+  getTodayYmd,
   recordRunTokenUsage,
   releaseReservedRunQuota,
 } from './quotaService.js';
@@ -112,12 +121,16 @@ import {
   AUTO_CONTINUE_MIN_REMAINING_SEC,
   CONTEXT_FOLD_TOKEN_THRESHOLD,
   CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD,
+  MAX_QUESTIONS_PER_RUN,
   MAX_TOOL_CALLS_PER_STEP,
   READ_ONLY_TOOLS,
   STAGE_WRAPUP_REMAINING_SEC,
   addTokenUsage,
+  appendAskUserQuestionGuidance,
   buildAutoSessionTitle,
   buildFallbackPlanFromText,
+  buildPausedQuestionContinuePrompt,
+  buildPausedQuestionReplyBubble,
   estimateAgentContextTokens,
   foldMiddleToolOutputsInPlace,
   isToolCallingUnsupportedError,
@@ -137,6 +150,8 @@ export interface PreparedGenerationContext {
   currentUser: UserRecord | null;
   parentRunId: string | null;
   initialContinuationDepth: number;
+  isContinuation: boolean;
+  skipRunQuotaReservation: boolean;
   originalPromptForCheckpoint: string;
   displayUserPrompt?: string;
   runtime: ResolvedProviderRuntime;
@@ -173,6 +188,10 @@ export function prepareGeneration(
   ownerId?: string,
   currentUser?: UserRecord | null,
   clientIpHash?: string,
+  options: {
+    skipRunQuotaReservation?: boolean;
+    isContinuation?: boolean;
+  } = {},
 ): PreparedGenerationContext {
   const strictOwner = siteConfigService.getConfig(db).requireLogin;
   const session = getSession(db, sessionId, ownerId, strictOwner);
@@ -256,14 +275,35 @@ export function prepareGeneration(
     throw new AppError(409, 'SESSION_BUSY', '当前会话已有正在进行的生成任务，请稍候或先中止');
   }
 
+  const skipRunQuotaReservation = Boolean(options.skipRunQuotaReservation);
+  const isContinuation = Boolean(options.isContinuation);
+
   let quotaYmd: string;
   try {
-    const reserved = assertAndReserveDailyQuota(db, effectiveOwnerId, {
-      isByok,
-      user: currentUser ?? null,
-      clientIpHash,
-    });
-    quotaYmd = reserved.quotaYmd;
+    if (skipRunQuotaReservation) {
+      // 1B 等待提问暂停恢复免扣今日运行次数，但仍严格检查并发槽位与剩余 Token 预算
+      quotaYmd = getTodayYmd();
+      const tokenBudget = checkMidRunTokenBudget(db, effectiveOwnerId, {
+        isByok,
+        user: currentUser ?? null,
+        quotaYmd,
+        inRunTokens: 0,
+      });
+      if (!tokenBudget.ok) {
+        throw new AppError(
+          429,
+          'DAILY_TOKEN_QUOTA_EXCEEDED',
+          '今日 Token 配额已达上限，请明日再试或在模型设置中切换为个人 API Key（BYOK）',
+        );
+      }
+    } else {
+      const reserved = assertAndReserveDailyQuota(db, effectiveOwnerId, {
+        isByok,
+        user: currentUser ?? null,
+        clientIpHash,
+      });
+      quotaYmd = reserved.quotaYmd;
+    }
   } catch (err) {
     sessionLock.release(sessionId, abortController);
     throw err;
@@ -276,6 +316,8 @@ export function prepareGeneration(
     currentUser: currentUser ?? null,
     parentRunId: null,
     initialContinuationDepth: 0,
+    isContinuation,
+    skipRunQuotaReservation,
     originalPromptForCheckpoint: request.prompt,
     runtime,
     providerId,
@@ -316,7 +358,8 @@ export function prepareContinueGeneration(
   currentUser?: UserRecord | null,
   clientIpHash?: string,
 ): PreparedGenerationContext {
-  const strictOwner = siteConfigService.getConfig(db).requireLogin;
+  const siteConfig = siteConfigService.getConfig(db);
+  const strictOwner = siteConfig.requireLogin;
   const session = getSession(db, sessionId, ownerId, strictOwner);
   if (!session) {
     throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
@@ -331,7 +374,23 @@ export function prepareContinueGeneration(
   }
 
   const checkpoint = getGenerationRunCheckpoint(db, prevRunId);
-  if (!checkpoint || prevRun.stopReason === 'completed' || prevRun.mode === 'plan') {
+  const isAwaitingQuestionResume =
+    prevRun.stopReason === 'awaiting_question' && Boolean(checkpoint?.pausedQuestion);
+
+  // 安全兜底：游客试跑白名单仅允许恢复 1B 暂停提问任务，严禁游客走普通步数续跑绕过体验次数限制
+  if (!currentUser && siteConfig.requireLogin && !isAwaitingQuestionResume) {
+    throw new AppError(
+      401,
+      'AUTH_REQUIRED',
+      '游客体验仅支持恢复因等待澄清提问而暂停的任务，普通断点续做请先登录账号',
+    );
+  }
+
+  if (
+    !checkpoint ||
+    prevRun.stopReason === 'completed' ||
+    (prevRun.mode === 'plan' && !isAwaitingQuestionResume)
+  ) {
     throw new AppError(400, 'RUN_NOT_CONTINUABLE', '该运行记录不支持断点续做或已正常完成');
   }
   if (checkpoint.continuationDepth >= MAX_CONTINUATION_DEPTH) {
@@ -342,12 +401,62 @@ export function prepareContinueGeneration(
     );
   }
 
+  if (isAwaitingQuestionResume) {
+    // 防止重放同一 awaiting_question 暂停记录无限免扣次续跑
+    const existingResume = db
+      .prepare(
+        `SELECT id FROM generation_runs
+         WHERE parent_run_id = ?
+           AND (status != 'error' OR input_tokens > 0 OR output_tokens > 0)
+         LIMIT 1`,
+      )
+      .get(prevRunId) as { id?: string } | undefined;
+    if (existingResume?.id) {
+      throw new AppError(
+        409,
+        'QUESTION_ALREADY_RESUMED',
+        '该暂停提问已回复并恢复执行，请勿重复提交',
+      );
+    }
+  }
+
   const lockedBaseVersionId = prevRun.resultVersionId ?? prevRun.baseVersionId ?? null;
   const userHint = typeof req.userHint === 'string' ? req.userHint.trim().slice(0, 2000) : '';
-  const continuePrompt = buildContinuePromptFromCheckpoint(checkpoint, userHint);
-  const displayUserPrompt = userHint
-    ? `继续完成剩余任务（补充：${userHint}）`
-    : '继续完成剩余任务';
+  const targetMode: AgentMode =
+    isAwaitingQuestionResume && prevRun.mode === 'plan' ? 'plan' : 'agent';
+
+  let continuePrompt: string;
+  let displayUserPrompt: string;
+
+  if (isAwaitingQuestionResume && checkpoint.pausedQuestion) {
+    const questionAction: 'submit' | 'skip' = req.questionAction === 'skip' ? 'skip' : 'submit';
+    const pausedQuestions = checkpoint.pausedQuestion.questions;
+    const normalizedAnswers =
+      questionAction === 'skip'
+        ? []
+        : normalizeSubmittedQuestionAnswers(pausedQuestions, req.questionAnswers);
+    const formattedAnswers = formatQuestionAnswersForLlm(pausedQuestions, {
+      status: questionAction === 'skip' ? 'skipped' : 'answered',
+      answers: normalizedAnswers,
+      ...(userHint ? { freeformReply: userHint } : {}),
+    });
+    continuePrompt = buildPausedQuestionContinuePrompt({
+      checkpoint,
+      isPlanMode: targetMode === 'plan',
+      formattedAnswers,
+    });
+    displayUserPrompt = buildPausedQuestionReplyBubble(
+      pausedQuestions,
+      questionAction,
+      normalizedAnswers,
+      userHint,
+    );
+  } else {
+    continuePrompt = buildContinuePromptFromCheckpoint(checkpoint, userHint);
+    displayUserPrompt = userHint
+      ? `继续完成剩余任务（补充：${userHint}）`
+      : '继续完成剩余任务';
+  }
 
   const prepared = prepareGeneration(
     db,
@@ -355,12 +464,16 @@ export function prepareContinueGeneration(
     {
       prompt: continuePrompt,
       baseVersionId: lockedBaseVersionId,
-      mode: 'agent',
+      mode: targetMode,
       skillSlugs: prevRun.activeSkills.slice(0, MAX_EXPLICIT_SKILLS),
     },
     ownerId,
     currentUser,
     clientIpHash,
+    {
+      skipRunQuotaReservation: isAwaitingQuestionResume,
+      isContinuation: true,
+    },
   );
 
   return {
@@ -388,6 +501,8 @@ export async function executeGenerationStream(
     currentUser,
     parentRunId,
     initialContinuationDepth,
+    isContinuation,
+    skipRunQuotaReservation,
     originalPromptForCheckpoint,
     displayUserPrompt,
     runtime,
@@ -419,6 +534,10 @@ export async function executeGenerationStream(
   const maxTotalAgentSteps = Math.max(maxAgentSteps, siteConfig.maxTotalAgentSteps);
   const maxAgentDurationSec = siteConfig.maxAgentDurationSec;
   const maxAgentDurationMs = maxAgentDurationSec * 1000;
+  const questionTimeoutSec = siteConfig.questionTimeoutSec ?? DEFAULT_QUESTION_TIMEOUT_SEC;
+  const questionTimeoutAction =
+    siteConfig.questionTimeoutAction === 'pause_wait' ? 'pause_wait' : 'auto_proceed';
+  const allowUserSkillScripts = Boolean(siteConfig.allowUserSkillScripts);
   // 游客试跑强制禁止同 Run 自动续跑，防止匿名配额被长任务放大
   const effectiveMaxAutoContinuations =
     !currentUser && siteConfig.requireLogin ? 0 : siteConfig.maxAutoContinuations;
@@ -433,6 +552,10 @@ export async function executeGenerationStream(
       : undefined;
 
   const runStartTime = Date.now();
+  // 扣除人工审批与反问澄清挂起等待时长，避免用户思考时间挤占 Agent 有效耗时上限
+  let pausedDurationMs = 0;
+  const getEffectiveElapsedMs = (): number =>
+    Math.max(0, Date.now() - runStartTime - pausedDurationMs);
   let runCreated = false;
   let assistantMessageId = '';
   let finalStatus: Exclude<GenerationRunStatus, 'running'> = 'error';
@@ -545,6 +668,7 @@ export async function executeGenerationStream(
       frontendStack,
       backendStack,
       skillSlugs,
+      ownerId,
     );
     for (const s of explicitSkills) {
       usedSkills.add(s.slug);
@@ -783,10 +907,22 @@ export async function executeGenerationStream(
 
     const mcpResolved = isPlanMode
       ? { toolDefinitions: [] as LLMToolDefinition[], routeMap: new Map() }
-      : await mcpManager.resolveAgentTools(db, enabledMcpSlugs, abortController.signal);
+      : await mcpManager.resolveAgentTools(db, enabledMcpSlugs, abortController.signal, ownerId);
     const pluginResolved = isPlanMode
       ? { toolDefinitions: [] as LLMToolDefinition[], routeMap: new Map() }
       : await pluginWorkerRunner.resolveAgentTools(db);
+
+    // 禁用条件：fast 模式（已在上方提前 return）、自动修复、按已批准计划执行或任意续跑均直接从工具定义中移除 ask_user_question
+    const allowAskUserQuestion =
+      request.errorContext?.autoHeal !== true &&
+      !approvedPlanText &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0;
+
+    const builtinAgentTools = allowAskUserQuestion
+      ? AGENT_TOOLS
+      : AGENT_TOOLS.filter((t) => t.name !== 'ask_user_question');
 
     const {
       activeTurnTools,
@@ -795,20 +931,20 @@ export async function executeGenerationStream(
       activePluginRouteMap,
     } = isPlanMode
       ? {
-          activeTurnTools: getPlanModeTools(),
+          activeTurnTools: getPlanModeTools({ allowAskUserQuestion }),
           externalToolsForPrompt: [],
           activeMcpRouteMap: new Map(),
           activePluginRouteMap: new Map(),
         }
       : mergeAgentTurnTools(
-          AGENT_TOOLS,
+          builtinAgentTools,
           mcpResolved.toolDefinitions,
           mcpResolved.routeMap,
           pluginResolved.toolDefinitions,
           pluginResolved.routeMap,
         );
 
-    const agentSystemPrompt = isPlanMode
+    const baseSystemPrompt = isPlanMode
       ? buildPlanSystemPrompt(frontendStack, backendStack, {
           explicitSkills,
           catalogSkills,
@@ -819,6 +955,9 @@ export async function executeGenerationStream(
           hasTextAttachments: attachmentTextFiles.length > 0,
           externalTools: externalToolsForPrompt,
         });
+    const agentSystemPrompt = allowAskUserQuestion
+      ? appendAskUserQuestionGuidance(baseSystemPrompt, { isPlanMode })
+      : baseSystemPrompt;
     const catalogSlugs = catalogSkills.map((s) => s.slug);
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
@@ -850,6 +989,8 @@ export async function executeGenerationStream(
     let forcedStopReason: AgentStopReason | null = null;
     let stuckHint: string | undefined;
     let lastStepStillWorking = false;
+    let questionsAskedInRun = 0;
+    let pausedQuestionPayload: PausedQuestionPayload | null = null;
 
     const progress = new ProgressTracker(workspace.getFileMap());
     let stageEndStep = isPlanMode
@@ -864,7 +1005,9 @@ export async function executeGenerationStream(
       checkpointSummary: AgentRunCheckpointSummary | null;
       canContinue: boolean;
     } => {
-      if (isPlanMode || stopReason === 'completed') {
+      const isAwaitingQuestion =
+        stopReason === 'awaiting_question' && pausedQuestionPayload !== null;
+      if ((!isAwaitingQuestion && isPlanMode) || stopReason === 'completed') {
         return {
           checkpointJson: null,
           checkpointSummary: null,
@@ -886,10 +1029,47 @@ export async function executeGenerationStream(
         changedFiles,
         continuationDepth: initialContinuationDepth,
         ...(stuckHint ? { stuckHint: stuckHint.slice(0, 300) } : {}),
+        ...(isAwaitingQuestion && pausedQuestionPayload
+          ? { pausedQuestion: pausedQuestionPayload }
+          : {}),
       };
-      const checkpointJson = serializeCheckpointBounded(rawCheckpoint);
-      const bounded = JSON.parse(checkpointJson) as AgentRunCheckpoint;
-      const checkpointSummary = toCheckpointSummary(bounded);
+      let checkpointJson = serializeCheckpointBounded(rawCheckpoint);
+      let bounded = JSON.parse(checkpointJson) as AgentRunCheckpoint;
+      // 兼容尚未保留 pausedQuestion 字段的旧版序列化函数，确保 1B 暂停问题必定落库且 <= 16KB
+      if (isAwaitingQuestion && pausedQuestionPayload && !bounded.pausedQuestion) {
+        bounded = {
+          ...bounded,
+          pausedQuestion: pausedQuestionPayload,
+        };
+        const withQuestion = JSON.stringify(bounded);
+        if (Buffer.byteLength(withQuestion, 'utf8') <= 16 * 1024) {
+          checkpointJson = withQuestion;
+        } else {
+          const compact: AgentRunCheckpoint = {
+            version: 1,
+            originalPrompt: rawCheckpoint.originalPrompt.slice(0, 400),
+            baseVersionId: checkpointBaseVersionId,
+            completedTasks: rawCheckpoint.completedTasks.slice(0, 8),
+            remainingTasks: rawCheckpoint.remainingTasks.slice(0, 8),
+            lastVerifyOk: rawCheckpoint.lastVerifyOk,
+            lastVerifyErrors: rawCheckpoint.lastVerifyErrors.slice(0, 3),
+            changedFiles: rawCheckpoint.changedFiles.slice(0, 15),
+            continuationDepth: rawCheckpoint.continuationDepth,
+            pausedQuestion: pausedQuestionPayload,
+          };
+          bounded = compact;
+          checkpointJson = JSON.stringify(compact);
+        }
+      }
+      const rawSummary = toCheckpointSummary(bounded);
+      const checkpointSummary: AgentRunCheckpointSummary | null = rawSummary
+        ? {
+            ...rawSummary,
+            ...(isAwaitingQuestion && pausedQuestionPayload
+              ? { pausedQuestion: pausedQuestionPayload }
+              : {}),
+          }
+        : null;
       const canContinue = bounded.continuationDepth < MAX_CONTINUATION_DEPTH;
       return {
         checkpointJson,
@@ -1039,7 +1219,7 @@ export async function executeGenerationStream(
       if (currentStepIndex >= maxTotalAgentSteps) {
         return 'denied';
       }
-      const elapsedSec = (Date.now() - runStartTime) / 1000;
+      const elapsedSec = getEffectiveElapsedMs() / 1000;
       if (elapsedSec >= maxAgentDurationSec - AUTO_CONTINUE_MIN_REMAINING_SEC) {
         forcedStopReason = 'max_duration';
         return 'denied';
@@ -1111,8 +1291,8 @@ export async function executeGenerationStream(
         break;
       }
 
-      // 全局跨步总耗时硬上限（可由 /admin 热配置）：超时立即跳出循环，交由收尾预检与落库流程保底不丢代码
-      if (Date.now() - runStartTime >= maxAgentDurationMs) {
+      // 全局跨步总耗时硬上限（可由 /admin 热配置，已扣除人工审批/反问等待耗时）：超时立即跳出循环，交由收尾预检与落库流程保底不丢代码
+      if (getEffectiveElapsedMs() >= maxAgentDurationMs) {
         forcedStopReason = 'max_duration';
         break;
       }
@@ -1144,7 +1324,7 @@ export async function executeGenerationStream(
         }
 
         // 2. 阶段收尾预警：距当前阶段步数上限剩 2 步或距总耗时硬帽剩 45 秒时触发一次收敛提醒
-        const elapsedMs = Date.now() - runStartTime;
+        const elapsedMs = getEffectiveElapsedMs();
         const remainingDurationMs = maxAgentDurationMs - elapsedMs;
         const remainingStepsAfterCurrent = stageEndStep - stepIndex;
         const nearStageStepLimit =
@@ -1607,6 +1787,8 @@ export async function executeGenerationStream(
       const executedCalls = stepToolCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
       let stepVerifyHitSameError = false;
       let stepRanVerifyOk = false;
+      let stepExecutedQuestion = false;
+      let pausedForQuestion = false;
       const stepProse = (
         step1Parser ? step1Parser.getExplanationText() : activeState.currentStepProse
       ).trim();
@@ -1624,32 +1806,27 @@ export async function executeGenerationStream(
         !activePluginRouteMap.has(call.name) &&
         READ_ONLY_TOOLS.has(call.name);
 
-      const executionBatches: Array<{ parallel: boolean; calls: LLMToolCall[] }> = [];
-      for (const call of executedCalls) {
-        const readOnly = isReadOnlyBuiltinCall(call);
-        const prev = executionBatches[executionBatches.length - 1];
-        if (readOnly && prev && prev.parallel) {
-          prev.calls.push(call);
-        } else if (readOnly) {
-          executionBatches.push({ parallel: true, calls: [call] });
-        } else {
-          executionBatches.push({ parallel: false, calls: [call] });
-        }
-      }
+      const primaryAskIdx = executedCalls.findIndex((call) => call.name === 'ask_user_question');
+      const shouldPartitionAskTurn =
+        primaryAskIdx !== -1 &&
+        allowAskUserQuestion &&
+        questionsAskedInRun < MAX_QUESTIONS_PER_RUN;
 
-      for (const batch of executionBatches) {
-        if (abortController.signal.aborted) {
-          break;
-        }
-
-        if (batch.parallel && batch.calls.length > 1) {
-          const preparedBatch = batch.calls.map((call) => ({
+      if (shouldPartitionAskTurn) {
+        // 并行工具冲突分区调度：先执行同轮纯只读探索，再串行执行首个 ask_user_question，
+        // 同轮其余写工具/副作用工具/重复提问一律延后并按原顺序 1:1 回填合成 tool_result 闭合协议。
+        const toolMessagesByIdx = new Map<number, LLMAgentMessage>();
+        const readonlyEntries = executedCalls
+          .map((call, idx) => ({
             call,
+            idx,
             toolSource: getToolSource(call.name),
             argsPreview: sanitizeArgsPreview(call.name, call.arguments),
-          }));
+          }))
+          .filter((item) => isReadOnlyBuiltinCall(item.call));
 
-          for (const item of preparedBatch) {
+        if (readonlyEntries.length > 0 && !abortController.signal.aborted) {
+          for (const item of readonlyEntries) {
             totalToolCalls += 1;
             await emit({
               event: 'tool_call',
@@ -1664,13 +1841,15 @@ export async function executeGenerationStream(
             });
           }
 
-          const batchResults = await Promise.all(
-            preparedBatch.map(async (item) => {
+          const readonlyResults = await Promise.all(
+            readonlyEntries.map(async (item) => {
               const toolRes = await executeAgentTool(item.call, {
                 db,
                 workspace,
                 frontendStack,
                 backendStack,
+                ownerId,
+                allowUserSkillScripts,
                 availableSkillSlugs: catalogSlugs,
                 attachments: attachmentTextFiles,
                 imageAttachments: sessionImageAssets,
@@ -1681,13 +1860,724 @@ export async function executeGenerationStream(
             }),
           );
 
+          if (!abortController.signal.aborted) {
+            for (const { call, idx, toolSource, argsPreview, toolRes } of readonlyResults) {
+              if (toolRes.loadedSkillSlug) {
+                usedSkills.add(toolRes.loadedSkillSlug);
+              }
+              await emit({
+                event: 'tool_result',
+                data: {
+                  runId,
+                  stepIndex,
+                  callId: call.id,
+                  toolName: call.name,
+                  ok: toolRes.ok,
+                  summary: toolRes.summary,
+                  durationMs: toolRes.durationMs,
+                },
+              });
+              createGenerationStep(db, {
+                runId,
+                stepIndex,
+                callId: call.id,
+                kind: 'tool_call',
+                toolName: call.name,
+                toolSource,
+                argsPreview,
+                resultSummary: toolRes.summary,
+                isError: !toolRes.ok,
+                durationMs: toolRes.durationMs,
+              });
+              toolMessagesByIdx.set(idx, {
+                role: 'tool',
+                toolCallId: call.id,
+                toolName: call.name,
+                content: toolRes.llmOutput,
+                isError: !toolRes.ok,
+              });
+            }
+          }
+        }
+
+        if (!abortController.signal.aborted) {
+          const primaryCall = executedCalls[primaryAskIdx];
+          totalToolCalls += 1;
+          const primaryArgsPreview = sanitizeArgsPreview(primaryCall.name, primaryCall.arguments);
+          await emit({
+            event: 'tool_call',
+            data: {
+              runId,
+              stepIndex,
+              callId: primaryCall.id,
+              toolName: primaryCall.name,
+              toolSource: 'builtin',
+              argsPreview: primaryArgsPreview,
+            },
+          });
+
+          const normalized = normalizeAskUserQuestions(primaryCall.arguments);
+          if (!normalized.ok) {
+            const errSummary = `提问参数无效：${normalized.error.slice(0, 90)}`;
+            await emit({
+              event: 'tool_result',
+              data: {
+                runId,
+                stepIndex,
+                callId: primaryCall.id,
+                toolName: primaryCall.name,
+                ok: false,
+                summary: errSummary,
+                durationMs: 0,
+              },
+            });
+            createGenerationStep(db, {
+              runId,
+              stepIndex,
+              callId: primaryCall.id,
+              kind: 'tool_call',
+              toolName: primaryCall.name,
+              toolSource: 'builtin',
+              argsPreview: primaryArgsPreview,
+              resultSummary: errSummary,
+              isError: true,
+              durationMs: 0,
+            });
+            toolMessagesByIdx.set(primaryAskIdx, {
+              role: 'tool',
+              toolCallId: primaryCall.id,
+              toolName: primaryCall.name,
+              content: normalized.error,
+              isError: true,
+            });
+          } else {
+            questionsAskedInRun += 1;
+            stepExecutedQuestion = true;
+
+            const questionWaitStart = Date.now();
+            let qOutcome: Awaited<ReturnType<typeof questionCoordinator.requestQuestion>>;
+            try {
+              qOutcome = await questionCoordinator.requestQuestion({
+                db,
+                sessionId: session.id,
+                runId,
+                stepIndex,
+                callId: primaryCall.id,
+                title: normalized.title,
+                questions: normalized.questions,
+                timeoutSec: questionTimeoutSec,
+                timeoutAction: questionTimeoutAction,
+                signal: abortController.signal,
+                emit,
+              });
+            } finally {
+              pausedDurationMs += Math.max(0, Date.now() - questionWaitStart);
+            }
+
+            if (qOutcome.status !== 'aborted' && !abortController.signal.aborted) {
+              await emit({
+                event: 'tool_result',
+                data: {
+                  runId,
+                  stepIndex,
+                  callId: primaryCall.id,
+                  toolName: primaryCall.name,
+                  ok: true,
+                  summary: qOutcome.summary,
+                  durationMs: qOutcome.durationMs,
+                },
+              });
+
+              if (qOutcome.status === 'timeout_paused') {
+                pausedQuestionPayload = {
+                  questionId: qOutcome.questionId ?? crypto.randomUUID(),
+                  ...(normalized.title ? { title: normalized.title } : {}),
+                  questions: normalized.questions,
+                  createdAt: qOutcome.createdAt,
+                };
+                forcedStopReason = 'awaiting_question';
+                pausedForQuestion = true;
+              } else {
+                toolMessagesByIdx.set(primaryAskIdx, {
+                  role: 'tool',
+                  toolCallId: primaryCall.id,
+                  toolName: primaryCall.name,
+                  content: formatQuestionAnswersForLlm(normalized.questions, qOutcome),
+                  isError: false,
+                });
+              }
+            }
+          }
+        }
+
+        if (!pausedForQuestion && !abortController.signal.aborted) {
+          for (let idx = 0; idx < executedCalls.length; idx++) {
+            if (toolMessagesByIdx.has(idx)) {
+              continue;
+            }
+            const skippedCall = executedCalls[idx];
+            totalToolCalls += 1;
+            const mcpRoute = activeMcpRouteMap.get(skippedCall.name);
+            const pluginRoute = activePluginRouteMap.get(skippedCall.name);
+            const toolSource = mcpRoute
+              ? 'mcp'
+              : pluginRoute
+                ? 'plugin'
+                : getToolSource(skippedCall.name);
+            const argsPreview = sanitizeArgsPreview(skippedCall.name, skippedCall.arguments);
+
+            await emit({
+              event: 'tool_call',
+              data: {
+                runId,
+                stepIndex,
+                callId: skippedCall.id,
+                toolName: skippedCall.name,
+                toolSource,
+                argsPreview,
+              },
+            });
+
+            const isDuplicateAsk = skippedCall.name === 'ask_user_question';
+            const summary = isDuplicateAsk
+              ? '单轮仅允许 1 次澄清提问，已忽略重复提问'
+              : `因本轮先发起澄清提问，已延后执行 ${skippedCall.name}`;
+            const llmOutput = isDuplicateAsk
+              ? '单轮仅允许发起 1 次 ask_user_question，已忽略重复提问。请依据上方用户回答继续推进，不要再次提问。'
+              : `因本轮先向用户发起澄清提问，该工具（${skippedCall.name}）已延后执行且未生效，请收到用户回答后再按最终方案调用。`;
+
+            await emit({
+              event: 'tool_result',
+              data: {
+                runId,
+                stepIndex,
+                callId: skippedCall.id,
+                toolName: skippedCall.name,
+                ok: false,
+                summary,
+                durationMs: 0,
+              },
+            });
+
+            createGenerationStep(db, {
+              runId,
+              stepIndex,
+              callId: skippedCall.id,
+              kind: 'tool_call',
+              toolName: skippedCall.name,
+              toolSource,
+              argsPreview,
+              resultSummary: summary,
+              isError: false,
+              durationMs: 0,
+            });
+
+            toolMessagesByIdx.set(idx, {
+              role: 'tool',
+              toolCallId: skippedCall.id,
+              toolName: skippedCall.name,
+              content: llmOutput,
+              isError: true,
+            });
+          }
+
+          // 严格按 executedCalls 原顺序回填全部 tool 消息，满足 OpenAI / Claude / Gemini 的 1:1 协议闭合要求
+          for (let idx = 0; idx < executedCalls.length; idx++) {
+            const msg = toolMessagesByIdx.get(idx);
+            if (msg) {
+              agentMessages.push(msg);
+            }
+          }
+        }
+      } else {
+        const executionBatches: Array<{ parallel: boolean; calls: LLMToolCall[] }> = [];
+        for (const call of executedCalls) {
+          const readOnly = isReadOnlyBuiltinCall(call);
+          const prev = executionBatches[executionBatches.length - 1];
+          if (readOnly && prev && prev.parallel) {
+            prev.calls.push(call);
+          } else if (readOnly) {
+            executionBatches.push({ parallel: true, calls: [call] });
+          } else {
+            executionBatches.push({ parallel: false, calls: [call] });
+          }
+        }
+
+        for (const batch of executionBatches) {
           if (abortController.signal.aborted) {
             break;
           }
 
-          for (const { call, toolSource, argsPreview, toolRes } of batchResults) {
+          if (batch.parallel && batch.calls.length > 1) {
+            const preparedBatch = batch.calls.map((call) => ({
+              call,
+              toolSource: getToolSource(call.name),
+              argsPreview: sanitizeArgsPreview(call.name, call.arguments),
+            }));
+
+            for (const item of preparedBatch) {
+              totalToolCalls += 1;
+              await emit({
+                event: 'tool_call',
+                data: {
+                  runId,
+                  stepIndex,
+                  callId: item.call.id,
+                  toolName: item.call.name,
+                  toolSource: item.toolSource,
+                  argsPreview: item.argsPreview,
+                },
+              });
+            }
+
+            const batchResults = await Promise.all(
+              preparedBatch.map(async (item) => {
+                const toolRes = await executeAgentTool(item.call, {
+                  db,
+                  workspace,
+                  frontendStack,
+                  backendStack,
+                  ownerId,
+                  allowUserSkillScripts,
+                  availableSkillSlugs: catalogSlugs,
+                  attachments: attachmentTextFiles,
+                  imageAttachments: sessionImageAssets,
+                  signal: abortController.signal,
+                  planModeOnly: isPlanMode,
+                });
+                return { ...item, toolRes };
+              }),
+            );
+
+            if (abortController.signal.aborted) {
+              break;
+            }
+
+            for (const { call, toolSource, argsPreview, toolRes } of batchResults) {
+              if (toolRes.loadedSkillSlug) {
+                usedSkills.add(toolRes.loadedSkillSlug);
+              }
+
+              await emit({
+                event: 'tool_result',
+                data: {
+                  runId,
+                  stepIndex,
+                  callId: call.id,
+                  toolName: call.name,
+                  ok: toolRes.ok,
+                  summary: toolRes.summary,
+                  durationMs: toolRes.durationMs,
+                },
+              });
+
+              createGenerationStep(db, {
+                runId,
+                stepIndex,
+                callId: call.id,
+                kind: 'tool_call',
+                toolName: call.name,
+                toolSource,
+                argsPreview,
+                resultSummary: toolRes.summary,
+                isError: !toolRes.ok,
+                durationMs: toolRes.durationMs,
+              });
+
+              agentMessages.push({
+                role: 'tool',
+                toolCallId: call.id,
+                toolName: call.name,
+                content: toolRes.llmOutput,
+                isError: !toolRes.ok,
+              });
+            }
+            continue;
+          }
+
+          for (const call of batch.calls) {
+            if (abortController.signal.aborted) {
+              break;
+            }
+
+            totalToolCalls += 1;
+            const mcpRoute = activeMcpRouteMap.get(call.name);
+            const pluginRoute = activePluginRouteMap.get(call.name);
+            const toolSource = mcpRoute
+              ? 'mcp'
+              : pluginRoute
+                ? 'plugin'
+                : getToolSource(call.name);
+            const argsPreview = sanitizeArgsPreview(call.name, call.arguments);
+
+            await emit({
+              event: 'tool_call',
+              data: {
+                runId,
+                stepIndex,
+                callId: call.id,
+                toolName: call.name,
+                toolSource,
+                argsPreview,
+              },
+            });
+
+            let toolRes: AgentToolExecutionResult | null = null;
+            let approvalBlocked = false;
+
+            // Plan 模式只读强拦截：先于脚本预检、MCP、插件与审批弹窗阻断所有非只读工具
+            if (isPlanMode && !PLAN_MODE_READONLY_TOOLS.has(call.name)) {
+              toolRes = {
+                ok: false,
+                toolName: call.name,
+                toolSource,
+                summary: `规划模式已拦截写工具：${call.name}`,
+                llmOutput: `当前处于只读规划模式（Plan Mode），严禁调用 "${call.name}"。请仅使用只读工具分析并调用 submit_plan 提交计划。`,
+                durationMs: 0,
+              };
+              approvalBlocked = true;
+            } else if (call.name === 'ask_user_question') {
+              const capMessage = !allowAskUserQuestion
+                ? '当前执行阶段（续跑 / 按计划构建 / 自动修复）已禁用 ask_user_question，请直接基于现有上下文与最佳实践继续推进，不要提问。'
+                : `单次运行最多只能调用 ${MAX_QUESTIONS_PER_RUN} 次 ask_user_question（已达上限），请不要再次提问，直接按合理默认假设完成剩余工作。`;
+              toolRes = {
+                ok: false,
+                toolName: call.name,
+                toolSource: 'builtin',
+                summary: !allowAskUserQuestion
+                  ? '当前阶段已禁用澄清提问'
+                  : `已达单次运行反问上限（${MAX_QUESTIONS_PER_RUN} 次）`,
+                llmOutput: capMessage,
+                durationMs: 0,
+              };
+              approvalBlocked = true;
+            } else if (call.name === 'run_skill_script') {
+              const slug =
+                typeof call.arguments.slug === 'string'
+                  ? call.arguments.slug.trim().toLowerCase()
+                  : '';
+              const script =
+                typeof call.arguments.script === 'string' ? call.arguments.script.trim() : '';
+              let scriptPreview: {
+                resolved: { slug: string; skillName: string; scriptPath: string };
+                codePreview: string;
+              } | null = null;
+              let precheckErr: string | null = null;
+              try {
+                validateSkillScriptArgs(call.arguments.args);
+                scriptPreview = readScriptCodePreview(db, slug, script, {
+                  ownerId,
+                  allowUserSkillScripts,
+                });
+              } catch (err) {
+                precheckErr = err instanceof Error ? err.message : String(err);
+              }
+
+              if (precheckErr || !scriptPreview) {
+                toolRes = {
+                  ok: false,
+                  toolName: call.name,
+                  toolSource,
+                  summary: `脚本预检失败：${(precheckErr || '参数无效').slice(0, 80)}`,
+                  llmOutput: `无法执行技能脚本：${precheckErr || '参数无效'}`,
+                  durationMs: 0,
+                };
+                approvalBlocked = true;
+              } else {
+                const argList = Array.isArray(call.arguments.args)
+                  ? call.arguments.args.map((a) => String(a))
+                  : [];
+                const approvalWaitStart = Date.now();
+                let outcome: Awaited<ReturnType<typeof approvalCoordinator.requestApproval>>;
+                try {
+                  outcome = await approvalCoordinator.requestApproval({
+                    db,
+                    sessionId: session.id,
+                    runId,
+                    stepIndex,
+                    callId: call.id,
+                    toolSource: 'skill',
+                    toolName: call.name,
+                    trustKey: `skill_script:${scriptPreview.resolved.slug}:${scriptPreview.resolved.scriptPath}`,
+                    title: `运行技能脚本：${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}`,
+                    summary: `Agent 请求运行技能「${scriptPreview.resolved.skillName}」中的脚本 ${scriptPreview.resolved.scriptPath}${
+                      argList.length > 0 ? `（参数：${argList.join(' ')}）` : ''
+                    }`,
+                    riskLevel: 'high',
+                    argsPreview,
+                    codePreview: scriptPreview.codePreview,
+                    signal: abortController.signal,
+                    emit,
+                  });
+                } finally {
+                  pausedDurationMs += Math.max(0, Date.now() - approvalWaitStart);
+                }
+
+                if (outcome.decision === 'aborted' || abortController.signal.aborted) {
+                  break;
+                }
+                if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
+                  const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
+                  toolRes = {
+                    ok: false,
+                    toolName: call.name,
+                    toolSource: 'skill',
+                    summary:
+                      outcome.decision === 'reject'
+                        ? `用户拒绝运行脚本 ${scriptPreview.resolved.scriptPath}${reasonHint}`
+                        : `脚本 ${scriptPreview.resolved.scriptPath} 审批超时（120秒）`,
+                    llmOutput:
+                      outcome.decision === 'reject'
+                        ? `用户拒绝执行技能脚本 "${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}"${reasonHint}。请不要重复请求同一脚本，改为直接采用安全的内置默认值或手动编写等效逻辑继续完成任务。`
+                        : `等待用户审批技能脚本 "${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}" 超时（120秒），已跳过执行。请改用安全默认方案继续完成代码生成。`,
+                    durationMs: 0,
+                  };
+                  approvalBlocked = true;
+                }
+              }
+            } else if (mcpRoute && needsMcpToolApproval(mcpRoute.server, mcpRoute.tool)) {
+              const approvalWaitStart = Date.now();
+              let outcome: Awaited<ReturnType<typeof approvalCoordinator.requestApproval>>;
+              try {
+                outcome = await approvalCoordinator.requestApproval({
+                  db,
+                  sessionId: session.id,
+                  runId,
+                  stepIndex,
+                  callId: call.id,
+                  toolSource: 'mcp',
+                  toolName: call.name,
+                  trustKey: `mcp:${mcpRoute.server.slug}:${mcpRoute.tool.name}`,
+                  title: `调用 MCP 工具：${mcpRoute.server.name} / ${mcpRoute.tool.name}`,
+                  summary:
+                    mcpRoute.tool.description ||
+                    `Agent 请求调用外部 MCP 服务「${mcpRoute.server.name}」的 ${mcpRoute.tool.name} 工具`,
+                  riskLevel: 'medium',
+                  argsPreview,
+                  signal: abortController.signal,
+                  emit,
+                });
+              } finally {
+                pausedDurationMs += Math.max(0, Date.now() - approvalWaitStart);
+              }
+
+              if (outcome.decision === 'aborted' || abortController.signal.aborted) {
+                break;
+              }
+              if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
+                const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
+                toolRes = {
+                  ok: false,
+                  toolName: call.name,
+                  toolSource: 'mcp',
+                  summary:
+                    outcome.decision === 'reject'
+                      ? `用户拒绝调用 MCP 工具 ${mcpRoute.tool.name}${reasonHint}`
+                      : `MCP 工具 ${mcpRoute.tool.name} 审批超时（120秒）`,
+                  llmOutput:
+                    outcome.decision === 'reject'
+                      ? `用户拒绝调用 MCP 工具 "${mcpRoute.server.slug}/${mcpRoute.tool.name}"${reasonHint}。请调整方案，不依赖该外部调用直接继续完成任务。`
+                      : `MCP 工具 "${mcpRoute.server.slug}/${mcpRoute.tool.name}" 审批超时（120秒），已跳过调用。请改用不依赖该外部服务的方案继续完成任务。`,
+                  durationMs: 0,
+                };
+                approvalBlocked = true;
+              }
+            } else if (
+              pluginRoute &&
+              (!pluginRoute.readOnly || pluginRoute.permissions.includes('network'))
+            ) {
+              const approvalWaitStart = Date.now();
+              let outcome: Awaited<ReturnType<typeof approvalCoordinator.requestApproval>>;
+              try {
+                outcome = await approvalCoordinator.requestApproval({
+                  db,
+                  sessionId: session.id,
+                  runId,
+                  stepIndex,
+                  callId: call.id,
+                  toolSource: 'plugin',
+                  toolName: call.name,
+                  trustKey: `plugin:${pluginRoute.pluginId}:${pluginRoute.toolName}`,
+                  title: `调用插件工具：${pluginRoute.pluginId} / ${pluginRoute.toolName}`,
+                  summary:
+                    pluginRoute.description ||
+                    (pluginRoute.permissions.includes('network')
+                      ? `Agent 请求执行含网络访问权限的第三方插件「${pluginRoute.pluginId}」工具 ${pluginRoute.toolName}`
+                      : `Agent 请求执行第三方插件「${pluginRoute.pluginId}」提供的非只读工具 ${pluginRoute.toolName}`),
+                  riskLevel: 'high',
+                  argsPreview,
+                  signal: abortController.signal,
+                  emit,
+                });
+              } finally {
+                pausedDurationMs += Math.max(0, Date.now() - approvalWaitStart);
+              }
+
+              if (outcome.decision === 'aborted' || abortController.signal.aborted) {
+                break;
+              }
+              if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
+                const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
+                toolRes = {
+                  ok: false,
+                  toolName: call.name,
+                  toolSource: 'plugin',
+                  summary:
+                    outcome.decision === 'reject'
+                      ? `用户拒绝调用插件工具 ${pluginRoute.toolName}${reasonHint}`
+                      : `插件工具 ${pluginRoute.toolName} 审批超时（120秒）`,
+                  llmOutput:
+                    outcome.decision === 'reject'
+                      ? `用户拒绝调用第三方插件工具 "${pluginRoute.pluginId}/${pluginRoute.toolName}"${reasonHint}。请改用内置工具或安全替代方案继续完成任务。`
+                      : `插件工具 "${pluginRoute.pluginId}/${pluginRoute.toolName}" 审批超时（120秒），已跳过执行。请改用内置方案继续完成任务。`,
+                  durationMs: 0,
+                };
+                approvalBlocked = true;
+              }
+            }
+
+            if (!approvalBlocked) {
+              if (mcpRoute) {
+                const mcpRes = await mcpManager.callTool(
+                  mcpRoute.server,
+                  mcpRoute.tool.name,
+                  call.arguments,
+                  abortController.signal,
+                );
+                toolRes = {
+                  ok: mcpRes.ok,
+                  toolName: call.name,
+                  toolSource: 'mcp',
+                  summary: mcpRes.summary,
+                  llmOutput: mcpRes.output,
+                  durationMs: mcpRes.durationMs,
+                };
+              } else if (pluginRoute) {
+                const pluginRes = await pluginWorkerRunner.invokeTool(
+                  pluginRoute.pluginId,
+                  pluginRoute.toolName,
+                  call.arguments,
+                  pluginRoute.config,
+                  pluginRoute.secrets,
+                  abortController.signal,
+                );
+                toolRes = {
+                  ok: pluginRes.ok,
+                  toolName: call.name,
+                  toolSource: 'plugin',
+                  summary: pluginRes.summary,
+                  llmOutput: pluginRes.output,
+                  durationMs: pluginRes.durationMs,
+                };
+              } else {
+                toolRes = await executeAgentTool(call, {
+                  db,
+                  workspace,
+                  frontendStack,
+                  backendStack,
+                  ownerId,
+                  allowUserSkillScripts,
+                  availableSkillSlugs: catalogSlugs,
+                  attachments: attachmentTextFiles,
+                  imageAttachments: sessionImageAssets,
+                  signal: abortController.signal,
+                  planModeOnly: isPlanMode,
+                });
+              }
+            }
+
+            if (!toolRes) {
+              continue;
+            }
+
             if (toolRes.loadedSkillSlug) {
               usedSkills.add(toolRes.loadedSkillSlug);
+            }
+
+            if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
+              progress.updateTasks(toolRes.tasksUpdate);
+              await emit({
+                event: 'task_list_update',
+                data: {
+                  runId,
+                  tasks: toolRes.tasksUpdate,
+                },
+              });
+            }
+
+            if (toolRes.submittedPlan) {
+              submittedPlan = toolRes.submittedPlan;
+              await emit({
+                event: 'plan_ready',
+                data: {
+                  runId,
+                  plan: toolRes.submittedPlan,
+                },
+              });
+            }
+
+            if (toolRes.fileEvent) {
+              hasRunVerifySinceLastEdit = false;
+              stepRanVerifyOk = false;
+              const streamed = stepStreamedFiles.get(call.id);
+              const alreadyStreamedExact =
+                toolRes.fileEvent.action === 'upsert' &&
+                streamed !== undefined &&
+                streamed.path === toolRes.fileEvent.path &&
+                streamed.content === (toolRes.fileEvent.content ?? '');
+
+              if (alreadyStreamedExact) {
+                if (!streamed.ended) {
+                  await emit({
+                    event: 'file_end',
+                    data: { path: toolRes.fileEvent.path },
+                  });
+                }
+              } else {
+                await emit({
+                  event: 'file_start',
+                  data: { path: toolRes.fileEvent.path, action: toolRes.fileEvent.action },
+                });
+                if (
+                  toolRes.fileEvent.action === 'upsert' &&
+                  toolRes.fileEvent.content !== undefined
+                ) {
+                  await emit({
+                    event: 'file_delta',
+                    data: { path: toolRes.fileEvent.path, delta: toolRes.fileEvent.content },
+                  });
+                }
+                await emit({
+                  event: 'file_end',
+                  data: { path: toolRes.fileEvent.path },
+                });
+              }
+            }
+
+            if (toolRes.verifyResult) {
+              hasRunVerifySinceLastEdit = true;
+              stepRanVerifyOk = toolRes.verifyResult.ok;
+              const verifyTrack = progress.recordVerifyResult(
+                toolRes.verifyResult.ok,
+                toolRes.verifyResult.errors,
+              );
+              if (verifyTrack.hitSameErrorFingerprint) {
+                stepVerifyHitSameError = true;
+              }
+              if (toolRes.verifyResult.entryFile) {
+                lastVerifyEntryFile = toolRes.verifyResult.entryFile;
+              }
+              await emit({
+                event: 'verify_result',
+                data: {
+                  runId,
+                  stepIndex,
+                  ok: toolRes.verifyResult.ok,
+                  errorCount: toolRes.verifyResult.errors.length,
+                  errors: toolRes.verifyResult.errors,
+                  warnings: toolRes.verifyResult.warnings,
+                },
+              });
             }
 
             await emit({
@@ -1707,7 +2597,7 @@ export async function executeGenerationStream(
               runId,
               stepIndex,
               callId: call.id,
-              kind: 'tool_call',
+              kind: call.name === 'verify_build' ? 'verify' : 'tool_call',
               toolName: call.name,
               toolSource,
               argsPreview,
@@ -1724,379 +2614,6 @@ export async function executeGenerationStream(
               isError: !toolRes.ok,
             });
           }
-          continue;
-        }
-
-        for (const call of batch.calls) {
-          if (abortController.signal.aborted) {
-            break;
-          }
-
-          totalToolCalls += 1;
-          const mcpRoute = activeMcpRouteMap.get(call.name);
-          const pluginRoute = activePluginRouteMap.get(call.name);
-          const toolSource = mcpRoute
-            ? 'mcp'
-            : pluginRoute
-              ? 'plugin'
-              : getToolSource(call.name);
-          const argsPreview = sanitizeArgsPreview(call.name, call.arguments);
-
-          await emit({
-            event: 'tool_call',
-            data: {
-              runId,
-              stepIndex,
-              callId: call.id,
-              toolName: call.name,
-              toolSource,
-              argsPreview,
-            },
-          });
-
-          let toolRes: AgentToolExecutionResult | null = null;
-          let approvalBlocked = false;
-
-          // Plan 模式只读强拦截：先于脚本预检、MCP、插件与审批弹窗阻断所有非只读工具
-          if (isPlanMode && !PLAN_MODE_READONLY_TOOLS.has(call.name)) {
-            toolRes = {
-              ok: false,
-              toolName: call.name,
-              toolSource,
-              summary: `规划模式已拦截写工具：${call.name}`,
-              llmOutput: `当前处于只读规划模式（Plan Mode），严禁调用 "${call.name}"。请仅使用只读工具分析并调用 submit_plan 提交计划。`,
-              durationMs: 0,
-            };
-            approvalBlocked = true;
-          } else if (call.name === 'run_skill_script') {
-            const slug = typeof call.arguments.slug === 'string' ? call.arguments.slug.trim().toLowerCase() : '';
-            const script = typeof call.arguments.script === 'string' ? call.arguments.script.trim() : '';
-            let scriptPreview: { resolved: { slug: string; skillName: string; scriptPath: string }; codePreview: string } | null = null;
-            let precheckErr: string | null = null;
-            try {
-              validateSkillScriptArgs(call.arguments.args);
-              scriptPreview = readScriptCodePreview(db, slug, script);
-            } catch (err) {
-              precheckErr = err instanceof Error ? err.message : String(err);
-            }
-
-            if (precheckErr || !scriptPreview) {
-              toolRes = {
-                ok: false,
-                toolName: call.name,
-                toolSource,
-                summary: `脚本预检失败：${(precheckErr || '参数无效').slice(0, 80)}`,
-                llmOutput: `无法执行技能脚本：${precheckErr || '参数无效'}`,
-                durationMs: 0,
-              };
-              approvalBlocked = true;
-            } else {
-              const argList = Array.isArray(call.arguments.args)
-                ? call.arguments.args.map((a) => String(a))
-                : [];
-              const outcome = await approvalCoordinator.requestApproval({
-                db,
-                sessionId: session.id,
-                runId,
-                stepIndex,
-                callId: call.id,
-                toolSource: 'skill',
-                toolName: call.name,
-                trustKey: `skill_script:${scriptPreview.resolved.slug}:${scriptPreview.resolved.scriptPath}`,
-                title: `运行技能脚本：${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}`,
-                summary: `Agent 请求运行技能「${scriptPreview.resolved.skillName}」中的脚本 ${scriptPreview.resolved.scriptPath}${
-                  argList.length > 0 ? `（参数：${argList.join(' ')}）` : ''
-                }`,
-                riskLevel: 'high',
-                argsPreview,
-                codePreview: scriptPreview.codePreview,
-                signal: abortController.signal,
-                emit,
-              });
-
-              if (outcome.decision === 'aborted' || abortController.signal.aborted) {
-                break;
-              }
-              if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
-                const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
-                toolRes = {
-                  ok: false,
-                  toolName: call.name,
-                  toolSource: 'skill',
-                  summary:
-                    outcome.decision === 'reject'
-                      ? `用户拒绝运行脚本 ${scriptPreview.resolved.scriptPath}${reasonHint}`
-                      : `脚本 ${scriptPreview.resolved.scriptPath} 审批超时（120秒）`,
-                  llmOutput:
-                    outcome.decision === 'reject'
-                      ? `用户拒绝执行技能脚本 "${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}"${reasonHint}。请不要重复请求同一脚本，改为直接采用安全的内置默认值或手动编写等效逻辑继续完成任务。`
-                      : `等待用户审批技能脚本 "${scriptPreview.resolved.slug}/${scriptPreview.resolved.scriptPath}" 超时（120秒），已跳过执行。请改用安全默认方案继续完成代码生成。`,
-                  durationMs: 0,
-                };
-                approvalBlocked = true;
-              }
-            }
-          } else if (mcpRoute && needsMcpToolApproval(mcpRoute.server, mcpRoute.tool)) {
-            const outcome = await approvalCoordinator.requestApproval({
-              db,
-              sessionId: session.id,
-              runId,
-              stepIndex,
-              callId: call.id,
-              toolSource: 'mcp',
-              toolName: call.name,
-              trustKey: `mcp:${mcpRoute.server.slug}:${mcpRoute.tool.name}`,
-              title: `调用 MCP 工具：${mcpRoute.server.name} / ${mcpRoute.tool.name}`,
-              summary:
-                mcpRoute.tool.description ||
-                `Agent 请求调用外部 MCP 服务「${mcpRoute.server.name}」的 ${mcpRoute.tool.name} 工具`,
-              riskLevel: 'medium',
-              argsPreview,
-              signal: abortController.signal,
-              emit,
-            });
-
-            if (outcome.decision === 'aborted' || abortController.signal.aborted) {
-              break;
-            }
-            if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
-              const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
-              toolRes = {
-                ok: false,
-                toolName: call.name,
-                toolSource: 'mcp',
-                summary:
-                  outcome.decision === 'reject'
-                    ? `用户拒绝调用 MCP 工具 ${mcpRoute.tool.name}${reasonHint}`
-                    : `MCP 工具 ${mcpRoute.tool.name} 审批超时（120秒）`,
-                llmOutput:
-                  outcome.decision === 'reject'
-                    ? `用户拒绝调用 MCP 工具 "${mcpRoute.server.slug}/${mcpRoute.tool.name}"${reasonHint}。请调整方案，不依赖该外部调用直接继续完成任务。`
-                    : `MCP 工具 "${mcpRoute.server.slug}/${mcpRoute.tool.name}" 审批超时（120秒），已跳过调用。请改用不依赖该外部服务的方案继续完成任务。`,
-                durationMs: 0,
-              };
-              approvalBlocked = true;
-            }
-          } else if (
-            pluginRoute &&
-            (!pluginRoute.readOnly || pluginRoute.permissions.includes('network'))
-          ) {
-            const outcome = await approvalCoordinator.requestApproval({
-              db,
-              sessionId: session.id,
-              runId,
-              stepIndex,
-              callId: call.id,
-              toolSource: 'plugin',
-              toolName: call.name,
-              trustKey: `plugin:${pluginRoute.pluginId}:${pluginRoute.toolName}`,
-              title: `调用插件工具：${pluginRoute.pluginId} / ${pluginRoute.toolName}`,
-              summary:
-                pluginRoute.description ||
-                (pluginRoute.permissions.includes('network')
-                  ? `Agent 请求执行含网络访问权限的第三方插件「${pluginRoute.pluginId}」工具 ${pluginRoute.toolName}`
-                  : `Agent 请求执行第三方插件「${pluginRoute.pluginId}」提供的非只读工具 ${pluginRoute.toolName}`),
-              riskLevel: 'high',
-              argsPreview,
-              signal: abortController.signal,
-              emit,
-            });
-
-            if (outcome.decision === 'aborted' || abortController.signal.aborted) {
-              break;
-            }
-            if (outcome.decision === 'reject' || outcome.decision === 'timeout') {
-              const reasonHint = outcome.reason ? `（说明：${outcome.reason}）` : '';
-              toolRes = {
-                ok: false,
-                toolName: call.name,
-                toolSource: 'plugin',
-                summary:
-                  outcome.decision === 'reject'
-                    ? `用户拒绝调用插件工具 ${pluginRoute.toolName}${reasonHint}`
-                    : `插件工具 ${pluginRoute.toolName} 审批超时（120秒）`,
-                llmOutput:
-                  outcome.decision === 'reject'
-                    ? `用户拒绝调用第三方插件工具 "${pluginRoute.pluginId}/${pluginRoute.toolName}"${reasonHint}。请改用内置工具或安全替代方案继续完成任务。`
-                    : `插件工具 "${pluginRoute.pluginId}/${pluginRoute.toolName}" 审批超时（120秒），已跳过执行。请改用内置方案继续完成任务。`,
-                durationMs: 0,
-              };
-              approvalBlocked = true;
-            }
-          }
-
-          if (!approvalBlocked) {
-            if (mcpRoute) {
-              const mcpRes = await mcpManager.callTool(
-                mcpRoute.server,
-                mcpRoute.tool.name,
-                call.arguments,
-                abortController.signal,
-              );
-              toolRes = {
-                ok: mcpRes.ok,
-                toolName: call.name,
-                toolSource: 'mcp',
-                summary: mcpRes.summary,
-                llmOutput: mcpRes.output,
-                durationMs: mcpRes.durationMs,
-              };
-            } else if (pluginRoute) {
-              const pluginRes = await pluginWorkerRunner.invokeTool(
-                pluginRoute.pluginId,
-                pluginRoute.toolName,
-                call.arguments,
-                pluginRoute.config,
-                pluginRoute.secrets,
-                abortController.signal,
-              );
-              toolRes = {
-                ok: pluginRes.ok,
-                toolName: call.name,
-                toolSource: 'plugin',
-                summary: pluginRes.summary,
-                llmOutput: pluginRes.output,
-                durationMs: pluginRes.durationMs,
-              };
-            } else {
-              toolRes = await executeAgentTool(call, {
-                db,
-                workspace,
-                frontendStack,
-                backendStack,
-                availableSkillSlugs: catalogSlugs,
-                attachments: attachmentTextFiles,
-                imageAttachments: sessionImageAssets,
-                signal: abortController.signal,
-                planModeOnly: isPlanMode,
-              });
-            }
-          }
-
-          if (!toolRes) {
-            continue;
-          }
-
-          if (toolRes.loadedSkillSlug) {
-            usedSkills.add(toolRes.loadedSkillSlug);
-          }
-
-          if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
-            progress.updateTasks(toolRes.tasksUpdate);
-            await emit({
-              event: 'task_list_update',
-              data: {
-                runId,
-                tasks: toolRes.tasksUpdate,
-              },
-            });
-          }
-
-          if (toolRes.submittedPlan) {
-            submittedPlan = toolRes.submittedPlan;
-            await emit({
-              event: 'plan_ready',
-              data: {
-                runId,
-                plan: toolRes.submittedPlan,
-              },
-            });
-          }
-
-          if (toolRes.fileEvent) {
-            hasRunVerifySinceLastEdit = false;
-            stepRanVerifyOk = false;
-            const streamed = stepStreamedFiles.get(call.id);
-            const alreadyStreamedExact =
-              toolRes.fileEvent.action === 'upsert' &&
-              streamed !== undefined &&
-              streamed.path === toolRes.fileEvent.path &&
-              streamed.content === (toolRes.fileEvent.content ?? '');
-
-            if (alreadyStreamedExact) {
-              if (!streamed.ended) {
-                await emit({
-                  event: 'file_end',
-                  data: { path: toolRes.fileEvent.path },
-                });
-              }
-            } else {
-              await emit({
-                event: 'file_start',
-                data: { path: toolRes.fileEvent.path, action: toolRes.fileEvent.action },
-              });
-              if (toolRes.fileEvent.action === 'upsert' && toolRes.fileEvent.content !== undefined) {
-                await emit({
-                  event: 'file_delta',
-                  data: { path: toolRes.fileEvent.path, delta: toolRes.fileEvent.content },
-                });
-              }
-              await emit({
-                event: 'file_end',
-                data: { path: toolRes.fileEvent.path },
-              });
-            }
-          }
-
-          if (toolRes.verifyResult) {
-            hasRunVerifySinceLastEdit = true;
-            stepRanVerifyOk = toolRes.verifyResult.ok;
-            const verifyTrack = progress.recordVerifyResult(
-              toolRes.verifyResult.ok,
-              toolRes.verifyResult.errors,
-            );
-            if (verifyTrack.hitSameErrorFingerprint) {
-              stepVerifyHitSameError = true;
-            }
-            if (toolRes.verifyResult.entryFile) {
-              lastVerifyEntryFile = toolRes.verifyResult.entryFile;
-            }
-            await emit({
-              event: 'verify_result',
-              data: {
-                runId,
-                stepIndex,
-                ok: toolRes.verifyResult.ok,
-                errorCount: toolRes.verifyResult.errors.length,
-                errors: toolRes.verifyResult.errors,
-                warnings: toolRes.verifyResult.warnings,
-              },
-            });
-          }
-
-          await emit({
-            event: 'tool_result',
-            data: {
-              runId,
-              stepIndex,
-              callId: call.id,
-              toolName: call.name,
-              ok: toolRes.ok,
-              summary: toolRes.summary,
-              durationMs: toolRes.durationMs,
-            },
-          });
-
-          createGenerationStep(db, {
-            runId,
-            stepIndex,
-            callId: call.id,
-            kind: call.name === 'verify_build' ? 'verify' : 'tool_call',
-            toolName: call.name,
-            toolSource,
-            argsPreview,
-            resultSummary: toolRes.summary,
-            isError: !toolRes.ok,
-            durationMs: toolRes.durationMs,
-          });
-
-          agentMessages.push({
-            role: 'tool',
-            toolCallId: call.id,
-            toolName: call.name,
-            content: toolRes.llmOutput,
-            isError: !toolRes.ok,
-          });
         }
       }
 
@@ -2105,13 +2622,17 @@ export async function executeGenerationStream(
         data: { runId, stepIndex, usage: stepUsage },
       });
 
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted || pausedForQuestion) {
         break;
       }
 
       if (!isPlanMode) {
         pushedGuidanceInCurrentStep = false;
         const stepProgress = progress.recordStepEnd(workspace.getFileMap());
+        if (stepExecutedQuestion) {
+          // 需求澄清步骤属于有效人机推进，不计入无进展打转计数
+          progress.noProgressSteps = 0;
+        }
 
         // 3. 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 3 步工作区与任务均零进展
         if (progress.stuckNudgeInjected) {
@@ -2159,7 +2680,7 @@ export async function executeGenerationStream(
             progress.lastVerifyOk === false ||
             (workspace.hasChanges() && !hasRunVerifySinceLastEdit));
 
-        if (Date.now() - runStartTime >= maxAgentDurationMs) {
+        if (getEffectiveElapsedMs() >= maxAgentDurationMs) {
           forcedStopReason = 'max_duration';
           break;
         }
@@ -2212,6 +2733,96 @@ export async function executeGenerationStream(
 
     const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
 
+    // 1B 超时暂停等待回复：无论是否已修改工作区文件、也不论 Agent 或 Plan 模式，均落库 checkpoint_json(pausedQuestion) 并释放锁，不消耗额外 Token
+    if (forcedStopReason === 'awaiting_question' && pausedQuestionPayload) {
+      let savedVersion: { version: Version; files: VersionFile[] } | null = null;
+      if (!isPlanMode && workspace.hasChanges()) {
+        const mergedFiles = workspace.getAllFiles();
+        if (mergedFiles.length > 0) {
+          const entryFile = resolveEntryFile(
+            lastVerifyEntryFile,
+            frontendStack,
+            backendStack,
+            baseVersion,
+            mergedFiles,
+          );
+          const changeSummary = workspace.getChangedSummary();
+          const versionTitle =
+            artifactTitleHint ||
+            (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
+          const versionSummary = `等待澄清提问回复（已暂存 ${changeSummary.totalChanged} 个变更文件）`;
+          const stageAssistantContent =
+            getAccumulatedExplanation() ||
+            '已向你发起需求澄清提问，等待超时后已暂停当前任务并暂存进度。请在下方回复问题或选择跳过以继续执行（恢复执行不额外扣减今日运行次数）。';
+          savedVersion = createAiVersionAtomic(db, {
+            sessionId: session.id,
+            parentVersionId: baseVersion?.id ?? null,
+            triggerMessageId: assistantMessage.id,
+            assistantContent: stageAssistantContent,
+            tokenUsage,
+            frontendStack,
+            backendStack,
+            entryFile,
+            title: versionTitle,
+            summary: versionSummary,
+            files: mergedFiles,
+            providerId,
+            modelName: model,
+          });
+        }
+      }
+
+      const checkpointBaseId = savedVersion?.version.id ?? baseVersion?.id ?? null;
+      const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
+        'awaiting_question',
+        checkpointBaseId,
+      );
+
+      if (!savedVersion) {
+        updateMessageStatus(db, assistantMessage.id, {
+          content:
+            getAccumulatedExplanation() ||
+            '已向你发起需求澄清提问，等待超时后已为你暂停当前任务。请在下方回复问题或选择跳过以继续执行（恢复执行不额外扣减今日运行次数）。',
+          status: 'completed',
+          tokenUsage,
+        });
+      }
+
+      const durationMs = finalizeRunRecord('completed', {
+        resultVersionId: savedVersion?.version.id ?? null,
+        stopReason: 'awaiting_question',
+        continuationCount,
+        checkpointJson,
+      });
+
+      if (savedVersion) {
+        await emit({
+          event: 'version_created',
+          data: {
+            version: savedVersion.version,
+            files: savedVersion.files,
+          },
+        });
+      }
+
+      await emit({
+        event: 'done',
+        data: {
+          messageId: assistantMessage.id,
+          versionId: savedVersion?.version.id ?? null,
+          usage: tokenUsage,
+          runId,
+          durationMs,
+          isByok,
+          stopReason: 'awaiting_question',
+          continuationCount,
+          canContinue,
+          checkpointSummary,
+        },
+      });
+      return;
+    }
+
     if (isPlanMode) {
       const prose = getAccumulatedExplanation();
       const finalPlan =
@@ -2256,6 +2867,9 @@ export async function executeGenerationStream(
     }
 
     const determineStopReason = (): AgentStopReason => {
+      if (forcedStopReason === 'awaiting_question') {
+        return 'awaiting_question';
+      }
       if (forcedStopReason === 'stuck_loop') {
         return 'stuck_loop';
       }
@@ -2518,7 +3132,7 @@ export async function executeGenerationStream(
           },
           { isByok, ymd: quotaYmd },
         );
-      } else if (finalStatus === 'error') {
+      } else if (finalStatus === 'error' && !skipRunQuotaReservation) {
         // 尚未消耗任何 token 且因上游连接/配置错误立即失败时返还本次预占配额次数
         releaseReservedRunQuota(db, ownerId, isByok, { ymd: quotaYmd, clientIpHash });
       }

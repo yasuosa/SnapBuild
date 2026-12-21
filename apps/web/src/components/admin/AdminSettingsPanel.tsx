@@ -13,6 +13,7 @@ import {
   EyeOff,
   Gauge,
   Globe,
+  HelpCircle,
   Info,
   KeyRound,
   Loader2,
@@ -21,8 +22,10 @@ import {
   RotateCcw,
   Save,
   Send,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AdminAuthIntegrationsResponse,
@@ -68,9 +71,21 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   autoBackupEnabled: false,
   autoBackupIntervalHours: 24,
   autoBackupRetentionCount: 7,
+  questionTimeoutSec: 300,
+  questionTimeoutAction: 'auto_proceed',
+  allowUserCustomSkills: true,
+  allowUserCustomMcp: true,
+  allowUserSkillScripts: false,
 };
 
 const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
+
+const QUESTION_TIMEOUT_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '1分', value: 60 },
+  { label: '3分', value: 180 },
+  { label: '5分', value: 300 },
+  { label: '10分', value: 600 },
+];
 
 const AGENT_DURATION_PRESETS: Array<{ label: string; value: number }> = [
   { label: '3分', value: 180 },
@@ -255,6 +270,17 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
       30,
       DEFAULT_CONFIG.autoBackupRetentionCount,
     ),
+    questionTimeoutSec: clampInt(
+      merged.questionTimeoutSec,
+      60,
+      600,
+      DEFAULT_CONFIG.questionTimeoutSec,
+    ),
+    questionTimeoutAction:
+      merged.questionTimeoutAction === 'pause_wait' ? 'pause_wait' : 'auto_proceed',
+    allowUserCustomSkills: Boolean(merged.allowUserCustomSkills),
+    allowUserCustomMcp: Boolean(merged.allowUserCustomMcp),
+    allowUserSkillScripts: Boolean(merged.allowUserSkillScripts),
   };
 }
 
@@ -279,7 +305,12 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.allowGuestTrialRuns === b.allowGuestTrialRuns &&
     a.autoBackupEnabled === b.autoBackupEnabled &&
     a.autoBackupIntervalHours === b.autoBackupIntervalHours &&
-    a.autoBackupRetentionCount === b.autoBackupRetentionCount
+    a.autoBackupRetentionCount === b.autoBackupRetentionCount &&
+    a.questionTimeoutSec === b.questionTimeoutSec &&
+    a.questionTimeoutAction === b.questionTimeoutAction &&
+    a.allowUserCustomSkills === b.allowUserCustomSkills &&
+    a.allowUserCustomMcp === b.allowUserCustomMcp &&
+    a.allowUserSkillScripts === b.allowUserSkillScripts
   );
 }
 
@@ -673,6 +704,15 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       toast.error('单次任务耗时硬帽无效', '单次任务总耗时硬帽有效范围为 120 ~ 600 秒');
       return;
     }
+    const rawQuestionTimeoutSec = Math.round(Number(draft.questionTimeoutSec));
+    if (
+      !Number.isFinite(rawQuestionTimeoutSec) ||
+      rawQuestionTimeoutSec < 60 ||
+      rawQuestionTimeoutSec > 600
+    ) {
+      toast.error('反问等待超时无效', 'Agent 反问等待超时有效范围为 60 ~ 600 秒');
+      return;
+    }
 
     const clampedMaxAgentSteps = clampInt(rawMaxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps);
     const payload: SiteOpsConfig = {
@@ -738,6 +778,17 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
         30,
         DEFAULT_CONFIG.autoBackupRetentionCount,
       ),
+      questionTimeoutSec: clampInt(
+        rawQuestionTimeoutSec,
+        60,
+        600,
+        DEFAULT_CONFIG.questionTimeoutSec,
+      ),
+      questionTimeoutAction:
+        draft.questionTimeoutAction === 'pause_wait' ? 'pause_wait' : 'auto_proceed',
+      allowUserCustomSkills: Boolean(draft.allowUserCustomSkills),
+      allowUserCustomMcp: Boolean(draft.allowUserCustomMcp),
+      allowUserSkillScripts: Boolean(draft.allowUserSkillScripts),
     };
 
     setSavingSettings(true);
@@ -1447,6 +1498,285 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                         );
                       })}
                     </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 4.5 Agent 反问澄清策略 */}
+            <div className="space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                  <HelpCircle className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  <span>Agent 反问澄清策略</span>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  控制 Agent 向用户发起交互反问时的等待超时与兜底行为
+                </span>
+              </div>
+
+              <div className="space-y-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-4">
+                {/* 反问等待超时时长 */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-question-timeout-sec"
+                      className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                    >
+                      反问等待超时（秒）
+                    </label>
+                    <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono tabular-nums text-[11.5px] font-semibold text-[var(--text-primary)]">
+                      {draft.questionTimeoutSec} 秒（约 {Math.round(draft.questionTimeoutSec / 60)} 分钟）
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={60}
+                      max={600}
+                      step={15}
+                      value={clampInt(draft.questionTimeoutSec, 60, 600, DEFAULT_CONFIG.questionTimeoutSec)}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          questionTimeoutSec: Number(e.target.value),
+                        }))
+                      }
+                      className="flex-1 accent-[var(--accent-focus)] cursor-pointer"
+                    />
+                    <input
+                      id="site-question-timeout-sec"
+                      type="number"
+                      min={60}
+                      max={600}
+                      step={10}
+                      value={draft.questionTimeoutSec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setDraft((prev) => ({
+                            ...prev,
+                            questionTimeoutSec: Math.round(val),
+                          }));
+                        }
+                      }}
+                      onBlur={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          questionTimeoutSec: clampInt(
+                            prev.questionTimeoutSec,
+                            60,
+                            600,
+                            DEFAULT_CONFIG.questionTimeoutSec,
+                          ),
+                        }))
+                      }
+                      className="h-8 w-20 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-center font-mono tabular-nums text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      有效范围 60 ~ 600 秒（默认 300 秒）。此等待时长为用户思考回答反问的时间，<strong>不计入 Agent 执行超时</strong>。
+                    </p>
+                    <div className="flex items-center gap-1">
+                      {QUESTION_TIMEOUT_PRESETS.map((preset) => {
+                        const active = draft.questionTimeoutSec === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                questionTimeoutSec: preset.value,
+                              }))
+                            }
+                            className={cn(
+                              'h-6 rounded border px-1.5 font-mono text-[10.5px] transition-colors cursor-pointer',
+                              active
+                                ? 'border-[var(--accent-focus)]/45 bg-[var(--accent-soft)] font-medium text-[var(--accent-focus)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 超时兜底动作单选卡片 */}
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3.5">
+                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    超时后处理策略
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({ ...prev, questionTimeoutAction: 'auto_proceed' }))
+                      }
+                      className={cn(
+                        'flex items-start justify-between gap-3 rounded-lg border p-3.5 text-left transition-colors cursor-pointer',
+                        draft.questionTimeoutAction === 'auto_proceed'
+                          ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)]/50 shadow-xs'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-default)]',
+                      )}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                          <span>1A：超时自动按推荐项继续</span>
+                          <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
+                            推荐
+                          </span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                          倒计时结束后自动采纳推荐项继续执行，不占用并发槽位，用户切回页面即可直接看到成品。
+                        </p>
+                      </div>
+                      <span
+                        className={cn(
+                          'mt-0.5 h-4 w-4 shrink-0 rounded-full border flex items-center justify-center',
+                          draft.questionTimeoutAction === 'auto_proceed'
+                            ? 'border-[var(--accent-focus)] bg-[var(--accent-focus)]'
+                            : 'border-[var(--border-strong)]',
+                        )}
+                      >
+                        {draft.questionTimeoutAction === 'auto_proceed' && (
+                          <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                        )}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({ ...prev, questionTimeoutAction: 'pause_wait' }))
+                      }
+                      className={cn(
+                        'flex items-start justify-between gap-3 rounded-lg border p-3.5 text-left transition-colors cursor-pointer',
+                        draft.questionTimeoutAction === 'pause_wait'
+                          ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)]/50 shadow-xs'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-default)]',
+                      )}
+                    >
+                      <div className="space-y-1">
+                        <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                          1B：超时暂停保留待答卡片
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                          倒计时结束后温和暂停任务并保留待答卡片，不额外消耗 Token，用户回来提交答案后无缝免扣次续跑。
+                        </p>
+                      </div>
+                      <span
+                        className={cn(
+                          'mt-0.5 h-4 w-4 shrink-0 rounded-full border flex items-center justify-center',
+                          draft.questionTimeoutAction === 'pause_wait'
+                            ? 'border-[var(--accent-focus)] bg-[var(--accent-focus)]'
+                            : 'border-[var(--border-strong)]',
+                        )}
+                      >
+                        {draft.questionTimeoutAction === 'pause_wait' && (
+                          <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                        )}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 4.6 用户自定义能力治理 */}
+            <div className="space-y-3.5 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  <span>用户自定义能力治理</span>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  控制登录用户在工作台自主扩展个人 Skill 与个人 MCP 的安全边界
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      允许用户自建个人 Skill
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      允许登录用户在工作台新建与上传个人 Skill（含 <code className="font-mono">.zip</code> 导入），仅对本人会话私有生效，不影响全站公共技能库。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关允许登录用户在工作台新建与上传个人 Skill"
+                    checked={draft.allowUserCustomSkills}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        allowUserCustomSkills: !prev.allowUserCustomSkills,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      允许用户添加个人远程 MCP
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      允许登录用户在工作台添加个人远程 HTTP/SSE MCP 连接器（强制公网 SSRF 校验，禁用本机与内网地址，不支持本地 STDIO）。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关允许登录用户在工作台添加个人远程 HTTP/SSE MCP"
+                    checked={draft.allowUserCustomMcp}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        allowUserCustomMcp: !prev.allowUserCustomMcp,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div
+                  className={cn(
+                    'flex flex-col justify-between gap-2.5 rounded-lg border p-3.5',
+                    draft.allowUserSkillScripts
+                      ? 'border-[var(--status-warning)]/45 bg-[var(--status-warning-soft)]/45'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60',
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                        允许执行用户个人 Skill 脚本
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        默认关闭。开启后允许 Agent 在人工审批下执行普通用户个人 Skill 内携带的 <code className="font-mono">scripts/</code> 脚本。
+                      </p>
+                    </div>
+                    <SwitchToggle
+                      ariaLabel="开关允许执行用户个人 Skill 中的脚本"
+                      checked={draft.allowUserSkillScripts}
+                      onToggle={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          allowUserSkillScripts: !prev.allowUserSkillScripts,
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="flex items-start gap-1.5 rounded-md border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-1.5 text-[10.5px] leading-snug text-[var(--status-warning)]">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      公网主机执行风险提示：用户上传的脚本将在服务端宿主机隔离进程运行，公网多租户部署强烈建议保持关闭。
+                    </span>
                   </div>
                 </div>
               </div>

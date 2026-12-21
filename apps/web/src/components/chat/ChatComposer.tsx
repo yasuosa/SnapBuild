@@ -16,6 +16,7 @@ import {
   KeyRound,
   ListChecks,
   Loader2,
+  MessageCircleQuestion,
   Minimize2,
   Paperclip,
   Pin,
@@ -161,6 +162,21 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const setSkillPinScope = useWorkspaceStore((s) => s.setSkillPinScope);
   const setSkillsModalOpen = useWorkspaceStore((s) => s.setSkillsModalOpen);
   const pendingApproval = useWorkspaceStore((s) => s.pendingApproval);
+  const pendingQuestion = useWorkspaceStore((s) => s.pendingQuestion);
+  const submittingQuestion = useWorkspaceStore((s) => s.submittingQuestion);
+  const submitQuestionAnswer = useWorkspaceStore((s) => s.submitQuestionAnswer);
+  const hasLatestPausedQuestion = useWorkspaceStore((s) => {
+    if (s.isGenerating || s.messages.length === 0) return false;
+    const lastMsg = s.messages[s.messages.length - 1];
+    if (lastMsg.role !== 'assistant') return false;
+    const run = s.runsByMessageId[lastMsg.id];
+    const runId = lastMsg.runId ?? run?.id ?? null;
+    const outcome = runId ? s.runOutcomeByRunId[runId] : undefined;
+    const stopReason = outcome?.stopReason ?? run?.stopReason;
+    const pausedQ =
+      outcome?.checkpointSummary?.pausedQuestion ?? run?.checkpointSummary?.pausedQuestion;
+    return stopReason === 'awaiting_question' && Boolean(pausedQ);
+  });
   const mcpServers = useWorkspaceStore((s) => s.mcpServers);
   const selectedMcpSlugs = useWorkspaceStore((s) => s.selectedMcpSlugs);
   const mcpSelectionCustomized = useWorkspaceStore((s) => s.mcpSelectionCustomized);
@@ -434,13 +450,26 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
     });
   };
 
+  const isReplyingToLiveQuestion = Boolean(isGenerating && pendingQuestion && !pendingApproval);
+
   const canSubmit =
     (input.trim().length > 0 || draftAttachments.length > 0) &&
     !isGenerating &&
     !uploadingAttachments;
+  const canSubmitQuestionReply = input.trim().length > 0 && !submittingQuestion;
 
   const handleSubmit = async () => {
     const trimmed = input.trim();
+    if (isReplyingToLiveQuestion) {
+      if (!trimmed || submittingQuestion) return;
+      setInput('');
+      setSlashMatch(null);
+      setMentionMatch(null);
+      onSubmitted?.();
+      await submitQuestionAnswer('submit', [], trimmed);
+      return;
+    }
+
     if ((!trimmed && draftAttachments.length === 0) || isGenerating || uploadingAttachments) return;
 
     if (hasUnsavedCodeDrafts) {
@@ -598,6 +627,16 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
           <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate font-medium">
             请先处理上方工具/脚本执行确认（或点击停止生成）
+          </span>
+        </div>
+      )}
+
+      {/* 等待 Agent 反问回复时的提示条（输入框保持开放，支持直接敲字补充回复） */}
+      {isReplyingToLiveQuestion && pendingQuestion && (
+        <div className="mb-2 flex items-center gap-2 rounded-lg border border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/70 px-3 py-1.5 text-[11.5px] text-[var(--accent-focus)]">
+          <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate font-medium">
+            Agent 正在等待回复：可在上方卡片勾选，或直接在下方输入补充说明并回车继续
           </span>
         </div>
       )}
@@ -874,9 +913,11 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
             'relative rounded-xl border bg-[var(--bg-canvas)] transition-all',
             isDraggingFiles
               ? 'border-[var(--accent-focus)] ring-2 ring-[var(--accent-soft)]'
-              : isHistoryBranch
-                ? 'border-amber-500/45 focus-within:border-amber-500'
-                : 'border-[var(--border-default)] focus-within:border-[var(--accent-focus)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]',
+              : isReplyingToLiveQuestion
+                ? 'border-[var(--accent-focus)]/60 focus-within:border-[var(--accent-focus)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]'
+                : isHistoryBranch
+                  ? 'border-amber-500/45 focus-within:border-amber-500'
+                  : 'border-[var(--border-default)] focus-within:border-[var(--accent-focus)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]',
           )}
         >
           {/* 拖拽上传高亮浮层 */}
@@ -1110,7 +1151,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
             ref={textareaRef}
             rows={3}
             value={input}
-            disabled={isGenerating}
+            disabled={(isGenerating && !isReplyingToLiveQuestion) || submittingQuestion}
             onChange={handleInputChange}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -1121,11 +1162,15 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
               setMentionMatch(detectMentionTrigger(target.value, caret));
             }}
             placeholder={
-              isGenerating
-                ? '正在流式生成中，可随时点击右侧按钮停止…'
-                : agentMode === 'plan'
-                  ? '描述想改造的功能，AI 将只读分析并先给出执行计划…（支持 @ 引用文件、/ 挂载 Skill）'
-                  : '描述需求，或直接粘贴截图 / 拖入文件…（输入 @ 引用文件，/ 挂载 Skill）'
+              isReplyingToLiveQuestion
+                ? '也可直接输入补充说明回复上方提问（Enter 发送）…'
+                : isGenerating
+                  ? '正在流式生成中，可随时点击右侧按钮停止…'
+                  : hasLatestPausedQuestion
+                    ? '可在上方卡片勾选回答并续跑，或直接输入新要求发起下一轮…'
+                    : agentMode === 'plan'
+                      ? '描述想改造的功能，AI 将只读分析并先给出执行计划…（支持 @ 引用文件、/ 挂载 Skill）'
+                      : '描述需求，或直接粘贴截图 / 拖入文件…（输入 @ 引用文件，/ 挂载 Skill）'
             }
             className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-65"
           />
@@ -1469,7 +1514,32 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
               </button>
             </div>
 
-            {isGenerating ? (
+            {isReplyingToLiveQuestion ? (
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => stopGeneration()}
+                  title="停止当前生成"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2 text-[11.5px] font-medium text-[var(--status-danger)] hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>停止</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canSubmitQuestionReply}
+                  onClick={() => void handleSubmit()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {submittingQuestion ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  )}
+                  <span>回复并继续</span>
+                </button>
+              </div>
+            ) : isGenerating ? (
               <button
                 type="button"
                 onClick={() => stopGeneration()}

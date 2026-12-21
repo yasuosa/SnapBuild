@@ -14,6 +14,7 @@ import {
   FolderSearch,
   ListChecks,
   Loader2,
+  MessageCircleQuestion,
   Pause,
   Plug,
   Puzzle,
@@ -30,12 +31,15 @@ import type {
   AgentStopReason,
   AgentTaskItem,
   ApprovalDecision,
+  AskUserQuestionItem,
   GenerationRunStatus,
   GenerationStep,
+  QuestionResolutionStatus,
   SkillItem,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import type { LiveContinuationInfo } from '../../stores/useWorkspaceStore';
+import { QuestionAnswerDetailList, type ArchivedQuestionAnswer } from './UserQuestionCard';
 
 interface AgentTraceTimelineProps {
   isStreaming: boolean;
@@ -164,6 +168,74 @@ function getApprovalAuditLabel(decision: ApprovalDecision | null, running: boole
       return '已中止';
     default:
       return '已处理审批';
+  }
+}
+
+interface ParsedQuestionStepMeta {
+  status: QuestionResolutionStatus | 'pending' | null;
+  title?: string;
+  questions: AskUserQuestionItem[];
+  answers: ArchivedQuestionAnswer[];
+  freeformReply?: string;
+}
+
+function parseQuestionStepMeta(step: GenerationStep): ParsedQuestionStepMeta {
+  const args = step.argsPreview ?? {};
+  const rawStatus = args.questionStatus ?? args.status;
+  let status: QuestionResolutionStatus | 'pending' | null =
+    rawStatus === 'pending' ||
+    rawStatus === 'answered' ||
+    rawStatus === 'skipped' ||
+    rawStatus === 'timeout_auto_proceed' ||
+    rawStatus === 'timeout_paused' ||
+    rawStatus === 'aborted'
+      ? rawStatus
+      : null;
+
+  if (!status) {
+    const summary = step.resultSummary || '';
+    if (summary.includes('跳过')) status = 'skipped';
+    else if (summary.includes('暂停')) status = 'timeout_paused';
+    else if (summary.includes('超时')) status = 'timeout_auto_proceed';
+    else if (summary.includes('中止') || summary.includes('取消')) status = 'aborted';
+    else if (summary.includes('等待')) status = 'pending';
+    else if (summary) status = 'answered';
+  }
+
+  const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+  const questions = Array.isArray(args.questions)
+    ? (args.questions as AskUserQuestionItem[])
+    : [];
+  const answers = Array.isArray(args.answers)
+    ? (args.answers as ArchivedQuestionAnswer[])
+    : [];
+  const freeformReply =
+    typeof args.freeformReply === 'string' && args.freeformReply.trim()
+      ? args.freeformReply.trim()
+      : undefined;
+
+  return { status, title, questions, answers, freeformReply };
+}
+
+function getQuestionStepBadge(
+  status: QuestionResolutionStatus | 'pending' | null,
+  running: boolean,
+  count: number,
+): string {
+  if (running || status === 'pending') return '等待回答';
+  switch (status) {
+    case 'answered':
+      return count > 0 ? `已确认 ${count} 项` : '已确认细节';
+    case 'skipped':
+      return '已跳过提问';
+    case 'timeout_auto_proceed':
+      return '超时按推荐继续';
+    case 'timeout_paused':
+      return '超时已暂停';
+    case 'aborted':
+      return '已中止';
+    default:
+      return '需求确认';
   }
 }
 
@@ -365,6 +437,10 @@ export function AgentTraceTimeline({
 
     if (stopReason && stopReason !== 'completed') {
       switch (stopReason) {
+        case 'awaiting_question':
+          verifyLabel = '等待回答 · 已暂停';
+          tone = 'warning';
+          break;
         case 'max_steps':
         case 'max_duration':
           if (lastVerify?.isError) {
@@ -480,41 +556,70 @@ export function AgentTraceTimeline({
     const running = isStepRunning(step);
     const expanded = Boolean(expandedSteps[step.id]);
     const isApproval = step.kind === 'approval';
-    const isVerify = !isApproval && (step.kind === 'verify' || step.toolName === 'verify_build');
-    const isFallback = !isApproval && isFallbackStep(step);
+    const isQuestion = !isApproval && (step.kind === 'question' || step.toolName === 'ask_user_question');
+    const isVerify =
+      !isApproval && !isQuestion && (step.kind === 'verify' || step.toolName === 'verify_build');
+    const isFallback = !isApproval && !isQuestion && isFallbackStep(step);
     const isReadOnly =
       !isApproval &&
+      !isQuestion &&
       !isFallback &&
       step.kind === 'tool_call' &&
       step.toolSource === 'builtin' &&
       READ_ONLY_TOOLS.has(step.toolName);
     const isWrite =
       !isApproval &&
+      !isQuestion &&
       !isFallback &&
       step.kind === 'tool_call' &&
       step.toolSource === 'builtin' &&
       WRITE_TOOLS.has(step.toolName);
     const isSkillLoad =
-      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'load_skill';
+      !isApproval &&
+      !isQuestion &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolName === 'load_skill';
     const isSkillResource =
       !isApproval &&
+      !isQuestion &&
       !isFallback &&
       step.kind === 'tool_call' &&
       step.toolName === 'read_skill_resource';
     const isSkillScript =
       !isApproval &&
+      !isQuestion &&
       !isFallback &&
       step.kind === 'tool_call' &&
       step.toolName === 'run_skill_script';
     const isTaskUpdate =
-      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'update_task_list';
+      !isApproval &&
+      !isQuestion &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolName === 'update_task_list';
     const isSubmitPlan =
-      !isApproval && !isFallback && step.kind === 'tool_call' && step.toolName === 'submit_plan';
-    const isMcpTool = !isApproval && !isFallback && step.toolSource === 'mcp';
-    const isPluginTool = !isApproval && !isFallback && step.toolSource === 'plugin';
+      !isApproval &&
+      !isQuestion &&
+      !isFallback &&
+      step.kind === 'tool_call' &&
+      step.toolName === 'submit_plan';
+    const isMcpTool = !isApproval && !isQuestion && !isFallback && step.toolSource === 'mcp';
+    const isPluginTool = !isApproval && !isQuestion && !isFallback && step.toolSource === 'plugin';
 
-    const argsJson = formatArgsPreview(step.argsPreview);
-    const hasDetails = Boolean(argsJson || step.resultSummary);
+    const questionMeta = isQuestion ? parseQuestionStepMeta(step) : null;
+    const questionCount = questionMeta
+      ? Math.max(questionMeta.answers.length, questionMeta.questions.length)
+      : 0;
+    const argsJson = isQuestion ? null : formatArgsPreview(step.argsPreview);
+    const hasQuestionDetails = Boolean(
+      questionMeta &&
+        (questionMeta.questions.length > 0 ||
+          questionMeta.answers.length > 0 ||
+          questionMeta.freeformReply ||
+          step.resultSummary),
+    );
+    const hasDetails = isQuestion ? hasQuestionDetails : Boolean(argsJson || step.resultSummary);
     const durationLabel = !running ? formatDuration(step.durationMs) : '';
 
     // 工具参数实时流式传输状态（如模型正在逐行输出 write_file 代码内容）
@@ -642,6 +747,28 @@ export function AgentTraceTimeline({
         }
         return <ShieldX className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />;
       }
+      if (isQuestion) {
+        if (running || questionMeta?.status === 'pending') {
+          return (
+            <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+          );
+        }
+        if (questionMeta?.status === 'answered') {
+          return (
+            <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
+          );
+        }
+        if (
+          questionMeta?.status === 'timeout_paused' ||
+          questionMeta?.status === 'timeout_auto_proceed' ||
+          questionMeta?.status === 'skipped'
+        ) {
+          return (
+            <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+          );
+        }
+        return <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+      }
       if (running) {
         if (isArgStreamCompleted) {
           return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)] opacity-75" />;
@@ -726,6 +853,14 @@ export function AgentTraceTimeline({
                   : approvalTimedOutOrAborted
                     ? 'border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55'
                     : 'border border-[var(--status-danger)]/25 bg-[var(--status-danger-soft)]/50'),
+            isQuestion &&
+              (running || questionMeta?.status === 'pending'
+                ? 'border border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/45'
+                : questionMeta?.status === 'answered'
+                  ? 'border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75'
+                  : questionMeta?.status === 'timeout_paused'
+                    ? 'border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/45'
+                    : 'border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55'),
             isVerify &&
               !running &&
               (step.isError
@@ -770,6 +905,30 @@ export function AgentTraceTimeline({
                 )}
                 <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
                   {step.toolName}
+                </span>
+              </span>
+            ) : isQuestion ? (
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px]">
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                    running || questionMeta?.status === 'pending'
+                      ? 'border border-[var(--accent-focus)]/35 bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                      : questionMeta?.status === 'answered'
+                        ? 'border border-[var(--status-success)]/25 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                        : questionMeta?.status === 'timeout_paused' ||
+                            questionMeta?.status === 'timeout_auto_proceed' ||
+                            questionMeta?.status === 'skipped'
+                          ? 'border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
+                          : 'border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]',
+                  )}
+                >
+                  {getQuestionStepBadge(questionMeta?.status ?? null, running, questionCount)}
+                </span>
+                <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                  {step.resultSummary
+                    ? step.resultSummary.split('\n')[0]
+                    : questionMeta?.title || '确认需求细节'}
                 </span>
               </span>
             ) : isVerify ? (
@@ -903,37 +1062,48 @@ export function AgentTraceTimeline({
           </div>
         </div>
 
-        {/* 单步入参 / 出参详情面板 */}
+        {/* 单步入参 / 出参详情面板（提问步骤展示结构化问答明细） */}
         {expanded && hasDetails && (
-          <div className="ml-6 mt-1 mb-1.5 space-y-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-[1.5]">
-            {argsJson && (
-              <div>
-                <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  入参
+          isQuestion && questionMeta ? (
+            <div className="ml-6 mt-1 mb-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+              <QuestionAnswerDetailList
+                questions={questionMeta.questions}
+                answers={questionMeta.answers}
+                freeformReply={questionMeta.freeformReply}
+                summary={step.resultSummary}
+              />
+            </div>
+          ) : (
+            <div className="ml-6 mt-1 mb-1.5 space-y-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-[1.5]">
+              {argsJson && (
+                <div>
+                  <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                    入参
+                  </div>
+                  <pre className="max-h-32 overflow-auto rounded bg-[var(--bg-canvas)] px-2 py-1.5 text-[10.5px] text-[var(--text-secondary)] whitespace-pre-wrap break-all">
+                    {argsJson}
+                  </pre>
                 </div>
-                <pre className="max-h-32 overflow-auto rounded bg-[var(--bg-canvas)] px-2 py-1.5 text-[10.5px] text-[var(--text-secondary)] whitespace-pre-wrap break-all">
-                  {argsJson}
-                </pre>
-              </div>
-            )}
-            {step.resultSummary && (
-              <div>
-                <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  {step.isError ? '错误与输出' : '执行结果'}
+              )}
+              {step.resultSummary && (
+                <div>
+                  <div className="mb-1 text-[10px] font-sans font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                    {step.isError ? '错误与输出' : '执行结果'}
+                  </div>
+                  <div
+                    className={cn(
+                      'max-h-40 overflow-y-auto rounded px-2 py-1.5 text-[11px] whitespace-pre-wrap break-words',
+                      step.isError
+                        ? 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                        : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)]',
+                    )}
+                  >
+                    {step.resultSummary}
+                  </div>
                 </div>
-                <div
-                  className={cn(
-                    'max-h-40 overflow-y-auto rounded px-2 py-1.5 text-[11px] whitespace-pre-wrap break-words',
-                    step.isError
-                      ? 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
-                      : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)]',
-                  )}
-                >
-                  {step.resultSummary}
-                </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )
         )}
       </div>
     );

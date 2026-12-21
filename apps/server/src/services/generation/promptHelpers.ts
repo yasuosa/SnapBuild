@@ -1,12 +1,15 @@
 import {
   getDefaultEntryFile,
   type AgentPlanSummary,
+  type AgentRunCheckpoint,
+  type AskUserQuestionItem,
   type BackendStack,
   type FrontendStack,
   type TokenUsage,
   type Version,
   type VisualInspectAnchor,
 } from '@snapbuild/shared';
+import type { ResolvedQuestionAnswer } from '../../agent/questionCoordinator.js';
 import type { AgentMcpToolRoute } from '../../mcp/mcpManager.js';
 import type { AgentPluginToolRoute } from '../../plugins/pluginWorkerRunner.js';
 import type { LLMAgentMessage, LLMToolDefinition } from '../../llm/plugin.js';
@@ -14,6 +17,7 @@ import { ProviderRequestError } from '../../llm/providers/streamHelpers.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
 
 export const MAX_TOOL_CALLS_PER_STEP = 8;
+export const MAX_QUESTIONS_PER_RUN = 1;
 export const CONTEXT_FOLD_TOKEN_THRESHOLD = 80_000;
 export const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 65_000;
 export const TOOL_OUTPUT_COMPRESS_THRESHOLD = 1200;
@@ -401,4 +405,130 @@ export function addTokenUsage(target: TokenUsage, incoming: TokenUsage | null): 
     updated = true;
   }
   return updated;
+}
+
+const DYNAMIC_EXPLICIT_SKILLS_NEEDLE = '\n\n## 已显式挂载的领域技能（本轮必须遵守）';
+
+/**
+ * 为启用了 ask_user_question 的规划/构建轮次注入简明克制的反问规范，
+ * 并插在动态显式技能段落之前以保留 Prompt Cache 静态前缀稳定性。
+ */
+export function appendAskUserQuestionGuidance(
+  systemPrompt: string,
+  options: { isPlanMode: boolean },
+): string {
+  const modeRule = options.isPlanMode
+    ? '- **规划模式用法**：在完成必要只读探索后、调用 `submit_plan` 之前，若仍存在会导致高返工成本的关键需求分叉，可先调用 1 次 `ask_user_question` 向用户澄清，拿到答复后再提交精准方案。'
+    : '- **构建模式用法**：仅在首轮面对重大产品方向、核心交互或视觉定位分叉时可调用 1 次 `ask_user_question`；调用该工具时不要在同一轮并行调用 `write_file` / `patch_file` / `delete_file` 等写工具。';
+
+  const section = [
+    '## 需求澄清反问规范（`ask_user_question` · 务必克制）',
+    '- **何时反问**：仅当需求存在高返工成本的关键歧义（如产品形态、核心工作流、风格定位或数据范围明显不明确）时，才可调用 `ask_user_question`。',
+    `- **硬性约束**：单次任务最多反问 ${MAX_QUESTIONS_PER_RUN} 次，每次 1~3 题，每题提供 2~4 个清晰互斥的选项并标注 1 个 \`recommended: true\` 推荐默认项（默认开启自定义输入）。`,
+    '- **禁止反问**：需求已明确、局部微调、用户已画布点选元素或 `@文件` 指定目标、已上传清晰设计参考图、按已批准计划执行、断点续跑或报错自愈时，严禁调用 `ask_user_question`，请直接推进实现。',
+    modeRule,
+  ].join('\n');
+
+  const dynamicIdx = systemPrompt.indexOf(DYNAMIC_EXPLICIT_SKILLS_NEEDLE);
+  if (dynamicIdx > 0) {
+    return `${systemPrompt.slice(0, dynamicIdx)}\n\n${section}${systemPrompt.slice(dynamicIdx)}`;
+  }
+  return `${systemPrompt}\n\n${section}`;
+}
+
+export function buildPausedQuestionContinuePrompt(params: {
+  checkpoint: AgentRunCheckpoint;
+  isPlanMode: boolean;
+  formattedAnswers: string;
+}): string {
+  const { checkpoint, isPlanMode, formattedAnswers } = params;
+  const sections: string[] = [
+    '【澄清提问已回复 · 恢复执行】',
+    isPlanMode
+      ? '上一轮规划因等待你确认需求细节而暂停，现已收到用户回复。请直接依据以下原始需求与已确认细节完成分析，并调用 `submit_plan` 提交结构化执行计划，不要再次提问。'
+      : '上一轮构建因等待你确认需求细节而暂停，现已收到用户回复。请直接依据以下原始需求与已确认细节完成代码实现，并在收尾前运行 `verify_build` 确认编译无错，不要再次提问。',
+  ];
+
+  const promptSummary = checkpoint.originalPrompt.trim().slice(0, 1200);
+  if (promptSummary) {
+    sections.push('', `【原始核心需求】\n${promptSummary}`);
+  }
+
+  sections.push('', `【澄清问题回复结果】\n${formattedAnswers}`);
+
+  if (checkpoint.changedFiles.length > 0) {
+    sections.push(
+      '',
+      `【当前工作区已有变更文件（共 ${checkpoint.changedFiles.length} 个）】\n${checkpoint.changedFiles
+        .slice(0, 20)
+        .map((p) => `- ${p}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.completedTasks.length > 0) {
+    sections.push(
+      '',
+      `【已完成任务】\n${checkpoint.completedTasks
+        .slice(0, 12)
+        .map((t) => `- [x] ${t.title}`)
+        .join('\n')}`,
+    );
+  }
+
+  if (checkpoint.remainingTasks.length > 0) {
+    sections.push(
+      '',
+      `【待完成任务】\n${checkpoint.remainingTasks
+        .slice(0, 12)
+        .map((t) => `- [${t.status}] ${t.title}`)
+        .join('\n')}`,
+    );
+  }
+
+  return sections.join('\n');
+}
+
+export function buildPausedQuestionReplyBubble(
+  questions: AskUserQuestionItem[],
+  action: 'submit' | 'skip',
+  answers: ResolvedQuestionAnswer[],
+  userHint: string,
+): string {
+  const cleanHint = userHint.replace(/\s+/g, ' ').trim();
+  if (action === 'skip') {
+    if (cleanHint) {
+      const clipped = cleanHint.length > 140 ? `${cleanHint.slice(0, 140)}…` : cleanHint;
+      return `已跳过澄清问题，按推荐方案继续执行（补充：${clipped}）`;
+    }
+    return '已跳过澄清问题，按推荐方案继续执行';
+  }
+
+  if (answers.length > 0) {
+    const snippets = answers.map((ans) => {
+      const q = questions.find((item) => item.id === ans.questionId);
+      const tag = ans.header || q?.header || ans.questionId;
+      const chosenParts: string[] = [];
+      if (ans.selectedLabels.length > 0) {
+        chosenParts.push(ans.selectedLabels.join('/'));
+      }
+      if (ans.customText) {
+        const cleanCustom = ans.customText.replace(/\s+/g, ' ').trim();
+        chosenParts.push(cleanCustom.length > 40 ? `${cleanCustom.slice(0, 40)}…` : cleanCustom);
+      }
+      return `${tag}：${chosenParts.join('；')}`;
+    });
+    const extra = cleanHint
+      ? `；补充：${cleanHint.length > 80 ? `${cleanHint.slice(0, 80)}…` : cleanHint}`
+      : '';
+    const text = `已回复澄清问题，继续执行（${snippets.join('；')}${extra}）`;
+    return text.length > 320 ? `${text.slice(0, 320)}…` : text;
+  }
+
+  if (cleanHint) {
+    const clipped = cleanHint.length > 160 ? `${cleanHint.slice(0, 160)}…` : cleanHint;
+    return `已回复澄清问题，继续执行（${clipped}）`;
+  }
+
+  return '已回复澄清问题，继续执行';
 }

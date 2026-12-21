@@ -27,6 +27,7 @@ import {
   extractSkillSlugFromArgs,
   FALLBACK_TOOL_NAMES,
   formatApprovalDecisionSummary,
+  formatQuestionResolutionSummary,
   formatVerifySummary,
   handleQuotaOrTrialError,
   pickInitialFilePath,
@@ -284,9 +285,11 @@ export function createRunStreamProcessor(params: {
         const kind: GenerationStep['kind'] =
           toolName === 'verify_build'
             ? 'verify'
-            : FALLBACK_TOOL_NAMES.has(toolName)
-              ? 'fallback'
-              : 'tool_call';
+            : toolName === 'ask_user_question'
+              ? 'question'
+              : FALLBACK_TOOL_NAMES.has(toolName)
+                ? 'fallback'
+                : 'tool_call';
 
         let isNewCall = true;
         useStreamStore.setState((stream) => {
@@ -364,11 +367,14 @@ export function createRunStreamProcessor(params: {
             const target = steps[matchedIdx];
             const preserveVerifySummary =
               target.kind === 'verify' && Boolean(target.resultSummary);
+            const preserveQuestionSummary =
+              target.kind === 'question' && Boolean(target.argsPreview?.questionStatus);
             steps[matchedIdx] = {
               ...target,
-              isError: !ok,
+              isError: preserveQuestionSummary ? target.isError : !ok,
               durationMs: Math.max(0, durationMs),
-              resultSummary: preserveVerifySummary ? target.resultSummary : summary,
+              resultSummary:
+                preserveVerifySummary || preserveQuestionSummary ? target.resultSummary : summary,
             };
             if (toolName === 'load_skill' && ok) {
               loadedSkillSlug = extractSkillSlugFromArgs(target.argsPreview);
@@ -377,9 +383,11 @@ export function createRunStreamProcessor(params: {
             const kind: GenerationStep['kind'] =
               toolName === 'verify_build'
                 ? 'verify'
-                : FALLBACK_TOOL_NAMES.has(toolName)
-                  ? 'fallback'
-                  : 'tool_call';
+                : toolName === 'ask_user_question'
+                  ? 'question'
+                  : FALLBACK_TOOL_NAMES.has(toolName)
+                    ? 'fallback'
+                    : 'tool_call';
             steps.push({
               id: `live-result-${callId || `${stepIndex}-${steps.length}`}`,
               runId: runId || stream.liveRunId || runMeta.runId,
@@ -422,7 +430,15 @@ export function createRunStreamProcessor(params: {
         if (approval.runId) runMeta.runId = approval.runId;
         const approvalCallKey = `approval:${approval.approvalId}`;
         useStreamStore.setState((stream) => {
-          const newStep: GenerationStep = {
+          const steps = [...stream.liveTraceSteps];
+          const existingIdx = steps.findIndex(
+            (s) =>
+              s.kind === 'approval' &&
+              (s.callId === approvalCallKey ||
+                s.id === `live-approval-${approval.approvalId}` ||
+                s.argsPreview?.approvalId === approval.approvalId),
+          );
+          const nextStep: GenerationStep = {
             id: `live-approval-${approval.approvalId}`,
             runId: approval.runId || stream.liveRunId || runMeta.runId,
             stepIndex: approval.stepIndex,
@@ -440,11 +456,16 @@ export function createRunStreamProcessor(params: {
             resultSummary: `等待确认：${approval.title || approval.summary || approval.toolName}`,
             isError: false,
             durationMs: 0,
-            createdAt: Date.now(),
+            createdAt: existingIdx !== -1 ? steps[existingIdx].createdAt : Date.now(),
           };
+          if (existingIdx !== -1) {
+            steps[existingIdx] = nextStep;
+          } else {
+            steps.push(nextStep);
+          }
           return {
             liveRunId: approval.runId || stream.liveRunId,
-            liveTraceSteps: [...stream.liveTraceSteps, newStep],
+            liveTraceSteps: steps,
             liveRunningCallIds: {
               ...stream.liveRunningCallIds,
               [approvalCallKey]: true,
@@ -508,6 +529,185 @@ export function createRunStreamProcessor(params: {
             state.pendingApproval?.approvalId === approvalId ? null : state.pendingApproval,
           submittingApprovalId:
             state.submittingApprovalId === approvalId ? null : state.submittingApprovalId,
+        }));
+        break;
+      }
+      case 'question_required': {
+        const question = evt.data;
+        if (question.runId) runMeta.runId = question.runId;
+        const questionCallKey = question.callId || `question:${question.questionId}`;
+        const prevPendingId = get().pendingQuestion?.questionId ?? null;
+        const questionCount = question.questions.length;
+        const waitingSummary = `等待回答（${questionCount} 项）${question.title ? `：${question.title}` : ''}`;
+
+        useStreamStore.setState((stream) => {
+          const steps = [...stream.liveTraceSteps];
+          let matchedIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i--) {
+            const s = steps[i];
+            if (
+              (question.callId && s.callId === question.callId) ||
+              s.callId === `question:${question.questionId}` ||
+              s.id === `live-question-${question.questionId}` ||
+              s.argsPreview?.questionId === question.questionId
+            ) {
+              matchedIdx = i;
+              break;
+            }
+          }
+
+          const questionArgsPreview: Record<string, unknown> = {
+            ...(matchedIdx !== -1 ? steps[matchedIdx].argsPreview : {}),
+            questionId: question.questionId,
+            ...(question.title ? { title: question.title } : {}),
+            questions: question.questions,
+            timeoutAction: question.timeoutAction,
+            questionStatus: 'pending',
+          };
+
+          if (matchedIdx !== -1) {
+            const prev = steps[matchedIdx];
+            steps[matchedIdx] = {
+              ...prev,
+              kind: 'question',
+              toolName: prev.toolName || 'ask_user_question',
+              toolSource: prev.toolSource || 'builtin',
+              argsPreview: questionArgsPreview,
+              resultSummary: waitingSummary,
+              isError: false,
+            };
+          } else {
+            steps.push({
+              id: `live-question-${question.questionId}`,
+              runId: question.runId || stream.liveRunId || runMeta.runId,
+              stepIndex: question.stepIndex,
+              callId: questionCallKey,
+              kind: 'question',
+              toolName: 'ask_user_question',
+              toolSource: 'builtin',
+              argsPreview: questionArgsPreview,
+              resultSummary: waitingSummary,
+              isError: false,
+              durationMs: 0,
+              createdAt: Date.now(),
+            });
+          }
+
+          return {
+            liveRunId: question.runId || stream.liveRunId,
+            liveTraceSteps: steps,
+            liveRunningCallIds: {
+              ...stream.liveRunningCallIds,
+              [questionCallKey]: true,
+              [`question:${question.questionId}`]: true,
+            },
+          };
+        });
+
+        set((state) => ({
+          activeRunId: question.runId || state.activeRunId,
+          pendingQuestion: question,
+          submittingQuestion: false,
+        }));
+
+        // 移动端用户停留在预览/代码画布时弹出轻量提示，支持一键跳转对话作答
+        if (
+          prevPendingId !== question.questionId &&
+          typeof window !== 'undefined' &&
+          window.innerWidth < 768 &&
+          get().mobilePane !== 'chat'
+        ) {
+          toast.info(
+            question.title || 'Agent 需要确认几个细节',
+            '点击前往对话界面选择或补充回答',
+            {
+              label: '前往回答',
+              onClick: () => set({ mobilePane: 'chat' }),
+            },
+          );
+        }
+        break;
+      }
+      case 'question_resolved': {
+        const { questionId, callId, status, summary, answers } = evt.data;
+        const questionCallKey = `question:${questionId}`;
+        const resolvedText = formatQuestionResolutionSummary(status, summary);
+        const isErrorStatus = status === 'aborted';
+
+        useStreamStore.setState((stream) => {
+          const steps = [...stream.liveTraceSteps];
+          let matchedIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i--) {
+            const s = steps[i];
+            if (
+              s.argsPreview?.questionId === questionId ||
+              s.id === `live-question-${questionId}` ||
+              s.callId === questionCallKey ||
+              (callId && s.callId === callId && s.kind === 'question')
+            ) {
+              matchedIdx = i;
+              break;
+            }
+          }
+
+          if (matchedIdx !== -1) {
+            const target = steps[matchedIdx];
+            steps[matchedIdx] = {
+              ...target,
+              kind: 'question',
+              argsPreview: {
+                ...target.argsPreview,
+                questionId,
+                questionStatus: status,
+                status,
+                ...(answers && answers.length > 0 ? { answers } : {}),
+              },
+              resultSummary: resolvedText,
+              isError: isErrorStatus,
+              durationMs:
+                target.durationMs > 0
+                  ? target.durationMs
+                  : Math.max(0, Date.now() - target.createdAt),
+            };
+          } else {
+            steps.push({
+              id: `live-question-${questionId}`,
+              runId: evt.data.runId || stream.liveRunId || runMeta.runId,
+              stepIndex: stream.liveStepIndex || 1,
+              callId: callId || questionCallKey,
+              kind: 'question',
+              toolName: 'ask_user_question',
+              toolSource: 'builtin',
+              argsPreview: {
+                questionId,
+                questionStatus: status,
+                status,
+                ...(answers && answers.length > 0 ? { answers } : {}),
+              },
+              resultSummary: resolvedText,
+              isError: isErrorStatus,
+              durationMs: 0,
+              createdAt: Date.now(),
+            });
+          }
+
+          const nextRunning = { ...stream.liveRunningCallIds };
+          delete nextRunning[questionCallKey];
+          if (callId) {
+            delete nextRunning[callId];
+          }
+
+          return {
+            liveTraceSteps: steps,
+            liveRunningCallIds: nextRunning,
+          };
+        });
+
+        set((state) => ({
+          pendingQuestion:
+            state.pendingQuestion?.questionId === questionId ? null : state.pendingQuestion,
+          submittingQuestion:
+            state.pendingQuestion?.questionId === questionId ? false : state.submittingQuestion,
         }));
         break;
       }
@@ -932,6 +1132,8 @@ export function createRunStreamProcessor(params: {
             lastRunIsByok: resolvedIsByok,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             reasoningByMessage: nextReasoningByMessage,
             runOutcomeByRunId: resolvedRunId
               ? { ...state.runOutcomeByRunId, [resolvedRunId]: runOutcome }
@@ -1025,6 +1227,8 @@ export function createRunStreamProcessor(params: {
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             completedTasksByRunId: nextCompletedTasks,
             reasoningByMessage: nextReasoningByMessage,
             runsByMessageId: finalizedRun

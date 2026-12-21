@@ -10,6 +10,7 @@ export function ChatPanel() {
   const versions = useWorkspaceStore((s) => s.versions);
   const sessionLoading = useWorkspaceStore((s) => s.sessionLoading);
   const pendingApprovalId = useWorkspaceStore((s) => s.pendingApproval?.approvalId ?? null);
+  const pendingQuestionId = useWorkspaceStore((s) => s.pendingQuestion?.questionId ?? null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
@@ -31,7 +32,7 @@ export function ChatPanel() {
 
   useEffect(() => {
     scrollToBottom(false);
-  }, [messages.length, pendingApprovalId]);
+  }, [messages.length, pendingApprovalId, pendingQuestionId]);
 
   // 高频流式增量通过外部订阅 + rAF 合并驱动自动贴底，避免 ChatPanel 随每条 delta 重渲染整个消息列表
   useEffect(() => {
@@ -85,8 +86,13 @@ export function ChatPanel() {
             </p>
           </div>
         ) : (
-          messages.map((msg) => (
-            <ChatMessageItem key={msg.id} message={msg} versions={versions} />
+          messages.map((msg, idx) => (
+            <ChatMessageItem
+              key={msg.id}
+              message={msg}
+              versions={versions}
+              isLatestMessage={idx === messages.length - 1}
+            />
           ))
         )}
       </div>

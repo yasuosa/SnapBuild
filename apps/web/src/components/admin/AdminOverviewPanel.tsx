@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   Archive,
+  ArrowRight,
+  Cpu,
   Database,
   FolderArchive,
   Globe,
@@ -16,15 +19,28 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
-import type { AdminDailyTrendPoint, AdminOverviewResponse } from '@snapbuild/shared';
+import type {
+  AdminDailyTrendPoint,
+  AdminOverviewResponse,
+  ProviderSettingsItem,
+} from '@snapbuild/shared';
 import { api, ApiClientError } from '../../lib/api';
 import { formatBytes } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
 import { formatDateTime, formatNumberCompact, formatSuccessRate } from './adminFormat';
 
+export type AdminOverviewNavTab =
+  | 'overview'
+  | 'shares'
+  | 'users'
+  | 'models'
+  | 'extensions'
+  | 'audit'
+  | 'settings';
+
 interface AdminOverviewPanelProps {
   onUnauthorized: () => void;
-  onNavigateTab: (tab: 'overview' | 'shares' | 'users' | 'health' | 'audit' | 'settings') => void;
+  onNavigateTab: (tab: AdminOverviewNavTab) => void;
   onReportedCountChange?: (count: number) => void;
 }
 
@@ -276,6 +292,8 @@ export function AdminOverviewPanel({
   onReportedCountChange,
 }: AdminOverviewPanelProps) {
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
+  const [activeProvider, setActiveProvider] = useState<ProviderSettingsItem | null>(null);
+  const [providerChecked, setProviderChecked] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -283,9 +301,25 @@ export function AdminOverviewPanel({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getAdminOverview();
-      setData(res);
-      onReportedCountChange?.(res.totals.reportedShares);
+      const [overviewRes, providersRes] = await Promise.all([
+        api.getAdminOverview(),
+        api.listProviders().catch((provErr: unknown) => {
+          if (provErr instanceof ApiClientError && provErr.status === 401) {
+            throw provErr;
+          }
+          return null;
+        }),
+      ]);
+      setData(overviewRes);
+      onReportedCountChange?.(overviewRes.totals.reportedShares);
+      if (providersRes) {
+        const matched =
+          providersRes.providers.find(
+            (p) => p.meta.id === providersRes.activeProviderId || p.isActive,
+          ) ?? null;
+        setActiveProvider(matched);
+        setProviderChecked(true);
+      }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         onUnauthorized();
@@ -354,6 +388,12 @@ export function AdminOverviewPanel({
   const bakPct = (storage.backupsBytes / totalStorageBytes) * 100;
   const avatarsPct = (avatarsBytes / totalStorageBytes) * 100;
 
+  const needsModelSetup =
+    providerChecked &&
+    (!activeProvider ||
+      activeProvider.meta.id === 'demo' ||
+      (activeProvider.meta.requiresApiKey && !activeProvider.isConfigured));
+
   return (
     <div className="space-y-5">
       {/* 顶部工具行 */}
@@ -375,6 +415,42 @@ export function AdminOverviewPanel({
           <span>刷新指标</span>
         </button>
       </div>
+
+      {/* 平台激活模型未配置或处于 Demo 时的轻量快捷提示卡 */}
+      {needsModelSetup && (
+        <button
+          type="button"
+          onClick={() => onNavigateTab('models')}
+          className="group flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)]/75 px-4 py-3 text-left transition-colors hover:border-[var(--status-warning)]/65 cursor-pointer"
+        >
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] text-[var(--status-warning)]">
+              {activeProvider?.meta.id === 'demo' ? (
+                <Cpu className="h-3.5 w-3.5" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5" />
+              )}
+            </div>
+            <div className="space-y-0.5">
+              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {activeProvider?.meta.id === 'demo'
+                  ? '平台当前默认模型为「内置演示模式 (Demo)」'
+                  : '平台当前激活的托管模型尚未配置 API Key'}
+              </div>
+              <p className="text-[11.5px] text-[var(--text-secondary)]">
+                {activeProvider?.meta.id === 'demo'
+                  ? '配置真实全站托管模型 API（如 DeepSeek / OpenAI / Claude / Gemini）后，全站用户即可开箱体验完整 AI 代码生成。'
+                  : `当前默认提供方「${activeProvider?.meta.name ?? '未选定'}」缺少有效密钥，请前往模型配置中心完成填写与连通性测试。`}
+              </p>
+            </div>
+          </div>
+
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--action-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] group-hover:bg-[var(--action-primary-hover)] transition-colors">
+            <span>前往配置模型 API</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </span>
+        </button>
+      )}
 
       {/* 6 列核心 KPI 卡片（3 × 2 匀称网格） */}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -552,11 +628,15 @@ export function AdminOverviewPanel({
           </div>
         </div>
 
-        {/* 卡片 6：扩展生态与附件 */}
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+        {/* 卡片 6：扩展生态与附件（点击直达能力与扩展中心） */}
+        <button
+          type="button"
+          onClick={() => onNavigateTab('extensions')}
+          className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left space-y-2.5 hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)]/25 transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
             <span>能力生态与附件</span>
-            <Puzzle className="h-4 w-4 text-[var(--text-muted)]" />
+            <Puzzle className="h-4 w-4 text-[var(--text-muted)] group-hover:text-[var(--accent-focus)] transition-colors" />
           </div>
           <div className="flex items-baseline gap-1.5">
             <span className="font-mono tabular-nums text-[24px] font-semibold text-[var(--text-primary)]">
@@ -570,7 +650,7 @@ export function AdminOverviewPanel({
             <span>插件 {totals.installedPlugins}</span>
             <span>附件 {totals.attachmentsCount}</span>
           </div>
-        </div>
+        </button>
       </div>
 
       {/* 下半部：7 日趋势图 + 磁盘与存储状态 */}
