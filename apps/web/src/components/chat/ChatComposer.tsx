@@ -1253,7 +1253,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
           {/* 多行输入区 */}
           <textarea
             ref={textareaRef}
-            rows={3}
+            rows={2}
             value={input}
             disabled={(isGenerating && !isReplyingToLiveQuestion) || submittingQuestion}
             onChange={handleInputChange}
@@ -1276,15 +1276,16 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                       ? '描述想改造的功能，AI 将只读分析并先给出执行计划…（支持 @ 引用文件、/ 挂载 Skill）'
                       : '描述需求，或直接粘贴截图 / 拖入文件…（输入 @ 引用文件，/ 挂载 Skill）'
             }
-            className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-65"
+            className="min-h-[60px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-65"
           />
 
           {/* 语音输入录音 / 转写 / 错误提示条 */}
           <VoiceRecordingStatusBar voice={voice} />
 
-          {/* 底部操作栏：模式切换 + Skill/MCP 快捷挂载 + 发送/停止（窄栏自动折行零重叠） */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pb-2.5 pt-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {/* 底部操作栏：精简两层对齐布局（上层模式+模型，下层扩展/附件+语音/发送） */}
+          <div className="space-y-1.5 px-2.5 pb-2.5 pt-1">
+            {/* 第一层：左侧三段模式切换 + 右侧模型切换胶囊 */}
+            <div className="flex items-center justify-between gap-2">
               {/* 规划 / 构建 / 快速 三段模式切换胶囊 */}
               <div
                 className="inline-flex shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
@@ -1337,6 +1338,14 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   <span>快速</span>
                 </button>
               </div>
+
+              {/* 对话框内模型状态与切换胶囊 */}
+              <ComposerModelPill disabled={isGenerating} />
+            </div>
+
+            {/* 第二层：左侧 Skill / MCP / 紧凑图标附件 + 右侧语音与发送按钮 */}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex min-w-0 items-center gap-1.5">
 
               {/* Skill 快捷挂载按钮与浮层 */}
               <div ref={pickerRef} className="relative">
@@ -1596,17 +1605,17 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   </div>
                 )}
               </div>
-              {/* 附件上传按钮：图片/文件 + 文件夹（移动端不支持 webkitdirectory 文件夹上传，仅保留附件选取） */}
+              {/* 轻量分隔线 + 紧凑图标附件/文件夹按钮（悬停显示详细提示，释放水平空间防折三行） */}
+              <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-subtle)]" aria-hidden="true" />
               <button
                 type="button"
                 disabled={isGenerating || uploadingAttachments}
                 onClick={() => fileInputRef.current?.click()}
-                title="上传图片或文本/代码文件（也支持 Ctrl+V 粘贴截图）"
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                title="上传图片或文本/代码文件（支持 Ctrl+V 粘贴截图）"
+                aria-label="上传图片或文件"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
               >
-                <Paperclip className="h-3 w-3" />
-                <span className="sm:hidden">附件</span>
-                <span className="hidden sm:inline">图片/文件</span>
+                <Paperclip className="h-3.5 w-3.5" />
               </button>
 
               <button
@@ -1614,65 +1623,63 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 disabled={isGenerating || uploadingAttachments}
                 onClick={() => folderInputRef.current?.click()}
                 title="上传整个文件夹（自动忽略 node_modules/.git 等目录）"
-                className="hidden sm:inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                aria-label="上传文件夹"
+                className="hidden sm:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
               >
-                <FolderUp className="h-3 w-3" />
-                <span>文件夹</span>
+                <FolderUp className="h-3.5 w-3.5" />
               </button>
+              </div>
 
-              {/* 对话框内模型状态与切换胶囊（替代顶栏入口，支持桌面端与 H5） */}
-              <ComposerModelPill disabled={isGenerating} />
-            </div>
-
-            {isReplyingToLiveQuestion ? (
-              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {isReplyingToLiveQuestion ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => stopGeneration()}
+                    title="停止当前生成"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2 text-[11.5px] font-medium text-[var(--status-danger)] hover:opacity-90 transition-opacity cursor-pointer"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>停止</span>
+                  </button>
+                  <VoiceInputButton voice={voice} disabled={submittingQuestion} size="sm" />
+                  <button
+                    type="button"
+                    disabled={!canSubmitQuestionReply}
+                    onClick={() => void handleSubmit()}
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    {submittingQuestion ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    )}
+                    <span>回复并继续</span>
+                  </button>
+                </div>
+              ) : isGenerating ? (
                 <button
                   type="button"
                   onClick={() => stopGeneration()}
-                  title="停止当前生成"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2 text-[11.5px] font-medium text-[var(--status-danger)] hover:opacity-90 transition-opacity cursor-pointer"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 text-[12px] font-medium text-[var(--status-danger)] hover:opacity-90 transition-opacity cursor-pointer"
                 >
-                  <Square className="h-2.5 w-2.5 fill-current" />
-                  <span>停止</span>
+                  <Square className="h-3 w-3 fill-current" />
+                  <span>停止生成</span>
                 </button>
-                <VoiceInputButton voice={voice} disabled={submittingQuestion} size="sm" />
-                <button
-                  type="button"
-                  disabled={!canSubmitQuestionReply}
-                  onClick={() => void handleSubmit()}
-                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                >
-                  {submittingQuestion ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
+              ) : (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <VoiceInputButton voice={voice} disabled={uploadingAttachments} size="sm" />
+                  <button
+                    type="button"
+                    disabled={!canSubmit}
+                    onClick={() => void handleSubmit()}
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
                     <ArrowUp className="h-3.5 w-3.5" />
-                  )}
-                  <span>回复并继续</span>
-                </button>
-              </div>
-            ) : isGenerating ? (
-              <button
-                type="button"
-                onClick={() => stopGeneration()}
-                className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--status-danger)] hover:opacity-90 transition-opacity cursor-pointer"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                <span>停止生成</span>
-              </button>
-            ) : (
-              <div className="ml-auto flex shrink-0 items-center gap-1.5">
-                <VoiceInputButton voice={voice} disabled={uploadingAttachments} size="sm" />
-                <button
-                  type="button"
-                  disabled={!canSubmit}
-                  onClick={() => void handleSubmit()}
-                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--action-primary-bg)] px-3 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                >
-                  <ArrowUp className="h-3.5 w-3.5" />
-                  <span>发送</span>
-                </button>
-              </div>
-            )}
+                    <span>发送</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>
