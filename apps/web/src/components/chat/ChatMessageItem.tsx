@@ -258,6 +258,10 @@ function StageHandoffCard({
         : 0;
 
   const isQuotaCase = stopReason === 'quota_exhausted';
+  const hasVerifyErrorsForStuck =
+    verifyErrors.length > 0 ||
+    checkpointSummary?.lastVerifyOk === false ||
+    Boolean(checkpointSummary?.stuckHint && checkpointSummary.stuckHint.includes('编译'));
   const isErrorFixCase =
     !isQuotaCase &&
     (stopReason === 'verify_failed' ||
@@ -269,7 +273,9 @@ function StageHandoffCard({
     ? '今日站点 Token 额度不足，当前阶段进度已安全保存'
     : isErrorFixCase
       ? stopReason === 'stuck_loop'
-        ? '检测到重复报错停滞，已自动止损'
+        ? hasVerifyErrorsForStuck
+          ? '检测到重复编译报错，已自动止损'
+          : '连续多步未产生新进展，已自动止损'
         : `任务已暂停：编译存在 ${verifyErrors.length || 1} 处错误（已保存阶段快照）`
       : stopReason === 'aborted'
         ? '已暂停自动续跑并保存当前阶段进度，可随时一键继续'

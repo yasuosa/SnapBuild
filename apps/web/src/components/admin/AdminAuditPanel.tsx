@@ -124,7 +124,7 @@ function RunStopReasonBadge({
     },
     stuck_loop: {
       label: '停滞熔断',
-      title: '检测到连续重复报错并自动止损',
+      title: '检测到重复编译报错或连续无进展停滞并自动止损',
       cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
     },
     verify_failed: {
