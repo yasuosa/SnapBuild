@@ -215,7 +215,7 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
       aria-hidden="true"
       tabIndex={-1}
       className={cn(
-        'pointer-events-none absolute inset-0 z-[5] select-none overflow-hidden transition-opacity duration-300',
+        'pointer-events-none absolute inset-0 z-[8] select-none overflow-hidden transition-opacity duration-300',
         ready && srcdoc && scale > 0 ? 'opacity-100' : 'opacity-0',
       )}
     >
