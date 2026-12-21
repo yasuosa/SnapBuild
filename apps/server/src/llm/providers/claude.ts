@@ -223,9 +223,18 @@ function applyMessageCacheBreakpoints(
 function buildAnthropicUserBlocks(
   text: string,
   images?: LLMAttachmentImage[],
+  stripImages = false,
 ): AnthropicContentBlock[] {
   const blocks: AnthropicContentBlock[] = [];
   if (images && images.length > 0) {
+    if (stripImages) {
+      const names = images.map((img) => img.name).join('、');
+      blocks.push({
+        type: 'text',
+        text: `${text}\n\n[系统说明：用户附带了 ${images.length} 张参考图片（${names}），当前模型配置为不支持多模态，已按纯文本模式继续。]`,
+      });
+      return blocks;
+    }
     for (const img of images) {
       blocks.push({
         type: 'image',
@@ -243,6 +252,7 @@ function buildAnthropicUserBlocks(
 
 function convertAgentMessagesToAnthropic(
   messages: LLMAgentMessage[],
+  stripImages = false,
 ): Array<{ role: 'user' | 'assistant'; content: AnthropicContentBlock[] }> {
   const raw: Array<{ role: 'user' | 'assistant'; content: AnthropicContentBlock[] }> = [];
 
@@ -250,7 +260,7 @@ function convertAgentMessagesToAnthropic(
     if (msg.role === 'user') {
       raw.push({
         role: 'user',
-        content: buildAnthropicUserBlocks(msg.content, msg.images),
+        content: buildAnthropicUserBlocks(msg.content, msg.images, stripImages),
       });
     } else if (msg.role === 'assistant') {
       const blocks: AnthropicContentBlock[] = [];
@@ -340,6 +350,13 @@ export const claudePlugin: LLMProviderPlugin = {
         defaultValue: DEFAULT_MODEL,
         placeholder: DEFAULT_MODEL,
       },
+      {
+        key: 'supportsVision',
+        label: '支持多模态（视觉看图）',
+        type: 'boolean',
+        defaultValue: true,
+        description: '勾选表示可直接读取上传图片；取消勾选后上传图片时将跳过直传，并可自动交由视觉组合模型解析',
+      },
     ],
   },
 
@@ -418,12 +435,13 @@ export const claudePlugin: LLMProviderPlugin = {
       DEFAULT_MODEL;
     const endpoint = buildMessagesEndpoint(String(req.config.baseUrl ?? DEFAULT_BASE_URL));
 
+    const stripImages = req.config.supportsVision === false;
     const systemBlocks = buildAnthropicSystemBlocks(req.systemPrompt);
     const anthropicMessages: AnthropicMessage[] = req.messages.map((m) =>
       m.role === 'user'
         ? {
             role: 'user',
-            content: buildAnthropicUserBlocks(m.content, m.images),
+            content: buildAnthropicUserBlocks(m.content, m.images, stripImages),
           }
         : {
             role: 'assistant',
@@ -577,8 +595,9 @@ export const claudePlugin: LLMProviderPlugin = {
       DEFAULT_MODEL;
     const endpoint = buildMessagesEndpoint(String(req.config.baseUrl ?? DEFAULT_BASE_URL));
 
+    const stripImages = req.config.supportsVision === false;
     const systemBlocks = buildAnthropicSystemBlocks(req.systemPrompt);
-    const anthropicMessages = convertAgentMessagesToAnthropic(req.messages);
+    const anthropicMessages = convertAgentMessagesToAnthropic(req.messages, stripImages);
     const buildAnthropicTools = (enableCache: boolean) =>
       req.tools.map((t, idx) => ({
         name: t.name,

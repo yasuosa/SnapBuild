@@ -1,22 +1,100 @@
 import { Hono } from 'hono';
+import { z } from 'zod';
+import type {
+  SpeechServiceConfigResponse,
+  TestProviderResponse,
+  TestSpeechServiceConfigRequest,
+} from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
+import {
+  isAdminRequest,
+  recordAdminConfigAudit,
+  requireAdminRoleMiddleware,
+} from '../security/adminRoleGuard.js';
 import { getClientIp, hashIp } from '../security/clientIp.js';
 import {
   getCurrentUser,
   getEffectiveOwnerId,
   requireAuthenticatedUser,
 } from '../security/userAuth.js';
-import { audioTranscribeService } from '../services/audioTranscribeService.js';
+import {
+  audioTranscribeService,
+  testSpeechConnection,
+} from '../services/audioTranscribeService.js';
 import {
   MAX_AUDIO_DURATION_SEC,
   MAX_AUDIO_FILE_SIZE_BYTES,
   modelRoutingService,
 } from '../services/modelRoutingService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
+import {
+  MAX_SPEECH_API_KEY_LEN,
+  MAX_SPEECH_BASE_URL_LEN,
+  MAX_SPEECH_MODEL_LEN,
+  MAX_SPEECH_PROVIDER_NAME_LEN,
+  STANDALONE_SPEECH_PROVIDER_ID,
+  speechConfigService,
+} from '../services/speechConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
 // 为 multipart boundary 与少量文本字段（language/prompt）预留的头部开销上限
 const MULTIPART_OVERHEAD_BYTES = 512 * 1024;
+const SPEECH_LANGUAGE_RE = /^[a-zA-Z-]{2,16}$/;
+
+const speechPresetSchema = z.enum(['siliconflow', 'openai', 'groq', 'custom']);
+
+const updateSpeechConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  preset: speechPresetSchema.optional(),
+  providerName: z
+    .string()
+    .trim()
+    .max(MAX_SPEECH_PROVIDER_NAME_LEN, `服务名称不能超过 ${MAX_SPEECH_PROVIDER_NAME_LEN} 个字符`)
+    .optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .max(MAX_SPEECH_BASE_URL_LEN, `接口地址不能超过 ${MAX_SPEECH_BASE_URL_LEN} 个字符`)
+    .optional(),
+  model: z
+    .string()
+    .trim()
+    .max(MAX_SPEECH_MODEL_LEN, `模型名称不能超过 ${MAX_SPEECH_MODEL_LEN} 个字符`)
+    .optional(),
+  language: z
+    .string()
+    .trim()
+    .refine(
+      (val) => val === '' || val.toLowerCase() === 'auto' || SPEECH_LANGUAGE_RE.test(val),
+      '默认语言格式无效，仅允许留空、auto 或标准语言代码（如 zh、en、zh-CN）',
+    )
+    .optional(),
+  apiKey: z
+    .string()
+    .max(MAX_SPEECH_API_KEY_LEN, `API Key 长度不能超过 ${MAX_SPEECH_API_KEY_LEN} 个字符`)
+    .optional(),
+  clearApiKey: z.boolean().optional(),
+});
+
+const testSpeechConfigSchema = z
+  .object({
+    baseUrl: z
+      .string()
+      .trim()
+      .max(MAX_SPEECH_BASE_URL_LEN, `接口地址不能超过 ${MAX_SPEECH_BASE_URL_LEN} 个字符`)
+      .optional(),
+    model: z
+      .string()
+      .trim()
+      .max(MAX_SPEECH_MODEL_LEN, `模型名称不能超过 ${MAX_SPEECH_MODEL_LEN} 个字符`)
+      .optional(),
+    apiKey: z
+      .string()
+      .max(MAX_SPEECH_API_KEY_LEN, `API Key 长度不能超过 ${MAX_SPEECH_API_KEY_LEN} 个字符`)
+      .optional(),
+    clearApiKey: z.boolean().optional(),
+  })
+  .optional();
 
 function formatMaxAudioSizeMb(): string {
   const mb = MAX_AUDIO_FILE_SIZE_BYTES / (1024 * 1024);
@@ -29,6 +107,69 @@ export function createAudioRoutes(): Hono {
   router.get('/audio/capabilities', (c) => {
     const capabilities = modelRoutingService.resolveSpeechCapabilities(getDb());
     return c.json(capabilities);
+  });
+
+  router.get('/audio/config', (c) => {
+    const db = getDb();
+    const isAdmin = isAdminRequest(c);
+    const body: SpeechServiceConfigResponse = {
+      config: speechConfigService.getConfigView(db, isAdmin),
+      capabilities: modelRoutingService.resolveSpeechCapabilities(db),
+      canEditGlobal: isAdmin,
+    };
+    return c.json(body);
+  });
+
+  router.put('/audio/config', requireAdminRoleMiddleware, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const input = updateSpeechConfigSchema.parse(raw);
+    const db = getDb();
+    const updatedConfig = speechConfigService.updateConfig(db, input);
+
+    const clearedApiKey = Boolean(input.clearApiKey && !(input.apiKey && input.apiKey.trim()));
+    recordAdminConfigAudit(c, 'admin.speech.update', 'speech', STANDALONE_SPEECH_PROVIDER_ID, {
+      enabled: updatedConfig.enabled,
+      preset: updatedConfig.preset,
+      model: updatedConfig.model,
+      hasApiKey: updatedConfig.hasApiKey,
+      clearedApiKey,
+    });
+
+    const body: SpeechServiceConfigResponse = {
+      config: updatedConfig,
+      capabilities: modelRoutingService.resolveSpeechCapabilities(db),
+      canEditGlobal: true,
+    };
+    return c.json(body);
+  });
+
+  router.post('/audio/test', requireAdminRoleMiddleware, async (c) => {
+    let draft: TestSpeechServiceConfigRequest | undefined;
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const text = await c.req.text();
+      if (text.trim()) {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(text);
+        } catch {
+          throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+        }
+        draft = testSpeechConfigSchema.parse(raw);
+      }
+    }
+
+    const result: TestProviderResponse = await testSpeechConnection(
+      getDb(),
+      draft,
+      c.req.raw?.signal,
+    );
+    return c.json(result);
   });
 
   router.post('/audio/transcribe', async (c) => {

@@ -245,6 +245,13 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
           { label: '模型默认（不传递参数）', value: 'auto' },
         ],
       },
+      {
+        key: 'supportsVision',
+        label: '支持多模态（视觉看图）',
+        type: 'boolean',
+        defaultValue: true,
+        description: '勾选表示可直接读取上传图片；取消勾选后上传图片时将跳过直传，并可自动交由视觉组合模型解析',
+      },
     ],
   },
 
@@ -394,9 +401,11 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
       });
 
     const visionCacheKey = `${baseUrl}|${model}`;
+    const explicitDisableVision = req.config.supportsVision === false;
     let useStreamOptions = true;
     let useReasoningEffort: string | null = initialEffort;
-    let stripImages = hasImages && isCachedNonVisionModel(visionCacheKey);
+    let stripImages =
+      hasImages && (explicitDisableVision || isCachedNonVisionModel(visionCacheKey));
     let strippedDuringRetry = false;
 
     let attempt = await fetchWithStreamTimeouts(
@@ -608,9 +617,11 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
       });
 
     const visionCacheKey = `${baseUrl}|${model}`;
+    const explicitDisableVision = req.config.supportsVision === false;
     let useStreamOptions = true;
     let useReasoningEffort: string | null = initialEffort;
-    let stripImages = hasImages && isCachedNonVisionModel(visionCacheKey);
+    let stripImages =
+      hasImages && (explicitDisableVision || isCachedNonVisionModel(visionCacheKey));
     let strippedDuringRetry = false;
 
     let attempt = await fetchWithStreamTimeouts(

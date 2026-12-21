@@ -130,19 +130,23 @@ import {
   STAGE_WRAPUP_REMAINING_SEC,
   STUCK_CONSULT_MAX_CHARS,
   STUCK_CONSULT_MAX_PER_RUN,
+  VISION_BRIDGE_MAX_CHARS,
   addTokenUsage,
   appendAskUserQuestionGuidance,
+  appendVisionReportToPrompt,
   buildAutoSessionTitle,
   buildFallbackPlanFromText,
   buildPausedQuestionContinuePrompt,
   buildPausedQuestionReplyBubble,
   buildStuckConsultRequest,
   buildThinkerBriefRequest,
+  buildVisionBridgeRequest,
   estimateAgentContextTokens,
   extractRelevantFilesForConsult,
   foldMiddleToolOutputsInPlace,
   formatConsultGuidanceMessage,
   injectArchitectBriefIntoAgentMessages,
+  injectVisionReportIntoAgentMessages,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   resolveEntryFile,
@@ -171,8 +175,10 @@ export interface PreparedGenerationContext {
   isByok: boolean;
   thinkingTarget: ResolvedRoleTarget;
   executionTarget: ResolvedRoleTarget;
+  visionTarget: ResolvedRoleTarget | null;
   effectiveEnableDualAgent: boolean;
   effectiveEnableStuckConsult: boolean;
+  effectiveEnableVisionBridge: boolean;
   quotaYmd: string;
   clientIpHash?: string;
   frontendStack: FrontendStack;
@@ -260,6 +266,19 @@ export function prepareGeneration(
     sessionModel: session.modelName,
   });
 
+  const visionOverrideProviderId =
+    routingOverride?.visionProviderId !== undefined
+      ? routingOverride.visionProviderId?.trim() || null
+      : null;
+  const visionOverrideModel =
+    routingOverride?.visionModel !== undefined
+      ? routingOverride.visionModel?.trim() || null
+      : null;
+  const visionTarget = modelRoutingService.resolveVisionTarget(db, effectiveOwnerId, {
+    overrideProviderId: visionOverrideProviderId,
+    overrideModel: visionOverrideModel,
+  });
+
   // 按模式确定主执行器：plan 模式直接使用思考模型，fast/agent 模式使用执行模型
   const primaryTarget = mode === 'plan' ? thinkingTarget : executionTarget;
   const { providerId, runtime, model, isByok } = primaryTarget;
@@ -277,6 +296,10 @@ export function prepareGeneration(
       ? Boolean(routingOverride.enableDualAgent)
       : routingConfig.enableDualAgent;
   const effectiveEnableStuckConsult = routingConfig.enableStuckConsult;
+  const effectiveEnableVisionBridge =
+    routingOverride?.enableVisionBridge !== undefined
+      ? Boolean(routingOverride.enableVisionBridge)
+      : routingConfig.enableVisionBridge;
   const inspectAnchors = sanitizeInspectAnchors(request.inspectAnchors);
   const mentionedFiles = sanitizeMentionedFiles(request.mentionedFiles);
   const approvedPlanText =
@@ -379,8 +402,10 @@ export function prepareGeneration(
     isByok,
     thinkingTarget,
     executionTarget,
+    visionTarget,
     effectiveEnableDualAgent,
     effectiveEnableStuckConsult,
+    effectiveEnableVisionBridge,
     quotaYmd,
     clientIpHash,
     frontendStack,
@@ -569,8 +594,10 @@ export async function executeGenerationStream(
     isByok,
     thinkingTarget,
     executionTarget,
+    visionTarget,
     effectiveEnableDualAgent,
     effectiveEnableStuckConsult,
+    effectiveEnableVisionBridge,
     quotaYmd,
     clientIpHash,
     frontendStack,
@@ -715,7 +742,7 @@ export async function executeGenerationStream(
       return;
     }
 
-    // 防止 BYOK 自定义域名在保存后通过 DNS 重绑定指向内网或云元数据地址（思考与执行双槽位均需校验）
+    // 防止 BYOK 自定义域名在保存后通过 DNS 重绑定指向内网或云元数据地址（思考、执行与视觉组合槽位均需校验）
     if (thinkingTarget.isByok) {
       await assertSafeByokUrls(thinkingTarget.runtime.plugin, thinkingTarget.runtime.config);
     }
@@ -724,6 +751,13 @@ export async function executeGenerationStream(
       (executionTarget.providerId !== thinkingTarget.providerId || !thinkingTarget.isByok)
     ) {
       await assertSafeByokUrls(executionTarget.runtime.plugin, executionTarget.runtime.config);
+    }
+    if (
+      visionTarget?.isByok &&
+      (visionTarget.providerId !== thinkingTarget.providerId || !thinkingTarget.isByok) &&
+      (visionTarget.providerId !== executionTarget.providerId || !executionTarget.isByok)
+    ) {
+      await assertSafeByokUrls(visionTarget.runtime.plugin, visionTarget.runtime.config);
     }
 
     const historyRows = listMessages(db, session.id);
@@ -823,8 +857,10 @@ export async function executeGenerationStream(
         effectiveEnableDualAgent &&
         hasDistinctThinkingModel &&
         thinkingTarget.runtime.isConfigured,
+      visionBridgeEnabled: effectiveEnableVisionBridge,
       thinking: thinkingTarget.summary,
       execution: executionTarget.summary,
+      ...(visionTarget ? { vision: visionTarget.summary } : {}),
     };
 
     await emit({
@@ -887,8 +923,293 @@ export async function executeGenerationStream(
       baseVersion !== null &&
       (baseVersion.frontendStack !== frontendStack || baseVersion.backendStack !== backendStack);
 
+    const isPlanMode = activeMode === 'plan';
+    const shouldRunThinkerBrief =
+      activeMode === 'agent' &&
+      effectiveEnableDualAgent &&
+      !approvedPlanText &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0 &&
+      request.errorContext?.autoHeal !== true &&
+      hasDistinctThinkingModel &&
+      thinkingTarget.runtime.isConfigured;
+
+    // ==================== 视觉组合桥接前置阶段（Vision Bridge · 覆盖 agent / plan / fast 全模式） ====================
+    const needsVisionBridgeForDownstream =
+      activeMode === 'plan'
+        ? thinkingTarget.summary.supportsVision === false
+        : activeMode === 'fast'
+          ? executionTarget.summary.supportsVision === false
+          : executionTarget.summary.supportsVision === false ||
+            (shouldRunThinkerBrief && thinkingTarget.summary.supportsVision === false);
+
+    const shouldRunVisionBridge =
+      attachmentImages.length > 0 &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0 &&
+      !(isPlanMode && !supportsAgentTurn) &&
+      needsVisionBridgeForDownstream &&
+      effectiveEnableVisionBridge &&
+      Boolean(
+        visionTarget &&
+          visionTarget.runtime.isConfigured &&
+          visionTarget.summary.supportsVision !== false,
+      );
+
+    let visionReport: string | undefined;
+    const visionReportMeta = visionTarget
+      ? {
+          providerName: visionTarget.summary.providerName,
+          model: visionTarget.model,
+          imageCount: attachmentImages.length,
+        }
+      : undefined;
+
+    if (shouldRunVisionBridge && visionTarget && !abortController.signal.aborted) {
+      const visionStart = Date.now();
+      const visionUsage: TokenUsage = {};
+      let hasVisionUsage = false;
+      let visionRaw = '';
+      let visionReasoningRaw = '';
+
+      const nextPhaseAfterVision: 'thinking' | 'execution' =
+        activeMode === 'plan' || shouldRunThinkerBrief ? 'thinking' : 'execution';
+      const nextTargetAfterVision =
+        nextPhaseAfterVision === 'thinking' ? thinkingTarget : executionTarget;
+
+      await emit({
+        event: 'model_phase_switched',
+        data: {
+          runId,
+          phase: 'vision',
+          providerId: visionTarget.providerId,
+          providerName: visionTarget.summary.providerName,
+          model: visionTarget.model,
+          reason: '当前模型不支持多模态，已组合视觉模型解析上传图片',
+        },
+      });
+
+      const visionReq = buildVisionBridgeRequest({
+        frontendStack,
+        backendStack,
+        userPrompt: request.prompt,
+        images: attachmentImages,
+        imageAssets: sessionImageAssets,
+      });
+
+      try {
+        const visionStream = visionTarget.runtime.plugin.streamGenerate({
+          systemPrompt: visionReq.systemPrompt,
+          messages: visionReq.messages,
+          model: visionTarget.model,
+          config: visionTarget.runtime.config,
+          secrets: visionTarget.runtime.secrets,
+          signal: abortController.signal,
+          context: {
+            sessionId: session.id,
+            userPrompt: request.prompt,
+            frontendStack,
+            backendStack,
+            baseFiles: [],
+            history: [],
+            attachments: attachmentsPayload,
+          },
+        });
+
+        for await (const chunk of visionStream) {
+          if (abortController.signal.aborted) {
+            break;
+          }
+          if (chunk.type === 'reasoning_delta' && chunk.text) {
+            visionReasoningRaw += chunk.text;
+            enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
+          } else if (chunk.type === 'text_delta' && chunk.text) {
+            visionRaw += chunk.text;
+          } else if (chunk.type === 'usage' && chunk.usage) {
+            if (addTokenUsage(visionUsage, chunk.usage)) {
+              hasVisionUsage = true;
+            }
+            if (addTokenUsage(mergedUsage, chunk.usage)) {
+              hasUsage = true;
+            }
+          }
+        }
+        await eventQueue;
+
+        if (abortController.signal.aborted) {
+          const abortErr = new Error('用户中止了本次生成');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
+        const visionDurationMs = Date.now() - visionStart;
+        const cleanedVisionReport = sanitizePlainTextPhaseOutput(
+          visionRaw.trim() ? visionRaw : visionReasoningRaw,
+          visionTarget.providerId,
+          VISION_BRIDGE_MAX_CHARS,
+        );
+
+        if (cleanedVisionReport) {
+          visionReport = cleanedVisionReport;
+          const briefPreview = cleanedVisionReport.slice(0, 300);
+          const handoffArgs = {
+            phase: nextPhaseAfterVision,
+            fromPhase: 'vision',
+            visionProviderId: visionTarget.providerId,
+            visionProviderName: visionTarget.summary.providerName,
+            visionModel: visionTarget.model,
+            targetProviderId: nextTargetAfterVision.providerId,
+            targetProviderName: nextTargetAfterVision.summary.providerName,
+            targetModel: nextTargetAfterVision.model,
+            imageCount: attachmentImages.length,
+            durationMs: visionDurationMs,
+            briefPreview,
+          };
+          createGenerationStep(db, {
+            runId,
+            stepIndex: 0,
+            callId: 'model_phase_switch_vision_handoff',
+            kind: 'fallback',
+            toolName: 'model_phase_switch',
+            toolSource: 'builtin',
+            argsPreview: handoffArgs,
+            resultSummary: `视觉组合模型（${visionTarget.summary.providerName} / ${visionTarget.model}）已完成 ${attachmentImages.length} 张图片解析，已移交下游模型（${nextTargetAfterVision.summary.providerName} / ${nextTargetAfterVision.model}）继续构建`,
+            isError: false,
+            durationMs: visionDurationMs,
+          });
+          await emit({
+            event: 'model_phase_switched',
+            data: {
+              runId,
+              phase: nextPhaseAfterVision,
+              fromPhase: 'vision',
+              providerId: nextTargetAfterVision.providerId,
+              providerName: nextTargetAfterVision.summary.providerName,
+              model: nextTargetAfterVision.model,
+              durationMs: visionDurationMs,
+              usage: hasVisionUsage ? visionUsage : null,
+              reason: '视觉图片解析完成，已移交下游模型继续构建',
+            },
+          });
+        } else {
+          const fallbackArgs = {
+            phase: nextPhaseAfterVision,
+            fromPhase: 'vision',
+            fallback: true,
+            visionProviderId: visionTarget.providerId,
+            visionProviderName: visionTarget.summary.providerName,
+            visionModel: visionTarget.model,
+            targetProviderId: nextTargetAfterVision.providerId,
+            targetProviderName: nextTargetAfterVision.summary.providerName,
+            targetModel: nextTargetAfterVision.model,
+            imageCount: attachmentImages.length,
+            durationMs: visionDurationMs,
+            briefPreview: '',
+          };
+          createGenerationStep(db, {
+            runId,
+            stepIndex: 0,
+            callId: 'model_phase_switch_vision_fallback',
+            kind: 'fallback',
+            toolName: 'model_phase_switch',
+            toolSource: 'builtin',
+            argsPreview: fallbackArgs,
+            resultSummary: '视觉组合模型未产出有效图片解析，已自动降级跳过并继续主流程',
+            isError: false,
+            durationMs: visionDurationMs,
+          });
+          await emit({
+            event: 'model_phase_switched',
+            data: {
+              runId,
+              phase: nextPhaseAfterVision,
+              fromPhase: 'vision',
+              providerId: nextTargetAfterVision.providerId,
+              providerName: nextTargetAfterVision.summary.providerName,
+              model: nextTargetAfterVision.model,
+              fallback: true,
+              durationMs: visionDurationMs,
+              usage: hasVisionUsage ? visionUsage : null,
+              reason: '视觉模型未产出有效解析，已自动降级继续主流程',
+            },
+          });
+        }
+      } catch (visionErr) {
+        await eventQueue;
+        const isVisionAbort =
+          abortController.signal.aborted ||
+          (visionErr instanceof Error && visionErr.name === 'AbortError');
+        if (isVisionAbort) {
+          throw visionErr;
+        }
+        const visionDurationMs = Date.now() - visionStart;
+        const errMsg = visionErr instanceof Error ? visionErr.message : String(visionErr);
+        console.warn('[generation] 视觉组合桥接阶段异常，已自动降级跳过并继续主流程:', errMsg);
+        const fallbackArgs = {
+          phase: nextPhaseAfterVision,
+          fromPhase: 'vision',
+          fallback: true,
+          visionProviderId: visionTarget.providerId,
+          visionProviderName: visionTarget.summary.providerName,
+          visionModel: visionTarget.model,
+          targetProviderId: nextTargetAfterVision.providerId,
+          targetProviderName: nextTargetAfterVision.summary.providerName,
+          targetModel: nextTargetAfterVision.model,
+          imageCount: attachmentImages.length,
+          durationMs: visionDurationMs,
+          error: errMsg.slice(0, 200),
+          briefPreview: '',
+        };
+        createGenerationStep(db, {
+          runId,
+          stepIndex: 0,
+          callId: 'model_phase_switch_vision_fallback',
+          kind: 'fallback',
+          toolName: 'model_phase_switch',
+          toolSource: 'builtin',
+          argsPreview: fallbackArgs,
+          resultSummary: '视觉组合模型调用受阻，已自动降级跳过并继续主流程',
+          isError: false,
+          durationMs: visionDurationMs,
+        });
+        await emit({
+          event: 'model_phase_switched',
+          data: {
+            runId,
+            phase: nextPhaseAfterVision,
+            fromPhase: 'vision',
+            providerId: nextTargetAfterVision.providerId,
+            providerName: nextTargetAfterVision.summary.providerName,
+            model: nextTargetAfterVision.model,
+            fallback: true,
+            durationMs: visionDurationMs,
+            usage: hasVisionUsage ? visionUsage : null,
+            reason: '视觉模型调用受阻，已自动降级跳过并继续主流程',
+          },
+        });
+      }
+    }
+
     // ==================== Fast 模式执行器（委派至 generation/fastFallback.ts） ====================
     const runFastPipeline = async (): Promise<void> => {
+      const shouldStripFastImages =
+        Boolean(visionReport) && executionTarget.summary.supportsVision === false;
+      const fastAttachmentsPayload =
+        attachmentsPayload && shouldStripFastImages
+          ? {
+              ...attachmentsPayload,
+              images: [],
+            }
+          : attachmentsPayload;
+      const fastRequest = visionReport
+        ? {
+            ...request,
+            prompt: appendVisionReportToPrompt(request.prompt, visionReport, visionReportMeta),
+          }
+        : request;
+
       await executeFastFallbackPipeline({
         db,
         runId,
@@ -911,8 +1232,8 @@ export async function executeGenerationStream(
         inspectAnchors,
         mentionedFiles,
         approvedPlanText,
-        attachmentsPayload,
-        request,
+        attachmentsPayload: fastAttachmentsPayload,
+        request: fastRequest,
         abortController,
         mergedUsage,
         getHasUsage: () => hasUsage,
@@ -939,8 +1260,6 @@ export async function executeGenerationStream(
       await runFastPipeline();
       return;
     }
-
-    const isPlanMode = activeMode === 'plan';
 
     // Plan 模式遇不支持工具调用的提供方（如内置演示插件）：直接输出只读计划卡，绝不写入新版本
     if (isPlanMode && !supportsAgentTurn) {
@@ -1045,17 +1364,6 @@ export async function executeGenerationStream(
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
     // ==================== 双阶段接力：思考简报预研阶段（Thinker Brief Stage） ====================
-    const shouldRunThinkerBrief =
-      !isPlanMode &&
-      effectiveEnableDualAgent &&
-      !approvedPlanText &&
-      !isContinuation &&
-      !parentRunId &&
-      initialContinuationDepth === 0 &&
-      request.errorContext?.autoHeal !== true &&
-      hasDistinctThinkingModel &&
-      thinkingTarget.runtime.isConfigured;
-
     let architectBrief: string | undefined;
     if (shouldRunThinkerBrief && !abortController.signal.aborted) {
       const thinkingStart = Date.now();
@@ -1076,8 +1384,21 @@ export async function executeGenerationStream(
         },
       });
 
+      const shouldStripThinkerImages =
+        Boolean(visionReport) && thinkingTarget.summary.supportsVision === false;
+      const thinkerAttachmentsPayload =
+        attachmentsPayload && shouldStripThinkerImages
+          ? {
+              ...attachmentsPayload,
+              images: [],
+            }
+          : attachmentsPayload;
+      const thinkerUserPrompt = shouldStripThinkerImages
+        ? appendVisionReportToPrompt(request.prompt, visionReport, visionReportMeta)
+        : request.prompt;
+
       const briefReq = buildThinkerBriefRequest({
-        userPrompt: request.prompt,
+        userPrompt: thinkerUserPrompt,
         frontendStack,
         backendStack,
         baseFiles: workspaceSeedFiles,
@@ -1087,7 +1408,7 @@ export async function executeGenerationStream(
         inspectAnchors,
         mentionedFiles,
         explicitSkills,
-        attachments: attachmentsPayload,
+        attachments: thinkerAttachmentsPayload,
         errorContext: request.errorContext,
       });
 
@@ -1102,12 +1423,12 @@ export async function executeGenerationStream(
           signal: abortController.signal,
           context: {
             sessionId: session.id,
-            userPrompt: request.prompt,
+            userPrompt: thinkerUserPrompt,
             frontendStack,
             backendStack,
             baseFiles: workspaceSeedFiles,
             history: historyForLlm,
-            attachments: attachmentsPayload,
+            attachments: thinkerAttachmentsPayload,
             errorContext: request.errorContext,
           },
         });
@@ -1279,6 +1600,17 @@ export async function executeGenerationStream(
       }
     }
 
+    const mainLoopSupportsVision =
+      (isPlanMode ? thinkingTarget : executionTarget).summary.supportsVision !== false;
+    const shouldStripMainLoopImages = Boolean(visionReport) && !mainLoopSupportsVision;
+    const mainLoopAttachmentsPayload =
+      attachmentsPayload && shouldStripMainLoopImages
+        ? {
+            ...attachmentsPayload,
+            images: [],
+          }
+        : attachmentsPayload;
+
     const baseAgentMessages: LLMAgentMessage[] = buildAgentInitialMessages({
       userPrompt: request.prompt,
       baseFiles: workspaceSeedFiles,
@@ -1291,8 +1623,16 @@ export async function executeGenerationStream(
       attachments: attachmentsPayload,
       errorContext: request.errorContext,
     });
-    const agentMessages: LLMAgentMessage[] = injectArchitectBriefIntoAgentMessages(
+    const messagesWithVision: LLMAgentMessage[] = injectVisionReportIntoAgentMessages(
       baseAgentMessages,
+      visionReport,
+      {
+        ...visionReportMeta,
+        stripImages: shouldStripMainLoopImages,
+      },
+    );
+    const agentMessages: LLMAgentMessage[] = injectArchitectBriefIntoAgentMessages(
+      messagesWithVision,
       architectBrief,
       {
         providerName: thinkingTarget.summary.providerName,
@@ -1782,7 +2122,7 @@ export async function executeGenerationStream(
             backendStack,
             baseFiles: workspaceSeedFiles,
             history: historyForLlm,
-            attachments: attachmentsPayload,
+            attachments: mainLoopAttachmentsPayload,
             errorContext: request.errorContext,
             availableSkillSlugs: catalogSlugs,
             explicitSkillSlugs: explicitSkills.map((s) => s.slug),

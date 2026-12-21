@@ -11,6 +11,7 @@ import {
   Clock,
   Cpu,
   ExternalLink,
+  Eye,
   FastForward,
   FileCode2,
   FolderSearch,
@@ -102,10 +103,13 @@ interface ParsedPhaseSwitchMeta {
   providerId?: string;
   providerName?: string;
   model?: string;
+  visionProviderName?: string;
+  visionModel?: string;
   thinkingProviderName?: string;
   thinkingModel?: string;
   executionProviderName?: string;
   executionModel?: string;
+  imageCount?: number;
   briefPreview?: string;
   errorText?: string;
   reason?: string;
@@ -114,7 +118,7 @@ interface ParsedPhaseSwitchMeta {
 }
 
 function isModelPhase(val: unknown): val is ModelExecutionPhase {
-  return val === 'thinking' || val === 'execution' || val === 'consult';
+  return val === 'vision' || val === 'thinking' || val === 'execution' || val === 'consult';
 }
 
 function parsePhaseSwitchMeta(step: GenerationStep): ParsedPhaseSwitchMeta {
@@ -122,33 +126,58 @@ function parsePhaseSwitchMeta(step: GenerationStep): ParsedPhaseSwitchMeta {
   const summary = step.resultSummary || '';
   const phase: ModelExecutionPhase = isModelPhase(args.phase)
     ? args.phase
-    : summary.includes('会诊') && !summary.includes('交由')
-      ? 'consult'
-      : summary.includes('思考') && !summary.includes('交由') && !summary.includes('降级')
-        ? 'thinking'
-        : 'execution';
+    : summary.includes('视觉') && !summary.includes('移交') && !summary.includes('交由')
+      ? 'vision'
+      : summary.includes('会诊') && !summary.includes('交由')
+        ? 'consult'
+        : summary.includes('思考') && !summary.includes('交由') && !summary.includes('降级')
+          ? 'thinking'
+          : 'execution';
   const fromPhase = isModelPhase(args.fromPhase) ? args.fromPhase : undefined;
+  const visionProviderName = getStringArg(args, ['visionProviderName']) ?? undefined;
+  const visionModel = getStringArg(args, ['visionModel']) ?? undefined;
   const thinkingProviderName = getStringArg(args, ['thinkingProviderName']) ?? undefined;
   const thinkingModel = getStringArg(args, ['thinkingModel']) ?? undefined;
-  const executionProviderName = getStringArg(args, ['executionProviderName']) ?? undefined;
-  const executionModel = getStringArg(args, ['executionModel']) ?? undefined;
+  const executionProviderName =
+    getStringArg(args, ['executionProviderName', 'targetProviderName']) ?? undefined;
+  const executionModel = getStringArg(args, ['executionModel', 'targetModel']) ?? undefined;
+  const imageCount =
+    typeof args.imageCount === 'number' && Number.isFinite(args.imageCount) && args.imageCount > 0
+      ? Math.round(args.imageCount)
+      : undefined;
+  const isTargetVision = phase === 'vision';
   const isTargetThinking = phase === 'thinking' || phase === 'consult';
   const providerId =
     getStringArg(args, [
       'providerId',
-      isTargetThinking ? 'thinkingProviderId' : 'executionProviderId',
+      isTargetVision
+        ? 'visionProviderId'
+        : isTargetThinking
+          ? 'thinkingProviderId'
+          : 'executionProviderId',
+      'targetProviderId',
     ]) ?? undefined;
   const providerName =
     getStringArg(args, [
       'providerName',
       'provider',
-      isTargetThinking ? 'thinkingProviderName' : 'executionProviderName',
+      isTargetVision
+        ? 'visionProviderName'
+        : isTargetThinking
+          ? 'thinkingProviderName'
+          : 'executionProviderName',
+      'targetProviderName',
     ]) ?? undefined;
   const model =
     getStringArg(args, [
       'model',
       'modelName',
-      isTargetThinking ? 'thinkingModel' : 'executionModel',
+      isTargetVision
+        ? 'visionModel'
+        : isTargetThinking
+          ? 'thinkingModel'
+          : 'executionModel',
+      'targetModel',
     ]) ?? undefined;
   const reason = getStringArg(args, ['reason']) ?? undefined;
   const briefPreview = getStringArg(args, ['briefPreview']) ?? undefined;
@@ -166,10 +195,13 @@ function parsePhaseSwitchMeta(step: GenerationStep): ParsedPhaseSwitchMeta {
     providerId,
     providerName,
     model,
+    visionProviderName,
+    visionModel,
     thinkingProviderName,
     thinkingModel,
     executionProviderName,
     executionModel,
+    imageCount,
     briefPreview,
     errorText,
     reason,
@@ -545,12 +577,18 @@ export function AgentTraceTimeline({
               const label = meta.model || meta.providerName || meta.providerId || '默认模型';
               const dur = formatDuration(meta.durationMs);
               const prefix = meta.fallback
-                ? '降级执行'
-                : meta.phase === 'thinking'
-                  ? '架构思考'
-                  : meta.phase === 'consult'
-                    ? '卡壳会诊'
-                    : '执行写码';
+                ? meta.fromPhase === 'vision'
+                  ? '视觉解析降级'
+                  : '降级执行'
+                : meta.phase === 'vision'
+                  ? '视觉解析'
+                  : meta.phase === 'thinking'
+                    ? '架构思考'
+                    : meta.phase === 'consult'
+                      ? '卡壳会诊'
+                      : meta.fromPhase === 'vision'
+                        ? '视觉移交'
+                        : '执行写码';
               return `${prefix}：${label}${dur ? ` (${dur})` : ''}`;
             })
             .join('\n')
@@ -697,13 +735,36 @@ export function AgentTraceTimeline({
       let badgeText = '阶段切换';
 
       if (meta.fallback) {
-        headline = `已自动降级为执行模型 · ${targetModel}`;
-        hintText = meta.reason || '思考阶段不可用或超时，已平滑回退至执行模型继续完成';
+        if (meta.fromPhase === 'vision') {
+          headline = `视觉解析降级 → 由 ${targetModel} 纯文本继续`;
+          hintText = meta.reason || '视觉组合模型调用受阻，已平滑退回下游模型继续构建';
+          badgeText = '视觉解析降级';
+        } else {
+          headline = `已自动降级为执行模型 · ${targetModel}`;
+          hintText = meta.reason || '思考阶段不可用或超时，已平滑回退至执行模型继续完成';
+          badgeText = '已自动降级为执行模型';
+        }
         containerTone =
           'border border-[var(--status-warning)]/30 bg-[var(--status-warning-soft)]/55 text-[var(--status-warning)]';
         badgeTone =
           'border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] text-[var(--status-warning)]';
-        badgeText = '已自动降级为执行模型';
+      } else if (meta.phase === 'vision') {
+        headline = `视觉解析 · ${targetModel}`;
+        hintText = meta.reason || '当前模型不支持多模态，正在由视觉组合模型解析上传图片';
+        containerTone =
+          'border border-indigo-500/30 bg-indigo-500/10 text-indigo-400';
+        badgeTone =
+          'border border-indigo-500/35 bg-[var(--bg-surface)] text-indigo-500 dark:text-indigo-300';
+        badgeText = '视觉解析';
+      } else if (meta.fromPhase === 'vision') {
+        const imgSuffix = meta.imageCount ? `（${meta.imageCount} 张图片）` : '';
+        headline = `视觉解析完成${imgSuffix} → 交由 ${targetModel} 继续处理`;
+        hintText = meta.reason || '已提取页面结构与视觉描述，交由下游模型继续处理';
+        containerTone =
+          'border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/55 text-[var(--text-primary)]';
+        badgeTone =
+          'border border-[var(--status-success)]/30 bg-[var(--bg-surface)] text-[var(--status-success)]';
+        badgeText = '视觉移交';
       } else if (meta.phase === 'thinking') {
         headline = `架构思考 · ${targetModel}`;
         hintText = meta.reason || '思考模型正在分析需求并产出架构简报';
@@ -739,11 +800,13 @@ export function AgentTraceTimeline({
       }
 
       const detailLines = [
-        meta.thinkingModel && meta.executionModel
-          ? `模型接力：${meta.thinkingProviderName ? `${meta.thinkingProviderName} (${meta.thinkingModel})` : meta.thinkingModel} → ${meta.executionProviderName ? `${meta.executionProviderName} (${meta.executionModel})` : meta.executionModel}`
-          : meta.providerName && meta.model
-            ? `模型渠道：${meta.providerName} (${meta.model})`
-            : null,
+        meta.visionModel && (meta.executionModel || meta.model)
+          ? `视觉组合：${meta.visionProviderName ? `${meta.visionProviderName} (${meta.visionModel})` : meta.visionModel} → ${meta.executionProviderName ? `${meta.executionProviderName} (${meta.executionModel || meta.model})` : meta.executionModel || meta.model}`
+          : meta.thinkingModel && meta.executionModel
+            ? `模型接力：${meta.thinkingProviderName ? `${meta.thinkingProviderName} (${meta.thinkingModel})` : meta.thinkingModel} → ${meta.executionProviderName ? `${meta.executionProviderName} (${meta.executionModel})` : meta.executionModel}`
+            : meta.providerName && meta.model
+              ? `模型渠道：${meta.providerName} (${meta.model})`
+              : null,
         meta.reason ? `说明：${meta.reason}` : null,
         meta.errorText ? `降级原因：${meta.errorText}` : null,
         step.resultSummary && step.resultSummary !== meta.reason ? step.resultSummary : null,
@@ -775,6 +838,8 @@ export function AgentTraceTimeline({
               <span className="flex h-4 w-4 shrink-0 items-center justify-center">
                 {meta.fallback ? (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+                ) : meta.phase === 'vision' ? (
+                  <Eye className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-300" />
                 ) : meta.phase === 'thinking' ? (
                   <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
                 ) : meta.phase === 'consult' ? (

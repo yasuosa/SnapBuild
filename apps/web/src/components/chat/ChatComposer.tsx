@@ -10,6 +10,7 @@ import {
   Circle,
   ClipboardList,
   Crosshair,
+  Eye,
   FileCode2,
   FolderUp,
   GitBranch,
@@ -41,7 +42,11 @@ import { cn } from '../../lib/cn';
 import { getFileBadgeInfo } from '../../lib/fileDiff';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useStreamStore } from '../../stores/useStreamStore';
-import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import {
+  DRAFT_ROUTING_KEY,
+  resolveEffectivePlatformRouting,
+  useWorkspaceStore,
+} from '../../stores/useWorkspaceStore';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { AttachmentTray } from './AttachmentTray';
 import {
@@ -197,10 +202,47 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const removeDraftFolder = useWorkspaceStore((s) => s.removeDraftFolder);
   const clearDraftNotice = useWorkspaceStore((s) => s.clearDraftNotice);
   const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
+  const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const allowUserByok = useWorkspaceStore((s) => s.allowUserByok);
+  const providers = useWorkspaceStore((s) => s.providers);
+  const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
+  const modelRouting = useWorkspaceStore((s) => s.modelRouting);
+  const sessionRoutingOverrides = useWorkspaceStore((s) => s.sessionRoutingOverrides);
 
   const authenticated = useAuthStore((s) => s.authenticated);
   const quota = useAuthStore((s) => s.quota);
+
+  const effectiveRouting = useMemo(
+    () =>
+      resolveEffectivePlatformRouting({
+        providers,
+        activeProviderId,
+        modelRouting,
+        sessionOverride: sessionRoutingOverrides[currentSession?.id ?? DRAFT_ROUTING_KEY],
+      }),
+    [providers, activeProviderId, modelRouting, sessionRoutingOverrides, currentSession?.id],
+  );
+
+  const hasDraftImage = useMemo(
+    () => draftAttachments.some((item) => item.kind === 'image'),
+    [draftAttachments],
+  );
+
+  const needsVisionBridge = useMemo(() => {
+    if (!hasDraftImage || quota?.isByokActive) return false;
+    if (agentMode === 'plan') {
+      return !effectiveRouting.thinking.supportsVision;
+    }
+    if (agentMode === 'fast') {
+      return !effectiveRouting.execution.supportsVision;
+    }
+    return (
+      !effectiveRouting.execution.supportsVision ||
+      (effectiveRouting.dualAgentEnabled &&
+        effectiveRouting.isDualDistinct &&
+        !effectiveRouting.thinking.supportsVision)
+    );
+  }, [hasDraftImage, quota?.isByokActive, agentMode, effectiveRouting]);
 
   const lowQuotaNotice = useMemo(() => {
     if (
@@ -1175,6 +1217,35 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 onRemoveFolder={(folder) => void removeDraftFolder(folder)}
                 onClearNotice={clearDraftNotice}
               />
+              {needsVisionBridge && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Eye className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+                    {effectiveRouting.enableVisionBridge && effectiveRouting.vision ? (
+                      <span className="truncate">
+                        当前为纯文本模型 · 将自动组合视觉模型（
+                        <span className="font-mono text-[var(--text-primary)]">
+                          {effectiveRouting.vision.model || effectiveRouting.vision.providerName}
+                        </span>
+                        ）解析图片
+                      </span>
+                    ) : (
+                      <span className="truncate">
+                        当前模型不支持多模态，图片将按文件名参考
+                      </span>
+                    )}
+                  </span>
+                  {!(effectiveRouting.enableVisionBridge && effectiveRouting.vision) && (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="shrink-0 whitespace-nowrap font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                    >
+                      去组合视觉模型
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

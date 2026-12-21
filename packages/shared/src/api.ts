@@ -21,6 +21,9 @@ import type {
   ProviderSettingsItem,
   ResolvedModelTargetSummary,
   SessionModelRoutingOverride,
+  SpeechServiceConfigView,
+  TestSpeechServiceConfigRequest,
+  UpdateSpeechServiceConfigRequest,
 } from './providers.js';
 import type { SharedArtifact } from './shares.js';
 import type { SkillItem } from './skills.js';
@@ -156,6 +159,7 @@ export interface ModelRoutingResponse {
   resolved: {
     thinking: ResolvedModelTargetSummary | null;
     execution: ResolvedModelTargetSummary | null;
+    vision: ResolvedModelTargetSummary | null;
     speech: ResolvedModelTargetSummary | null;
   };
   speechCapabilities: AudioTranscriptionCapabilities;
@@ -165,10 +169,20 @@ export interface ModelRoutingResponse {
 export interface UpdateModelRoutingRequest {
   enableDualAgent?: boolean;
   enableStuckConsult?: boolean;
+  enableVisionBridge?: boolean;
   thinking?: ModelRoleSlotConfig;
   execution?: ModelRoleSlotConfig;
+  vision?: ModelRoleSlotConfig;
   speech?: ModelRoleSlotConfig;
 }
+
+export interface SpeechServiceConfigResponse {
+  config: SpeechServiceConfigView;
+  capabilities: AudioTranscriptionCapabilities;
+  canEditGlobal: boolean;
+}
+
+export type { TestSpeechServiceConfigRequest, UpdateSpeechServiceConfigRequest };
 
 export interface CreateCustomProviderRequest {
   id?: string;

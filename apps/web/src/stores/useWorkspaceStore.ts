@@ -132,8 +132,17 @@ export function sanitizeSessionRoutingOverride(
   if (typeof input.executionModel === 'string' && input.executionModel.trim()) {
     next.executionModel = input.executionModel.trim();
   }
+  if (typeof input.visionProviderId === 'string' && input.visionProviderId.trim()) {
+    next.visionProviderId = input.visionProviderId.trim();
+  }
+  if (typeof input.visionModel === 'string' && input.visionModel.trim()) {
+    next.visionModel = input.visionModel.trim();
+  }
   if (typeof input.enableDualAgent === 'boolean') {
     next.enableDualAgent = input.enableDualAgent;
+  }
+  if (typeof input.enableVisionBridge === 'boolean') {
+    next.enableVisionBridge = input.enableVisionBridge;
   }
   return Object.keys(next).length > 0 ? next : null;
 }
@@ -193,14 +202,30 @@ export interface EffectiveRoleTarget {
   model: string;
   ready: boolean;
   isOverridden: boolean;
+  supportsVision: boolean;
 }
 
 export interface EffectiveRoutingDisplay {
   thinking: EffectiveRoleTarget;
   execution: EffectiveRoleTarget;
+  vision: EffectiveRoleTarget | null;
   dualAgentEnabled: boolean;
+  enableVisionBridge: boolean;
   isDualDistinct: boolean;
   hasSessionOverride: boolean;
+}
+
+export function isProviderVisionCapable(
+  provider: ProviderSettingsItem | null | undefined,
+): boolean {
+  if (!provider) return true;
+  if (typeof provider.supportsVision === 'boolean') {
+    return provider.supportsVision;
+  }
+  if (typeof provider.config?.supportsVision === 'boolean') {
+    return provider.config.supportsVision;
+  }
+  return provider.meta.id !== 'demo';
 }
 
 function getProviderDefaultModel(provider: ProviderSettingsItem | null | undefined): string {
@@ -233,7 +258,8 @@ export function resolveEffectivePlatformRouting(params: {
     const cleanOverModel = overrideModel?.trim() || '';
     const platformProvId = platformSlot?.providerId?.trim() || '';
     const platformModel = platformSlot?.model?.trim() || '';
-    const targetId = cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || 'demo';
+    const targetId =
+      cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || 'demo';
     const provider = providers.find((p) => p.meta.id === targetId) ?? fallbackProvider;
     const defaultModel = getProviderDefaultModel(provider);
     const model =
@@ -246,6 +272,31 @@ export function resolveEffectivePlatformRouting(params: {
       model,
       ready: provider ? !provider.meta.requiresApiKey || provider.isConfigured : true,
       isOverridden: Boolean(cleanOverProv || cleanOverModel),
+      supportsVision: isProviderVisionCapable(provider),
+    };
+  };
+
+  const resolveVisionSlot = (): EffectiveRoleTarget | null => {
+    const cleanOverProv = cleanOverride?.visionProviderId?.trim() || '';
+    const cleanOverModel = cleanOverride?.visionModel?.trim() || '';
+    const platformProvId = modelRouting?.vision?.providerId?.trim() || '';
+    const platformModel = modelRouting?.vision?.model?.trim() || '';
+    const targetId = cleanOverProv || platformProvId;
+    if (!targetId) return null;
+    const provider = providers.find((p) => p.meta.id === targetId) ?? null;
+    if (!provider) return null;
+    const defaultModel = getProviderDefaultModel(provider);
+    const model =
+      cleanOverModel ||
+      (cleanOverProv ? defaultModel : platformModel || defaultModel);
+
+    return {
+      providerId: provider.meta.id,
+      providerName: provider.meta.name,
+      model,
+      ready: !provider.meta.requiresApiKey || provider.isConfigured,
+      isOverridden: Boolean(cleanOverProv || cleanOverModel),
+      supportsVision: isProviderVisionCapable(provider),
     };
   };
 
@@ -259,10 +310,15 @@ export function resolveEffectivePlatformRouting(params: {
     cleanOverride?.executionModel,
     modelRouting?.execution,
   );
+  const vision = resolveVisionSlot();
   const dualAgentEnabled =
     cleanOverride?.enableDualAgent !== undefined
       ? cleanOverride.enableDualAgent
       : Boolean(modelRouting?.enableDualAgent);
+  const enableVisionBridge =
+    cleanOverride?.enableVisionBridge !== undefined
+      ? cleanOverride.enableVisionBridge
+      : Boolean(modelRouting?.enableVisionBridge ?? true);
   const isDualDistinct =
     thinking.providerId !== execution.providerId ||
     (Boolean(thinking.model) && Boolean(execution.model) && thinking.model !== execution.model);
@@ -270,7 +326,9 @@ export function resolveEffectivePlatformRouting(params: {
   return {
     thinking,
     execution,
+    vision,
     dualAgentEnabled,
+    enableVisionBridge,
     isDualDistinct,
     hasSessionOverride: Boolean(cleanOverride),
   };
@@ -281,15 +339,29 @@ function formatPhaseSwitchStepSummary(
 ): string {
   const modelLabel = data.model || data.providerName || data.providerId || '默认模型';
   if (data.fallback) {
+    if (data.fromPhase === 'vision' || data.phase === 'vision') {
+      return data.reason
+        ? `视觉解析已降级，交由 ${modelLabel} 继续处理（${data.reason}）`
+        : `视觉解析暂不可用，已按图片名称交由 ${modelLabel} 继续处理`;
+    }
     return data.reason
       ? `已自动降级为执行模型 ${modelLabel}（${data.reason}）`
       : `已自动降级为执行模型 ${modelLabel}`;
   }
+  if (data.phase === 'vision') {
+    return data.reason || `视觉解析 · ${modelLabel}`;
+  }
   if (data.phase === 'thinking') {
+    if (data.fromPhase === 'vision') {
+      return data.reason || `视觉解析完成，交由 ${modelLabel} 进行架构思考`;
+    }
     return data.reason || `架构思考阶段 · ${modelLabel}`;
   }
   if (data.phase === 'consult') {
     return data.reason || `卡壳架构会诊 · ${modelLabel}`;
+  }
+  if (data.fromPhase === 'vision') {
+    return data.reason || `视觉解析完成，交由 ${modelLabel} 继续处理`;
   }
   if (data.fromPhase === 'thinking') {
     return data.reason || `思考完成，交由 ${modelLabel} 执行写码`;
@@ -615,6 +687,7 @@ export interface WorkspaceState {
   refreshSessions: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   refreshModelRouting: () => Promise<void>;
+  refreshAudioCapabilities: () => Promise<void>;
   setSessionRoutingOverride: (
     sessionIdOrDraft: string,
     patch: Partial<SessionModelRoutingOverride>,
@@ -1071,10 +1144,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (res.modelRouting === undefined) {
         void get().refreshModelRouting();
       } else if (res.speechCapabilities === undefined) {
-        void api
-          .getAudioCapabilities()
-          .then((caps) => set({ speechCapabilities: caps }))
-          .catch(() => {});
+        void get().refreshAudioCapabilities();
       }
     } catch (err) {
       if (
@@ -1101,12 +1171,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       });
     } catch {
       // 兼容后端未升级或游客只读场景：静默尝试单独拉取语音能力
-      try {
-        const caps = await api.getAudioCapabilities();
-        set({ speechCapabilities: caps });
-      } catch {
-        // 静默忽略
-      }
+      await get().refreshAudioCapabilities();
+    }
+  },
+
+  refreshAudioCapabilities: async () => {
+    try {
+      const caps = await api.getAudioCapabilities();
+      set({ speechCapabilities: caps });
+    } catch {
+      // 静默忽略非关键语音能力刷新失败
     }
   },
 
@@ -1154,11 +1228,37 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           delete merged.executionModel;
         }
       }
+      if ('visionProviderId' in patch) {
+        const val = patch.visionProviderId?.trim() || '';
+        if (val) {
+          merged.visionProviderId = val;
+        } else {
+          delete merged.visionProviderId;
+          if (!('visionModel' in patch)) {
+            delete merged.visionModel;
+          }
+        }
+      }
+      if ('visionModel' in patch) {
+        const val = patch.visionModel?.trim() || '';
+        if (val) {
+          merged.visionModel = val;
+        } else {
+          delete merged.visionModel;
+        }
+      }
       if ('enableDualAgent' in patch) {
         if (typeof patch.enableDualAgent === 'boolean') {
           merged.enableDualAgent = patch.enableDualAgent;
         } else {
           delete merged.enableDualAgent;
+        }
+      }
+      if ('enableVisionBridge' in patch) {
+        if (typeof patch.enableVisionBridge === 'boolean') {
+          merged.enableVisionBridge = patch.enableVisionBridge;
+        } else {
+          delete merged.enableVisionBridge;
         }
       }
 

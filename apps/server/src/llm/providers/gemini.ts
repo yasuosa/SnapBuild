@@ -72,7 +72,19 @@ type GeminiPart =
   | { functionCall: { name: string; args: Record<string, unknown> } }
   | { functionResponse: { name: string; response: { ok: boolean; output: string } } };
 
-function buildGeminiUserParts(text: string, images?: LLMAttachmentImage[]): GeminiPart[] {
+function buildGeminiUserParts(
+  text: string,
+  images?: LLMAttachmentImage[],
+  stripImages = false,
+): GeminiPart[] {
+  if (images && images.length > 0 && stripImages) {
+    const names = images.map((img) => img.name).join('、');
+    return [
+      {
+        text: `${text}\n\n[系统说明：用户附带了 ${images.length} 张参考图片（${names}），当前模型配置为不支持多模态，已按纯文本模式继续。]`,
+      },
+    ];
+  }
   const parts: GeminiPart[] = [{ text }];
   if (images && images.length > 0) {
     for (const img of images) {
@@ -89,12 +101,13 @@ function buildGeminiUserParts(text: string, images?: LLMAttachmentImage[]): Gemi
 
 function convertAgentMessagesToGemini(
   messages: LLMAgentMessage[],
+  stripImages = false,
 ): Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> {
   const raw: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = [];
 
   for (const msg of messages) {
     if (msg.role === 'user') {
-      raw.push({ role: 'user', parts: buildGeminiUserParts(msg.content, msg.images) });
+      raw.push({ role: 'user', parts: buildGeminiUserParts(msg.content, msg.images, stripImages) });
     } else if (msg.role === 'assistant') {
       const parts: GeminiPart[] = [];
       if (msg.content) {
@@ -185,6 +198,13 @@ export const geminiPlugin: LLMProviderPlugin = {
         defaultValue: DEFAULT_MODEL,
         placeholder: DEFAULT_MODEL,
       },
+      {
+        key: 'supportsVision',
+        label: '支持多模态（视觉看图）',
+        type: 'boolean',
+        defaultValue: true,
+        description: '勾选表示可直接读取上传图片；取消勾选后上传图片时将跳过直传，并可自动交由视觉组合模型解析',
+      },
     ],
   },
 
@@ -256,6 +276,8 @@ export const geminiPlugin: LLMProviderPlugin = {
       DEFAULT_MODEL;
     const endpoint = `${buildGeminiModelPath(String(req.config.baseUrl ?? DEFAULT_BASE_URL), model)}:streamGenerateContent?alt=sse`;
 
+    const stripImages = req.config.supportsVision === false;
+
     const { response, controller, cleanupTotalTimer } = await fetchWithStreamTimeouts(
       endpoint,
       {
@@ -272,7 +294,7 @@ export const geminiPlugin: LLMProviderPlugin = {
             role: m.role === 'assistant' ? 'model' : 'user',
             parts:
               m.role === 'user'
-                ? buildGeminiUserParts(m.content, m.images)
+                ? buildGeminiUserParts(m.content, m.images, stripImages)
                 : [{ text: m.content }],
           })),
           generationConfig: {
@@ -362,7 +384,8 @@ export const geminiPlugin: LLMProviderPlugin = {
       DEFAULT_MODEL;
     const endpoint = `${buildGeminiModelPath(String(req.config.baseUrl ?? DEFAULT_BASE_URL), model)}:streamGenerateContent?alt=sse`;
 
-    const geminiContents = convertAgentMessagesToGemini(req.messages);
+    const stripImages = req.config.supportsVision === false;
+    const geminiContents = convertAgentMessagesToGemini(req.messages, stripImages);
     const geminiTools = [
       {
         functionDeclarations: req.tools.map((t) => ({

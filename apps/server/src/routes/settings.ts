@@ -87,8 +87,10 @@ const modelRoleSlotSchema = z.object({
 const updateModelRoutingSchema = z.object({
   enableDualAgent: z.boolean().optional(),
   enableStuckConsult: z.boolean().optional(),
+  enableVisionBridge: z.boolean().optional(),
   thinking: modelRoleSlotSchema.optional(),
   execution: modelRoleSlotSchema.optional(),
+  vision: modelRoleSlotSchema.optional(),
   speech: modelRoleSlotSchema.optional(),
 });
 
@@ -176,10 +178,13 @@ export function createSettingsRoutes(): Hono {
     recordAdminConfigAudit(c, 'admin.model_routing.update', 'model_routing', 'global', {
       enableDualAgent: updated.enableDualAgent,
       enableStuckConsult: updated.enableStuckConsult,
+      enableVisionBridge: updated.enableVisionBridge,
       thinkingProviderId: updated.thinking.providerId,
       thinkingModel: updated.thinking.model ?? null,
       executionProviderId: updated.execution.providerId,
       executionModel: updated.execution.model ?? null,
+      visionProviderId: updated.vision.providerId,
+      visionModel: updated.vision.model ?? null,
       speechProviderId: updated.speech.providerId,
       speechModel: updated.speech.model ?? null,
     });
