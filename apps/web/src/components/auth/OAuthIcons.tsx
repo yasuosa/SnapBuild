@@ -47,21 +47,12 @@ export function GoogleIcon({ className }: { className?: string }) {
 
 export function SnapBuildBrandMark({ className }: { className?: string }) {
   return (
-    <span
-      className={cn(
-        'flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)]',
-        className,
-      )}
-    >
-      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path
-          d="M3 4.5L8 2L13 4.5V11.5L8 14L3 11.5V4.5Z"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinejoin="round"
-        />
-        <path d="M8 2V14" stroke="currentColor" strokeWidth="1.4" />
-      </svg>
-    </span>
+    <img
+      src="/favicon.svg"
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      className={cn('h-6 w-6 shrink-0 rounded-md select-none', className)}
+    />
   );
 }

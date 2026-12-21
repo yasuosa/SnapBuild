@@ -390,9 +390,7 @@ export function AdminOverviewPanel({
 
   const needsModelSetup =
     providerChecked &&
-    (!activeProvider ||
-      activeProvider.meta.id === 'demo' ||
-      (activeProvider.meta.requiresApiKey && !activeProvider.isConfigured));
+    (!activeProvider || (activeProvider.meta.requiresApiKey && !activeProvider.isConfigured));
 
   return (
     <div className="space-y-5">
@@ -425,22 +423,18 @@ export function AdminOverviewPanel({
         >
           <div className="flex items-start gap-2.5">
             <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--status-warning)]/35 bg-[var(--bg-surface)] text-[var(--status-warning)]">
-              {activeProvider?.meta.id === 'demo' ? (
-                <Cpu className="h-3.5 w-3.5" />
-              ) : (
-                <AlertTriangle className="h-3.5 w-3.5" />
-              )}
+              <AlertTriangle className="h-3.5 w-3.5" />
             </div>
             <div className="space-y-0.5">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {activeProvider?.meta.id === 'demo'
-                  ? '平台当前默认模型为「内置演示模式 (Demo)」'
+                {!activeProvider
+                  ? '平台尚未设置全站默认模型'
                   : '平台当前激活的托管模型尚未配置 API Key'}
               </div>
               <p className="text-[11.5px] text-[var(--text-secondary)]">
-                {activeProvider?.meta.id === 'demo'
+                {!activeProvider
                   ? '配置真实全站托管模型 API（如 DeepSeek / OpenAI / Claude / Gemini）后，全站用户即可开箱体验完整 AI 代码生成。'
-                  : `当前默认提供方「${activeProvider?.meta.name ?? '未选定'}」缺少有效密钥，请前往模型配置中心完成填写与连通性测试。`}
+                  : `当前默认提供方「${activeProvider.meta.name}」缺少有效密钥，请前往模型配置中心完成填写与连通性测试。`}
               </p>
             </div>
           </div>

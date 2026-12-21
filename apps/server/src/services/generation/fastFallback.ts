@@ -221,7 +221,7 @@ export async function executeFastFallbackPipeline(params: FastFallbackParams): P
   await flushEventQueue();
 
   // 自动纠偏兜底：若模型仅回复了口头修改说明却输出 0 个代码文件，无缝续追 1 次要求立刻按 XML 协议输出代码
-  if (parsed.fileOps.length === 0 && providerId !== 'demo' && !abortController.signal.aborted) {
+  if (parsed.fileOps.length === 0 && !abortController.signal.aborted) {
     const firstExplanation = parsed.explanationText;
     const followUpMessages: LLMGenerateRequest['messages'] = [
       ...llmMessages,

@@ -103,7 +103,7 @@ export function ComposerModelPill({
     activeRoleTarget.model ||
       activeRoleTarget.providerName ||
       activeProvider?.meta.name ||
-      '内置演示',
+      '未配置模型',
   );
 
   const tooltip = (() => {

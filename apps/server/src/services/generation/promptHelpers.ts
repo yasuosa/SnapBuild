@@ -683,12 +683,7 @@ export function sanitizePlainTextPhaseOutput(
   if (!cleaned) {
     return '';
   }
-  if (providerId === 'demo') {
-    const artifactIdx = cleaned.indexOf('<snap_artifact');
-    if (artifactIdx !== -1) {
-      cleaned = cleaned.slice(0, artifactIdx).trim();
-    }
-  }
+  void providerId;
   if (cleaned.length > maxChars) {
     return `${cleaned.slice(0, Math.max(0, maxChars - 12)).trimEnd()}\n...(已截断)`;
   }

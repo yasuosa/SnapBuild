@@ -110,7 +110,7 @@ export interface ProviderConfigFormProps {
   defaultModels?: Array<{ id: string; label: string }>;
   /** 针对特定字段键名的额外说明文案（例如 baseUrl 的 SSRF 提示） */
   extraFieldHints?: Record<string, string>;
-  /** 无可配置字段时的提示说明（如 demo 演示模式） */
+  /** 无可配置字段时的提示说明 */
   emptySchemaHint?: string;
   /** 表单是否禁用（只读态） */
   disabled?: boolean;

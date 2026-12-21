@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="sb-bg" cx="28%" cy="18%" r="86%" fx="28%" fy="18%">
+      <stop offset="0%" stop-color="#1B2646" />
+      <stop offset="52%" stop-color="#10172A" />
+      <stop offset="100%" stop-color="#0B0F1A" />
+    </radialGradient>
+    <linearGradient id="sb-border" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.45" />
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.38" />
+    </linearGradient>
+    <linearGradient id="sb-top" x1="140" y1="108" x2="372" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="sb-bot" x1="140" y1="256" x2="372" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="50%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <radialGradient id="sb-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded obsidian-indigo tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#sb-bg)" />
+  <rect x="18" y="18" width="476" height="476" rx="110" stroke="url(#sb-border)" stroke-width="4" />
+
+  <!-- Subtle ambient glow -->
+  <circle cx="256" cy="256" r="168" fill="url(#sb-glow)" />
+
+  <!-- Upper modular snap-block "S" chevron -->
+  <path
+    d="M150 168C150 134 176 110 210 110H358C370 110 378 122 372 133L339 192C335 199 327 204 318 204H224L296 244H212L163 216C155 211 150 202 150 192V168Z"
+    fill="url(#sb-top)"
+  />
+
+  <!-- Lower modular snap-block "S" chevron (exact 180-deg rotational symmetry around 256,256 with crisp 24px snap seam) -->
+  <path
+    d="M362 344C362 378 336 402 302 402H154C142 402 134 390 140 379L173 320C177 313 185 308 194 308H288L216 268H300L349 296C357 301 362 310 362 320V344Z"
+    fill="url(#sb-bot)"
+  />
+</svg>

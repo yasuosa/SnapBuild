@@ -1265,7 +1265,7 @@ export async function executeGenerationStream(
       return;
     }
 
-    // Plan 模式遇不支持工具调用的提供方（如内置演示插件）：直接输出只读计划卡，绝不写入新版本
+    // Plan 模式遇不支持工具调用的提供方：直接输出只读计划卡，绝不写入新版本
     if (isPlanMode && !supportsAgentTurn) {
       const fallbackPlan = buildFallbackPlanFromText(
         request.prompt,

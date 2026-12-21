@@ -225,7 +225,7 @@ export function isProviderVisionCapable(
   if (typeof provider.config?.supportsVision === 'boolean') {
     return provider.config.supportsVision;
   }
-  return provider.meta.id !== 'demo';
+  return true;
 }
 
 function getProviderDefaultModel(provider: ProviderSettingsItem | null | undefined): string {
@@ -259,7 +259,7 @@ export function resolveEffectivePlatformRouting(params: {
     const platformProvId = platformSlot?.providerId?.trim() || '';
     const platformModel = platformSlot?.model?.trim() || '';
     const targetId =
-      cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || 'demo';
+      cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || '';
     const provider = providers.find((p) => p.meta.id === targetId) ?? fallbackProvider;
     const defaultModel = getProviderDefaultModel(provider);
     const model =
@@ -868,7 +868,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   draftBackendStack: 'none',
 
   providers: [],
-  activeProviderId: 'demo',
+  activeProviderId: '',
   providersLoading: false,
   canEditGlobal: false,
   allowUserByok: true,
@@ -2097,7 +2097,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const runMeta: RunStreamMeta = {
       runId: snapshot.runId,
       mode: snapshot.mode,
-      providerId: snapshot.providerId || get().activeProviderId || 'demo',
+      providerId: snapshot.providerId || get().activeProviderId || '',
       modelName: snapshot.model || '',
       activeSkills: [],
       stepCount: 0,
@@ -2706,7 +2706,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const runMeta: RunStreamMeta = {
       runId: `run-local-${now}`,
       mode: requestMode as AgentMode,
-      providerId: get().activeProviderId || 'demo',
+      providerId: get().activeProviderId || '',
       modelName: '',
       activeSkills: [...pinnedSkills],
       stepCount: 0,
@@ -3177,7 +3177,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const runMeta: RunStreamMeta = {
       runId: `run-local-${now}`,
       mode: resumeMode,
-      providerId: get().activeProviderId || sourceRun?.providerId || 'demo',
+      providerId: get().activeProviderId || sourceRun?.providerId || '',
       modelName: sourceRun?.modelName || '',
       activeSkills: sourceRun?.activeSkills ? [...sourceRun.activeSkills] : [],
       stepCount: 0,
@@ -3546,7 +3546,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           baseVersionId: streamingBaseVersionId,
           resultVersionId: null,
           mode: liveRunMode,
-          providerId: activeProviderId || 'demo',
+          providerId: activeProviderId || '',
           modelName: '',
           activeSkills: liveActiveSkills,
           status: 'aborted',

@@ -433,7 +433,7 @@ class ModelRoutingService {
     try {
       const routing = this.getConfig(db);
       const providerId = routing.vision.providerId?.trim() || null;
-      if (!providerId || providerId === 'demo') {
+      if (!providerId) {
         return null;
       }
       const plugin = providerRegistry.getPlugin(providerId);
@@ -499,7 +499,7 @@ class ModelRoutingService {
     const overrideModel = options.overrideModel?.trim() || null;
 
     if (hasActiveUserByok(db, ownerId)) {
-      if (!overrideProviderId || overrideProviderId === 'demo') {
+      if (!overrideProviderId) {
         return null;
       }
       const resolved = resolveRuntimeProviderForOwner(db, ownerId, overrideProviderId);
@@ -527,7 +527,7 @@ class ModelRoutingService {
 
     const routing = this.getConfig(db);
     const targetProviderId = overrideProviderId || routing.vision.providerId?.trim() || null;
-    if (!targetProviderId || targetProviderId === 'demo') {
+    if (!targetProviderId) {
       return null;
     }
 
@@ -583,12 +583,12 @@ class ModelRoutingService {
     const sessionProviderId = options.sessionProviderId?.trim() || null;
     const sessionModel = options.sessionModel?.trim() || null;
 
-    // 1. 个人 BYOK 严格隔离分支（除非用户显式指定使用内置 demo 演示模式）
-    if (overrideProviderId !== 'demo' && hasActiveUserByok(db, ownerId)) {
+    // 1. 个人 BYOK 严格隔离分支
+    if (hasActiveUserByok(db, ownerId)) {
       const preferredProviderId =
         overrideProviderId ||
-        (slot.providerId && slot.providerId !== 'demo' ? slot.providerId : null) ||
-        (sessionProviderId && sessionProviderId !== 'demo' ? sessionProviderId : null) ||
+        slot.providerId ||
+        sessionProviderId ||
         undefined;
 
       const resolved = resolveRuntimeProviderForOwner(db, ownerId, preferredProviderId);

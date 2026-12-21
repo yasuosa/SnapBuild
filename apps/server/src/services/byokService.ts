@@ -41,7 +41,7 @@ function getEligibleByokPlugins(): LLMProviderPlugin[] {
   const plugins: LLMProviderPlugin[] = [];
   for (const id of providerRegistry.getLoadedPluginIds()) {
     const plugin = providerRegistry.getPlugin(id);
-    if (plugin && plugin.meta.id !== 'demo' && plugin.meta.requiresApiKey) {
+    if (plugin && plugin.meta.requiresApiKey) {
       plugins.push(plugin);
     }
   }
@@ -53,7 +53,7 @@ function requireEligibleByokPlugin(providerId: string): LLMProviderPlugin {
   if (!plugin) {
     throw new AppError(404, 'PROVIDER_NOT_FOUND', `未找到 AI 模型插件：${providerId}`);
   }
-  if (plugin.meta.id === 'demo' || !plugin.meta.requiresApiKey) {
+  if (!plugin.meta.requiresApiKey) {
     throw new AppError(
       400,
       'BYOK_PROVIDER_NOT_SUPPORTED',
@@ -322,7 +322,7 @@ export function hasActiveUserByok(db: DatabaseSync, ownerId: string): boolean {
   const rows = listUserProviderConfigRows(db, ownerId);
   for (const row of rows) {
     const plugin = providerRegistry.getPlugin(row.providerId);
-    if (!plugin || plugin.meta.id === 'demo' || !plugin.meta.requiresApiKey) {
+    if (!plugin || !plugin.meta.requiresApiKey) {
       continue;
     }
     const state = resolveUserPluginState(plugin, row);
@@ -497,7 +497,7 @@ export function resolveRuntimeProviderForOwner(
   const allowUserByok = siteConfigService.getConfig(db).allowUserByok;
   const pref = allowUserByok ? getUserByokPref(db, ownerId) : null;
 
-  if (allowUserByok && pref?.usePersonalKey && requestedProviderId !== 'demo') {
+  if (allowUserByok && pref?.usePersonalKey) {
     const rows = listUserProviderConfigRows(db, ownerId);
     const configuredCandidates: Array<{
       providerId: string;
@@ -509,7 +509,7 @@ export function resolveRuntimeProviderForOwner(
 
     for (const row of rows) {
       const plugin = providerRegistry.getPlugin(row.providerId);
-      if (!plugin || plugin.meta.id === 'demo' || !plugin.meta.requiresApiKey) {
+      if (!plugin || !plugin.meta.requiresApiKey) {
         continue;
       }
       const state = resolveUserPluginState(plugin, row);

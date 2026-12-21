@@ -26,7 +26,6 @@ import { AppError } from '../utils/httpError.js';
 import { getPluginsDir } from '../utils/paths.js';
 import type { LLMProviderPlugin } from './plugin.js';
 import { claudePlugin } from './providers/claude.js';
-import { demoPlugin } from './providers/demo.js';
 import { geminiPlugin } from './providers/gemini.js';
 import { openaiCompatiblePlugin } from './providers/openaiCompatible.js';
 import { isLocalhostUrl } from './providers/streamHelpers.js';
@@ -43,7 +42,6 @@ const BUILTIN_FORMAT_MAP: Record<string, ProviderApiFormat | undefined> = {
 };
 
 const BUILTIN_PLUGINS: LLMProviderPlugin[] = [
-  demoPlugin,
   {
     ...openaiCompatiblePlugin,
     meta: { ...openaiCompatiblePlugin.meta, apiFormat: 'openai' },
@@ -80,9 +78,6 @@ export function resolveProviderSupportsVision(
   plugin: LLMProviderPlugin,
   config: Record<string, string | number | boolean>,
 ): boolean {
-  if (plugin.meta.id === 'demo') {
-    return false;
-  }
   if (typeof config.supportsVision === 'boolean') {
     return config.supportsVision;
   }
@@ -389,6 +384,7 @@ class ProviderPluginRegistry {
     const pluginsDir = customPluginsDir ?? getPluginsDir();
     await this.scanExternalPlugins(pluginsDir);
     this.loadCustomProvidersFromDb();
+    this.cleanupLegacyDemoProvider();
     this.ensureDefaultActiveProvider();
     this.initialized = true;
   }
@@ -481,17 +477,43 @@ class ProviderPluginRegistry {
     }
   }
 
+  private cleanupLegacyDemoProvider(): void {
+    const db = this.requireDb();
+    const existing = getProviderConfigRow(db, 'demo');
+    if (existing) {
+      deleteProviderConfigRow(db, 'demo');
+    }
+    modelRoutingService.clearDeletedProviderReferences(db, 'demo');
+  }
+
   private ensureDefaultActiveProvider(): void {
     const db = this.requireDb();
     const rows = listProviderConfigRows(db);
     const hasValidActive = rows.some((row) => row.isActive && this.plugins.has(row.providerId));
-    if (!hasValidActive) {
-      upsertProviderConfigAtomic(db, {
-        providerId: 'demo',
-        configJson: JSON.stringify(getSchemaDefaults(demoPlugin)),
-        encryptedSecrets: '',
-        setActive: true,
-      });
+    if (hasValidActive) {
+      return;
+    }
+    for (const row of rows) {
+      const plugin = this.plugins.get(row.providerId);
+      if (!plugin) continue;
+      const resolved = this.buildResolvedState(plugin, row);
+      if (resolved.isConfigured) {
+        upsertProviderConfigAtomic(db, {
+          providerId: row.providerId,
+          configJson: row.configJson,
+          encryptedSecrets: row.encryptedSecrets,
+          setActive: true,
+          ...(row.isCustom
+            ? {
+                isCustom: true,
+                apiFormat: row.apiFormat ?? undefined,
+                displayName: row.displayName ?? undefined,
+                description: row.description ?? undefined,
+              }
+            : {}),
+        });
+        return;
+      }
     }
   }
 
@@ -544,7 +566,7 @@ class ProviderPluginRegistry {
   }
 
   /**
-   * 动态热注销第三方或市场 Provider 插件；若当前正处于激活状态则自动回退到 demo。
+   * 动态热注销第三方或市场 Provider 插件；若当前正处于激活状态则尝试回退至其他已配置的可用提供方。
    */
   unregisterDynamicPlugin(providerId: string): void {
     if (this.builtinIds.has(providerId)) {
@@ -561,7 +583,7 @@ class ProviderPluginRegistry {
     const db = this.requireDb();
     const rows = listProviderConfigRows(db);
     const active = rows.find((row) => row.isActive && this.plugins.has(row.providerId));
-    return active ? active.providerId : 'demo';
+    return active ? active.providerId : '';
   }
 
   private computeIsConfigured(
@@ -704,6 +726,13 @@ class ProviderPluginRegistry {
     overrides?: { config?: ConfigMap; secrets?: Record<string, string>; clearSecrets?: string[] },
   ): ResolvedProviderRuntime {
     const db = this.requireDb();
+    if (!providerId || !providerId.trim()) {
+      throw new AppError(
+        400,
+        'NO_ACTIVE_PROVIDER',
+        '当前尚未配置默认 AI 模型提供方，请先在「管理后台 → 模型配置」中配置并启用至少一个可用的模型渠道（或开启个人自带 Key）。',
+      );
+    }
     const plugin = this.plugins.get(providerId);
     if (!plugin) {
       throw new AppError(404, 'PROVIDER_NOT_FOUND', `未找到 AI 模型插件：${providerId}`);

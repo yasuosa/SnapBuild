@@ -805,10 +805,7 @@ export function AdminModelsPanel({
     }
   };
 
-  const activeIsDemoOrUnconfigured =
-    !activeProvider ||
-    activeProvider.meta.id === 'demo' ||
-    !isProviderReady(activeProvider);
+  const activeIsUnconfigured = !activeProvider || !isProviderReady(activeProvider);
 
   const selectedIsActive = Boolean(
     selectedProvider &&
@@ -1808,13 +1805,13 @@ export function AdminModelsPanel({
         </div>
       </section>
 
-      {/* 若当前默认是 demo 或未配置，提示建议配置真实模型 */}
-      {!loading && activeIsDemoOrUnconfigured && (
+      {/* 若当前尚未设置默认模型或未配置密钥，提示建议配置真实模型 */}
+      {!loading && activeIsUnconfigured && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-4 py-2.5 text-[12px] text-[var(--status-warning)]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
-            {activeProvider?.meta.id === 'demo'
-              ? '当前全站默认提供方为「内置演示模式 (Demo)」，生成结果仅作本地示例。建议配置内置渠道或点击「新增自定义模型」接入 OpenAI / Anthropic（A格式）接口并设为默认。'
+            {!activeProvider
+              ? '当前尚未设置全站默认模型提供方。请配置下方内置渠道或点击「新增自定义模型」接入 OpenAI / Anthropic（A格式）接口并设为默认。'
               : '当前全站默认模型尚未配置有效密钥，普通用户可能无法发起真实 AI 生成，请尽快完成下方配置并测试连通性。'}
           </span>
         </div>
