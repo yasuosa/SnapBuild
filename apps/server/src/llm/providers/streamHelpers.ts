@@ -26,7 +26,7 @@ export function normalizeBaseUrl(raw: unknown, fallback: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new ProviderRequestError('INVALID_BASE_URL', '接口地址仅支持 http:// 或 https:// 协议');
   }
-  return value.replace(/\/+$/, '');
+  return value.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
 }
 
 export function isLocalhostUrl(urlStr: string): boolean {

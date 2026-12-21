@@ -1,4 +1,5 @@
 export type ConfigFieldType = 'text' | 'password' | 'url' | 'select' | 'number' | 'boolean';
+export type ProviderApiFormat = 'openai' | 'anthropic' | 'gemini';
 
 export interface ProviderConfigFieldOption {
   label: string;
@@ -24,6 +25,8 @@ export interface ProviderPluginMeta {
   name: string;
   description: string;
   isBuiltin: boolean;
+  isCustom?: boolean;
+  apiFormat?: ProviderApiFormat;
   requiresApiKey: boolean;
   supportsStreaming: boolean;
   supportsToolCalling?: boolean;

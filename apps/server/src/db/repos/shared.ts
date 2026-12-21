@@ -38,6 +38,7 @@ import {
   type PluginPermission,
   type PluginRuntimeToolSummary,
   type PluginSourceType,
+  type ProviderApiFormat,
   type PublicShareFile,
   type PublicShareMeta,
   type Session,
@@ -63,6 +64,10 @@ export interface ProviderConfigRow {
   isActive: boolean;
   configJson: string;
   encryptedSecrets: string;
+  isCustom: boolean;
+  apiFormat: ProviderApiFormat | null;
+  displayName: string | null;
+  description: string | null;
   updatedAt: number;
 }
 
@@ -324,12 +329,23 @@ export function mapMessageRow(row: Row): Message {
   };
 }
 
+function parseProviderApiFormat(raw: unknown): ProviderApiFormat | null {
+  if (raw === 'openai' || raw === 'anthropic' || raw === 'gemini') {
+    return raw;
+  }
+  return null;
+}
+
 export function mapProviderConfigRow(row: Row): ProviderConfigRow {
   return {
     providerId: String(row.provider_id),
     isActive: Number(row.is_active) === 1,
     configJson: String(row.config_json ?? '{}'),
     encryptedSecrets: String(row.encrypted_secrets ?? ''),
+    isCustom: Number(row.is_custom ?? 0) === 1,
+    apiFormat: parseProviderApiFormat(row.api_format),
+    displayName: row.display_name == null ? null : String(row.display_name),
+    description: row.description == null ? null : String(row.description),
     updatedAt: Number(row.updated_at),
   };
 }
