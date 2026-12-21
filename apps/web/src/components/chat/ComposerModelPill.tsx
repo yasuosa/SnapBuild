@@ -1,4 +1,4 @@
-import { Cpu, KeyRound } from 'lucide-react';
+import { ChevronDown, Cpu, KeyRound } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { useAuthStore } from '../../stores/useAuthStore';
 import {
@@ -136,7 +136,7 @@ export function ComposerModelPill({
       title={tooltip}
       data-testid="composer-model-pill"
       className={cn(
-        'inline-flex h-7 max-w-[165px] sm:max-w-[230px] shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50',
+        'inline-flex h-7 min-w-0 max-w-[175px] sm:max-w-[230px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50',
         className,
       )}
     >
@@ -171,6 +171,7 @@ export function ComposerModelPill({
           {activeSingleShort}
         </span>
       )}
+      <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
     </button>
   );
 }
