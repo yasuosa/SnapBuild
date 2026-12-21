@@ -559,6 +559,137 @@ CREATE INDEX IF NOT EXISTS idx_runs_session_created
   ON generation_runs(session_id, created_at DESC);
 `;
 
+const MIGRATION_10_REBUILD_SQL = `
+DROP TABLE IF EXISTS skills_v10;
+
+CREATE TABLE skills_v10 (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NULL,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  trigger_hint TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL,
+  stacks_json TEXT NOT NULL DEFAULT '[]',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL CHECK(source IN ('builtin', 'custom')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  files_json TEXT NOT NULL DEFAULT '[]',
+  has_scripts INTEGER NOT NULL DEFAULT 0,
+  storage_dir TEXT NULL,
+  plugin_id TEXT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+INSERT INTO skills_v10 (
+  id, owner_id, slug, name, description, trigger_hint, content_md,
+  stacks_json, tags_json, source, enabled,
+  files_json, has_scripts, storage_dir, plugin_id,
+  created_at, updated_at
+)
+SELECT
+  id, NULL, slug, name, description, trigger_hint, content_md,
+  stacks_json, tags_json, source, enabled,
+  files_json, has_scripts, storage_dir, plugin_id,
+  created_at, updated_at
+FROM skills;
+
+DROP TABLE skills;
+ALTER TABLE skills_v10 RENAME TO skills;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_owner_slug
+  ON skills(COALESCE(owner_id, ''), slug);
+CREATE INDEX IF NOT EXISTS idx_skills_owner_enabled
+  ON skills(owner_id, enabled, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skills_enabled_source
+  ON skills(enabled, source, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skills_plugin
+  ON skills(plugin_id);
+
+DROP TABLE IF EXISTS mcp_servers_v10;
+
+CREATE TABLE mcp_servers_v10 (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NULL,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  transport TEXT NOT NULL CHECK(transport IN ('streamable-http', 'sse', 'stdio')),
+  endpoint_url TEXT NULL,
+  command TEXT NULL,
+  args_json TEXT NOT NULL DEFAULT '[]',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  encrypted_secrets TEXT NOT NULL DEFAULT '',
+  approval_policy TEXT NOT NULL DEFAULT 'write_only' CHECK(approval_policy IN ('always', 'write_only', 'never')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  cached_tools_json TEXT NOT NULL DEFAULT '[]',
+  last_status TEXT NOT NULL DEFAULT 'unknown' CHECK(last_status IN ('unknown', 'connected', 'error')),
+  last_error TEXT NULL,
+  last_checked_at INTEGER NULL,
+  plugin_id TEXT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+INSERT INTO mcp_servers_v10 (
+  id, owner_id, slug, name, description, transport, endpoint_url, command,
+  args_json, headers_json, encrypted_secrets, approval_policy,
+  enabled, cached_tools_json, last_status, last_error, last_checked_at,
+  plugin_id, created_at, updated_at
+)
+SELECT
+  id, NULL, slug, name, description, transport, endpoint_url, command,
+  args_json, headers_json, encrypted_secrets, approval_policy,
+  enabled, cached_tools_json, last_status, last_error, last_checked_at,
+  plugin_id, created_at, updated_at
+FROM mcp_servers;
+
+DROP TABLE mcp_servers;
+ALTER TABLE mcp_servers_v10 RENAME TO mcp_servers;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_owner_slug
+  ON mcp_servers(COALESCE(owner_id, ''), slug);
+CREATE INDEX IF NOT EXISTS idx_mcp_owner_enabled
+  ON mcp_servers(owner_id, enabled, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_servers_enabled
+  ON mcp_servers(enabled, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_servers_plugin
+  ON mcp_servers(plugin_id);
+
+DROP TABLE IF EXISTS generation_steps_v10;
+
+CREATE TABLE generation_steps_v10 (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES generation_runs(id) ON DELETE CASCADE,
+  step_index INTEGER NOT NULL,
+  call_id TEXT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('tool_call', 'verify', 'fallback', 'approval', 'question')),
+  tool_name TEXT NOT NULL,
+  tool_source TEXT NOT NULL DEFAULT 'builtin' CHECK(tool_source IN ('builtin', 'skill', 'mcp', 'plugin')),
+  args_preview_json TEXT NOT NULL DEFAULT '{}',
+  result_summary TEXT NOT NULL DEFAULT '',
+  is_error INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+INSERT INTO generation_steps_v10 (
+  id, run_id, step_index, call_id, kind, tool_name, tool_source,
+  args_preview_json, result_summary, is_error, duration_ms, created_at
+)
+SELECT
+  id, run_id, step_index, call_id, kind, tool_name, tool_source,
+  args_preview_json, result_summary, is_error, duration_ms, created_at
+FROM generation_steps;
+
+DROP TABLE generation_steps;
+ALTER TABLE generation_steps_v10 RENAME TO generation_steps;
+
+CREATE INDEX IF NOT EXISTS idx_steps_run_order
+  ON generation_steps(run_id, step_index ASC, created_at ASC);
+`;
+
 function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
   const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: unknown }>;
   const cols = new Set<string>();
@@ -808,6 +939,21 @@ function runMigrations(db: DatabaseSync): void {
         `INSERT INTO schema_migrations (version, name, applied_at) VALUES (9, '009_m44_file_blobs_dedup', ?)`,
       ).run(Date.now());
     });
+  }
+
+  if (!applied.has(10)) {
+    // SQLite 仅在事务外允许切换 foreign_keys；重建 skills / mcp_servers / generation_steps 避免重建期间误触发外键检查
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      withTransaction(db, () => {
+        db.exec(MIGRATION_10_REBUILD_SQL);
+        db.prepare(
+          `INSERT INTO schema_migrations (version, name, applied_at) VALUES (10, '010_v090_personal_capabilities_and_question_steps', ?)`,
+        ).run(Date.now());
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
   }
 }
 

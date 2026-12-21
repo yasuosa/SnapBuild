@@ -398,7 +398,7 @@ export function getAdminPluginsHealth(db: DatabaseSync): AdminPluginHealthRespon
     updatedAt: rec.updatedAt,
   }));
 
-  const mcpRecords = listMcpServerRecords(db);
+  const mcpRecords = listMcpServerRecords(db, { scope: 'all' });
   const mcpServers: AdminMcpHealthItem[] = mcpRecords.map((s) => ({
     id: s.id,
     slug: s.slug,
@@ -410,6 +410,7 @@ export function getAdminPluginsHealth(db: DatabaseSync): AdminPluginHealthRespon
     lastError: s.lastError,
     toolCount: s.cachedTools.length,
     lastCheckedAt: s.lastCheckedAt,
+    ownerId: s.ownerId ?? null,
   }));
 
   return {

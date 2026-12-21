@@ -6,6 +6,7 @@ import type {
   AgentTaskItem,
   BackendStack,
   ContextCompactionStatus,
+  ContinueRunRequest,
   CustomTemplateItem,
   FrontendStack,
   GenerateSSEEvent,
@@ -14,8 +15,10 @@ import type {
   McpServerItem,
   Message,
   MessageAttachment,
+  PendingQuestionSnapshot,
   ProviderSettingsItem,
   PublicSiteConfigResponse,
+  QuestionAnswerItem,
   Session,
   SessionSummary,
   SharedArtifact,
@@ -53,6 +56,7 @@ import {
 } from './useStreamStore';
 import { toast } from './useToastStore';
 import {
+  buildQuestionAnswersPreview,
   collectEffectiveDraftPaths,
   confirmDiscardUnsavedDrafts,
   extractPlanFromMessageContent,
@@ -61,6 +65,7 @@ import {
   findPathPrefixConflict,
   formatApprovalDecisionSummary,
   formatApprovedPlanText,
+  formatPausedQuestionResumeMessage,
   getDefaultSidebarOpen,
   handleQuotaOrTrialError,
   hasUnsavedCodeDraftState,
@@ -200,9 +205,11 @@ export interface WorkspaceState {
   selectedSkillSlugs: string[];
   skillPinScope: SkillPinScope;
 
-  // M2.2: 人工审批、MCP 连接器与插件市场状态
+  // M2.2 + v0.9.0: 人工审批、Agent 反问澄清、MCP 连接器与插件市场状态
   pendingApproval: PendingApprovalState | null;
   submittingApprovalId: string | null;
+  pendingQuestion: PendingQuestionSnapshot | null;
+  submittingQuestion: boolean;
   mcpServers: McpServerItem[];
   mcpLoading: boolean;
   selectedMcpSlugs: string[];
@@ -296,6 +303,17 @@ export interface WorkspaceState {
     decision: SubmitApprovalRequest['decision'],
     reason?: string,
   ) => Promise<void>;
+  submitQuestionAnswer: (
+    action: 'submit' | 'skip',
+    answers?: QuestionAnswerItem[],
+    freeformReply?: string,
+  ) => Promise<void>;
+  resumePausedQuestion: (
+    runId: string,
+    action: 'submit' | 'skip',
+    answers?: QuestionAnswerItem[],
+    userHint?: string,
+  ) => Promise<void>;
   setSkills: (skills: SkillItem[]) => void;
   setAgentMode: (mode: AgentMode) => void;
   setSkillsModalOpen: (open: boolean) => void;
@@ -366,7 +384,15 @@ export interface WorkspaceState {
   confirmRestoreVersion: (versionId: string) => Promise<void>;
 
   sendPrompt: (prompt: string, options?: SendPromptOptions) => Promise<void>;
-  continueFromRun: (runId: string, userHint?: string) => Promise<void>;
+  continueFromRun: (
+    runId: string,
+    userHint?: string,
+    options?: {
+      questionAction?: 'submit' | 'skip';
+      questionAnswers?: QuestionAnswerItem[];
+      optimisticUserText?: string;
+    },
+  ) => Promise<void>;
   pauseAndSaveContinuation: () => Promise<void>;
   stopGeneration: (silent?: boolean, options?: { cancelServer?: boolean }) => void;
   saveManualEdit: (
@@ -452,6 +478,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   pendingApproval: null,
   submittingApprovalId: null,
+  pendingQuestion: null,
+  submittingQuestion: false,
   mcpServers: [],
   mcpLoading: false,
   selectedMcpSlugs: [],
@@ -581,6 +609,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       lastRunIsByok: false,
       pendingApproval: null,
       submittingApprovalId: null,
+      pendingQuestion: null,
+      submittingQuestion: false,
       sessionShares: [],
       sessionSharesLoading: false,
       sharePopoverOpen: false,
@@ -626,6 +656,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         activeRunId: null,
         pendingApproval: null,
         submittingApprovalId: null,
+        pendingQuestion: null,
+        submittingQuestion: false,
         reasoningByMessage: nextReasoningByMessage,
         messages: streamingMessageId
           ? state.messages
@@ -892,6 +924,119 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             : state.pendingApproval,
       }));
     }
+  },
+
+  submitQuestionAnswer: async (action, answers, freeformReply) => {
+    const target = get().pendingQuestion;
+    if (!target) return;
+    if (get().submittingQuestion) return;
+
+    const trimmedReply = freeformReply?.trim() || undefined;
+    const sanitizedAnswers =
+      action === 'submit' && answers && answers.length > 0 ? answers : undefined;
+
+    set({ submittingQuestion: true });
+    try {
+      await api.submitQuestionAnswer(target.runId, target.questionId, {
+        action,
+        ...(sanitizedAnswers ? { answers: sanitizedAnswers } : {}),
+        ...(trimmedReply ? { freeformReply: trimmedReply } : {}),
+      });
+
+      const questionCallKey = `question:${target.questionId}`;
+      const preview = buildQuestionAnswersPreview(
+        target.questions,
+        action,
+        sanitizedAnswers,
+        trimmedReply,
+      );
+      const nextStatus = action === 'skip' ? 'skipped' : 'answered';
+
+      useStreamStore.setState((stream) => {
+        const steps = stream.liveTraceSteps.map((step) => {
+          if (
+            step.kind === 'question' &&
+            (step.argsPreview?.questionId === target.questionId ||
+              step.id === `live-question-${target.questionId}` ||
+              step.callId === questionCallKey ||
+              (target.callId && step.callId === target.callId)) &&
+            (!step.argsPreview?.questionStatus || step.argsPreview.questionStatus === 'pending')
+          ) {
+            return {
+              ...step,
+              argsPreview: {
+                ...step.argsPreview,
+                questionId: target.questionId,
+                questionStatus: nextStatus,
+                status: nextStatus,
+                ...(preview.formattedAnswers.length > 0
+                  ? { answers: preview.formattedAnswers }
+                  : {}),
+                ...(trimmedReply ? { freeformReply: trimmedReply } : {}),
+              },
+              resultSummary: preview.summary,
+              isError: false,
+              durationMs: Math.max(0, Date.now() - step.createdAt),
+            };
+          }
+          return step;
+        });
+
+        const nextRunning = { ...stream.liveRunningCallIds };
+        delete nextRunning[questionCallKey];
+        if (target.callId) {
+          delete nextRunning[target.callId];
+        }
+        return {
+          liveTraceSteps: steps,
+          liveRunningCallIds: nextRunning,
+        };
+      });
+
+      set((state) => {
+        const stillSame = state.pendingQuestion?.questionId === target.questionId;
+        return {
+          pendingQuestion: stillSame ? null : state.pendingQuestion,
+          submittingQuestion: false,
+        };
+      });
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) {
+        set({ submittingQuestion: false });
+        return;
+      }
+      const status = err instanceof ApiClientError ? err.status : 0;
+      const msg = err instanceof Error ? err.message : '提交回答失败';
+      toast.error('提交回答失败', msg);
+      set((state) => ({
+        submittingQuestion: false,
+        // 提问已超时、已处理或不存在时自动清理挂起卡片
+        pendingQuestion:
+          (status === 404 || status === 409 || status === 410) &&
+          state.pendingQuestion?.questionId === target.questionId
+            ? null
+            : state.pendingQuestion,
+      }));
+    }
+  },
+
+  resumePausedQuestion: async (runId, action, answers, userHint) => {
+    const sourceRun = Object.values(get().runsByMessageId).find((r) => r.id === runId);
+    const pausedQuestion =
+      get().runOutcomeByRunId[runId]?.checkpointSummary?.pausedQuestion ??
+      sourceRun?.checkpointSummary?.pausedQuestion ??
+      null;
+    const optimisticUserText = formatPausedQuestionResumeMessage(
+      pausedQuestion?.questions,
+      action,
+      answers,
+      userHint,
+    );
+    await get().continueFromRun(runId, userHint, {
+      questionAction: action,
+      ...(answers && answers.length > 0 ? { questionAnswers: answers } : {}),
+      optimisticUserText,
+    });
   },
 
   setAgentMode: (mode) => {
@@ -1207,6 +1352,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
+      pendingQuestion: null,
+      submittingQuestion: false,
       sessionShares: [],
       sharePopoverOpen: false,
       draftAttachments: [],
@@ -1257,6 +1404,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
+      pendingQuestion: null,
+      submittingQuestion: false,
     });
 
     try {
@@ -1390,8 +1539,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         isGenerating: true,
         abortController,
         activeRunId: snapshot.runId,
-        pendingApproval: null,
+        pendingApproval: snapshot.pendingApproval ?? null,
         submittingApprovalId: null,
+        pendingQuestion: snapshot.pendingQuestion ?? null,
+        submittingQuestion: false,
       };
     });
 
@@ -1436,6 +1587,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
+          pendingQuestion: null,
+          submittingQuestion: false,
           reasoningByMessage: flushStreamReasoning(state.reasoningByMessage, finalMsgId, streamSnap),
           completedTasksByRunId: flushStreamTasks(
             state.completedTasksByRunId,
@@ -1488,6 +1641,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
+          pendingQuestion: null,
+          submittingQuestion: false,
           reasoningByMessage: hadExistingMsg
             ? flushStreamReasoning(state.reasoningByMessage, finalMsgId, streamSnap)
             : state.reasoningByMessage,
@@ -1517,6 +1672,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         activeRunId: null,
         pendingApproval: null,
         submittingApprovalId: null,
+        pendingQuestion: null,
+        submittingQuestion: false,
         reasoningByMessage: flushStreamReasoning(state.reasoningByMessage, finalMsgId, streamSnap),
         completedTasksByRunId: flushStreamTasks(
           state.completedTasksByRunId,
@@ -1618,6 +1775,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         runOutcomeByRunId: {},
         pendingApproval: null,
         submittingApprovalId: null,
+        pendingQuestion: null,
+        submittingQuestion: false,
         sessionShares: [],
         sharePopoverOpen: false,
         inspectMode: false,
@@ -1956,6 +2115,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
+      pendingQuestion: null,
+      submittingQuestion: false,
       selectedSkillSlugs: shouldClearTurnSkills ? [] : state.selectedSkillSlugs,
       ...(consumedStoreAnchors.length > 0
         ? { inspectAnchors: [], hoveredInspectAnchor: null, inspectMode: false }
@@ -2062,6 +2223,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             runsByMessageId: finalizedRun
               ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
               : state.runsByMessageId,
@@ -2136,6 +2299,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               activeRunId: null,
               pendingApproval: null,
               submittingApprovalId: null,
+              pendingQuestion: null,
+              submittingQuestion: false,
               reasoningByMessage: flushStreamReasoning(
                 state.reasoningByMessage,
                 finalMsgId,
@@ -2212,6 +2377,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             reasoningByMessage: receivedRunStarted
               ? flushStreamReasoning(state.reasoningByMessage, finalMsgId, streamSnap)
               : state.reasoningByMessage,
@@ -2297,6 +2464,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
+          pendingQuestion: null,
+          submittingQuestion: false,
           reasoningByMessage: flushStreamReasoning(
             state.reasoningByMessage,
             finalMsgId,
@@ -2334,7 +2503,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  continueFromRun: async (runId: string, userHint?: string) => {
+  continueFromRun: async (runId: string, userHint?: string, options?) => {
     const current = get().currentSession;
     if (!current || get().isGenerating || !runId) return;
 
@@ -2350,9 +2519,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
 
     const trimmedHint = userHint?.trim() || undefined;
-    const optimisticUserText = trimmedHint || '继续完成剩余任务';
+    const optimisticUserText =
+      options?.optimisticUserText?.trim() || trimmedHint || '继续完成剩余任务';
 
     const sourceRun = Object.values(get().runsByMessageId).find((r) => r.id === runId);
+    const resumeMode: AgentMode = sourceRun?.mode === 'plan' ? 'plan' : 'agent';
     const baseVersionId =
       sourceRun?.resultVersionId ?? get().activeVersionId ?? get().viewingVersionId ?? null;
 
@@ -2401,7 +2572,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       streamingBaseFiles: baseFilesSnapshot,
       streamingBaseVersionId: baseVersionId,
       liveActiveSkills: sourceRun?.activeSkills ? [...sourceRun.activeSkills] : [],
-      liveRunMode: 'agent',
+      liveRunMode: resumeMode,
     });
 
     set((state) => ({
@@ -2411,11 +2582,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeRunId: null,
       pendingApproval: null,
       submittingApprovalId: null,
+      pendingQuestion: null,
+      submittingQuestion: false,
     }));
 
     const runMeta: RunStreamMeta = {
       runId: `run-local-${now}`,
-      mode: 'agent',
+      mode: resumeMode,
       providerId: get().activeProviderId || sourceRun?.providerId || 'demo',
       modelName: sourceRun?.modelName || '',
       activeSkills: sourceRun?.activeSkills ? [...sourceRun.activeSkills] : [],
@@ -2441,11 +2614,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       syncSessionTitleOnStart: false,
     });
 
+    const continueBody: ContinueRunRequest = {
+      ...(trimmedHint ? { userHint: trimmedHint } : {}),
+      ...(options?.questionAction ? { questionAction: options.questionAction } : {}),
+      ...(options?.questionAnswers && options.questionAnswers.length > 0
+        ? { questionAnswers: options.questionAnswers }
+        : {}),
+    };
+
     try {
       await streamContinueRun(
         current.id,
         runId,
-        trimmedHint ? { userHint: trimmedHint } : {},
+        continueBody,
         processor.handleEvent,
         abortController.signal,
       );
@@ -2483,6 +2664,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             runsByMessageId: finalizedRun
               ? { ...state.runsByMessageId, [finalMsgId]: finalizedRun }
               : state.runsByMessageId,
@@ -2554,6 +2737,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               activeRunId: null,
               pendingApproval: null,
               submittingApprovalId: null,
+              pendingQuestion: null,
+              submittingQuestion: false,
               reasoningByMessage: flushStreamReasoning(
                 state.reasoningByMessage,
                 finalMsgId,
@@ -2610,6 +2795,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             activeRunId: null,
             pendingApproval: null,
             submittingApprovalId: null,
+            pendingQuestion: null,
+            submittingQuestion: false,
             reasoningByMessage: receivedRunStarted
               ? flushStreamReasoning(state.reasoningByMessage, finalMsgId, streamSnap)
               : state.reasoningByMessage,
@@ -2655,6 +2842,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           activeRunId: null,
           pendingApproval: null,
           submittingApprovalId: null,
+          pendingQuestion: null,
+          submittingQuestion: false,
           reasoningByMessage: flushStreamReasoning(
             state.reasoningByMessage,
             finalMsgId,
@@ -2787,6 +2976,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         activeRunId: null,
         pendingApproval: null,
         submittingApprovalId: null,
+        pendingQuestion: null,
+        submittingQuestion: false,
         reasoningByMessage: flushStreamReasoning(
           state.reasoningByMessage,
           streamingMessageId,

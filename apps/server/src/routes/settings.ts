@@ -9,7 +9,11 @@ import type {
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
 import { providerRegistry } from '../llm/registry.js';
-import { isAdminRequest, requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
+import {
+  isAdminRequest,
+  recordAdminConfigAudit,
+  requireAdminRoleMiddleware,
+} from '../security/adminRoleGuard.js';
 import { getEffectiveOwnerId, requireAuthenticatedUser } from '../security/userAuth.js';
 import {
   deleteUserByokProvider,
@@ -122,6 +126,16 @@ export function createSettingsRoutes(): Hono {
     const input = updateProviderSchema.parse(raw);
 
     const updated = providerRegistry.updateProviderConfig(providerId, input);
+    const updatedSecretKeys = Object.entries(input.secrets ?? {})
+      .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
+      .map(([key]) => key);
+    recordAdminConfigAudit(c, 'admin.provider.update', 'provider', providerId, {
+      setActive: Boolean(input.setActive),
+      updatedConfigKeys: Object.keys(input.config ?? {}),
+      updatedSecretKeys,
+      clearedSecretKeys: input.clearSecrets ?? [],
+      activeProviderId: updated.activeProviderId,
+    });
     const body: UpdateProviderConfigResponse = updated;
     return c.json(body);
   });

@@ -2,13 +2,16 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Globe,
   Loader2,
   Plug,
   Plus,
   RefreshCw,
   Shield,
+  ShieldAlert,
   Terminal,
   Trash2,
+  User,
   Wrench,
   X,
 } from 'lucide-react';
@@ -18,7 +21,7 @@ import type {
   McpTestResponse,
   McpTransportType,
 } from '@snapbuild/shared';
-import { api } from '../../lib/api';
+import { api, ApiClientError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
 
@@ -27,6 +30,12 @@ interface McpServerDrawerProps {
   server: McpServerItem | null;
   onClose: () => void;
   onSaved: (server: McpServerItem) => void;
+  /** 是否允许新建或使用本地 STDIO 子进程传输（默认 true） */
+  allowStdio?: boolean;
+  /** 作用域：后台全站公共 global 或工作台个人私有 personal */
+  scope?: 'global' | 'personal';
+  /** 捕获 401 未认证时的回调 */
+  onUnauthorized?: () => void;
 }
 
 interface KvRow {
@@ -76,7 +85,15 @@ function rowsToRecord(rows: KvRow[]): Record<string, string> {
   return out;
 }
 
-export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDrawerProps) {
+export function McpServerDrawer({
+  open,
+  server,
+  onClose,
+  onSaved,
+  allowStdio = true,
+  scope,
+  onUnauthorized,
+}: McpServerDrawerProps) {
   const isEdit = Boolean(server);
 
   const [slug, setSlug] = useState('');
@@ -131,6 +148,13 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
   }, [open, server]);
 
   useEffect(() => {
+    if (!open || isEdit) return;
+    if (!allowStdio && transport === 'stdio') {
+      setTransport('streamable-http');
+    }
+  }, [open, isEdit, allowStdio, transport]);
+
+  useEffect(() => {
     if (!open) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) {
@@ -145,6 +169,10 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
   if (!open) return null;
 
   const isRemote = transport === 'streamable-http' || transport === 'sse';
+  const visibleTransportOptions = allowStdio
+    ? TRANSPORT_OPTIONS
+    : TRANSPORT_OPTIONS.filter((opt) => opt.id !== 'stdio' || (isEdit && server?.transport === 'stdio'));
+  const editingBlockedStdio = isEdit && transport === 'stdio' && !allowStdio;
 
   const addKvRow = (setter: React.Dispatch<React.SetStateAction<KvRow[]>>) => {
     setter((prev) => [...prev, { id: `kv-${Date.now()}-${Math.random()}`, key: '', value: '' }]);
@@ -182,6 +210,10 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
     }
     if (isRemote && !endpointUrl.trim()) {
       toast.warning('请填写远程 MCP 服务的 Endpoint URL');
+      return;
+    }
+    if (!isRemote && !allowStdio) {
+      toast.warning('当前环境已禁用本地 STDIO MCP，请使用公网 HTTPS/HTTP 或 SSE 远程端点');
       return;
     }
     if (!isRemote && !command.trim()) {
@@ -228,12 +260,17 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
           ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
           approvalPolicy,
           enabled,
+          ...(scope ? { scope } : {}),
         });
         onSaved(res.server);
         toast.success(`已接入 MCP 服务「${res.server.name}」`);
         onClose();
       }
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
       const msg = err instanceof Error ? err.message : '保存 MCP 配置失败';
       toast.error('保存 MCP 失败', msg);
     } finally {
@@ -263,6 +300,10 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
         toast.error('连接测试失败', res.message);
       }
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
       const msg = err instanceof Error ? err.message : '连接测试请求失败';
       setTestResult({ ok: false, message: msg, latencyMs: 0, tools: [] });
       toast.error('测试连接失败', msg);
@@ -281,19 +322,45 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
       }}
     >
       <div
-        className="flex h-full w-full max-w-xl flex-col border-l border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-dvh w-full max-w-xl flex-col border-l border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <Plug className="h-4 w-4 text-[var(--accent-focus)]" />
-            <div>
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {isEdit ? `配置 MCP 服务 · ${liveServer?.name}` : '接入新的 MCP 连接器'}
-              </h2>
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 sm:px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Plug className="h-4 w-4 shrink-0 text-[var(--accent-focus)]" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+                  {isEdit ? `配置 MCP 服务 · ${liveServer?.name}` : '接入新的 MCP 连接器'}
+                </h2>
+                {scope && (
+                  <span
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                      scope === 'personal'
+                        ? 'border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                        : 'border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]',
+                    )}
+                  >
+                    {scope === 'personal' ? (
+                      <>
+                        <User className="h-2.5 w-2.5" />
+                        <span>个人私有</span>
+                      </>
+                    ) : (
+                      <>
+                        <Globe className="h-2.5 w-2.5" />
+                        <span>全站公共</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               <p className="text-[11.5px] text-[var(--text-muted)]">
-                支持 Streamable HTTP、SSE 与受控本地 STDIO 传输，敏感请求头使用本地密钥加密落库
+                {allowStdio
+                  ? '支持 Streamable HTTP、SSE 与受控本地 STDIO 传输，敏感请求头使用本地密钥加密落库'
+                  : '仅支持公网 HTTPS/HTTP 远程 Streamable HTTP 与 SSE 传输，敏感请求头加密落库'}
               </p>
             </div>
           </div>
@@ -353,8 +420,13 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
           {/* 传输方式选择 */}
           <div className="space-y-1.5">
             <label className="text-[12px] font-medium text-[var(--text-primary)]">传输方式</label>
-            <div className="grid grid-cols-3 gap-2">
-              {TRANSPORT_OPTIONS.map((opt) => {
+            <div
+              className={cn(
+                'grid gap-2',
+                visibleTransportOptions.length === 2 ? 'grid-cols-2' : 'grid-cols-1 sm:grid-cols-3',
+              )}
+            >
+              {visibleTransportOptions.map((opt) => {
                 const active = transport === opt.id;
                 return (
                   <button
@@ -379,6 +451,17 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
                 );
               })}
             </div>
+
+            {!allowStdio && (
+              <div className="flex items-start gap-2 rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/70 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--status-warning)]">
+                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {editingBlockedStdio
+                    ? '当前站点运维策略已关闭本地 STDIO MCP，该历史 STDIO 服务已被禁止启动或重新启用。'
+                    : '安全策略提示：仅允许连接公网 HTTPS/HTTP 远程 MCP 端点，本机回环地址（127.0.0.1 / localhost）及内网私有网段将由 SSRF 防护自动拦截，本地 STDIO 传输不可用。'}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* 远程端点或 STDIO 配置 */}
@@ -425,7 +508,7 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
                           value={row.key}
                           onChange={(e) => updateKvRow(setHeaderRows, row.id, 'key', e.target.value)}
                           placeholder="Header-Name"
-                          className="h-8 w-40 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                          className="h-8 w-28 sm:w-40 shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
                         />
                         <input
                           type="text"
@@ -541,7 +624,7 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
                       value={row.key}
                       onChange={(e) => updateKvRow(setSecretRows, row.id, 'key', e.target.value)}
                       placeholder={isRemote ? 'Authorization' : 'API_TOKEN'}
-                      className="h-8 w-40 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
+                      className="h-8 w-28 sm:w-40 shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-focus)]"
                     />
                     <input
                       type="password"
@@ -714,7 +797,7 @@ export function McpServerDrawer({ open, server, onClose, onSaved }: McpServerDra
         </div>
 
         {/* 底部操作栏 */}
-        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 sm:px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]">
           <button
             type="button"
             disabled={saving}

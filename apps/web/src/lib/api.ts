@@ -70,6 +70,8 @@ import type {
   StacksResponse,
   SubmitApprovalRequest,
   SubmitApprovalResponse,
+  SubmitQuestionAnswerRequest,
+  SubmitQuestionAnswerResponse,
   TestProviderResponse,
   ToggleShareLikeResponse,
   UpdateInstalledPluginRequest,
@@ -118,12 +120,20 @@ async function parseErrorResponse(res: Response): Promise<ApiClientError> {
   }
 }
 
+function buildAdminConsoleHeader(): Record<string, string> {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+    return { 'X-SnapBuild-Admin-Console': '1' };
+  }
+  return {};
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...buildAdminConsoleHeader(),
       ...(init?.headers ?? {}),
     },
   });
@@ -326,9 +336,25 @@ export const api = {
     );
   },
 
+  // Agent 反问澄清回复（支持单选 / 多选 / 自定义文本 / 跳过）
+  submitQuestionAnswer(
+    runId: string,
+    questionId: string,
+    body: SubmitQuestionAnswerRequest,
+  ): Promise<SubmitQuestionAnswerResponse> {
+    return requestJson<SubmitQuestionAnswerResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/questions/${encodeURIComponent(questionId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
   // Skill 技能库管理
-  listSkills(): Promise<SkillListResponse> {
-    return requestJson<SkillListResponse>('/api/skills');
+  listSkills(scope?: 'workspace' | 'global' | 'all'): Promise<SkillListResponse> {
+    const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+    return requestJson<SkillListResponse>(`/api/skills${qs}`);
   },
 
   createSkill(body: CreateSkillRequest): Promise<SkillDetailResponse> {
@@ -358,13 +384,21 @@ export const api = {
   },
 
   // Skill Bundle 2.0：.zip 技能包导入与附属脚本/参考文档读写
-  async importSkillZip(file: File): Promise<ImportSkillZipResponse> {
+  async importSkillZip(
+    file: File,
+    scope?: 'global' | 'personal',
+  ): Promise<ImportSkillZipResponse> {
     const formData = new FormData();
     formData.append('file', file);
+    if (scope) {
+      formData.append('scope', scope);
+    }
+    const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
     // 上传 FormData 时不手动设置 Content-Type，交由浏览器自动注入 multipart boundary
-    const res = await fetch('/api/skills/import-zip', {
+    const res = await fetch(`/api/skills/import-zip${qs}`, {
       method: 'POST',
       credentials: 'same-origin',
+      headers: buildAdminConsoleHeader(),
       body: formData,
     });
     if (!res.ok) {
@@ -411,8 +445,9 @@ export const api = {
   },
 
   // MCP 连接器管理
-  listMcpServers(): Promise<McpServerListResponse> {
-    return requestJson<McpServerListResponse>('/api/mcp/servers');
+  listMcpServers(scope?: 'workspace' | 'global' | 'all'): Promise<McpServerListResponse> {
+    const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+    return requestJson<McpServerListResponse>(`/api/mcp/servers${qs}`);
   },
 
   createMcpServer(body: CreateMcpServerRequest): Promise<McpServerDetailResponse> {
@@ -975,6 +1010,8 @@ const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'tool_result',
   'approval_required',
   'approval_resolved',
+  'question_required',
+  'question_resolved',
   'verify_result',
   'step_end',
   'file_start',
@@ -1158,6 +1195,8 @@ function createSSETracker(
           evt.event === 'tool_result' ||
           evt.event === 'approval_required' ||
           evt.event === 'approval_resolved' ||
+          evt.event === 'question_required' ||
+          evt.event === 'question_resolved' ||
           evt.event === 'verify_result' ||
           evt.event === 'step_end' ||
           evt.event === 'plan_ready' ||

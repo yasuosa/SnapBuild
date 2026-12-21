@@ -32,33 +32,171 @@ import {
   mapCustomTemplateRow,
 } from './shared.js';
 
+// ========================= Multi-tenant Ownership Helpers =========================
+
+export type CapabilityListScope = 'workspace' | 'global' | 'all';
+
+export interface CapabilityListOptions {
+  ownerId?: string | null;
+  scope?: CapabilityListScope;
+}
+
+/**
+ * 统一归一化个人能力归属用户 ID：
+ * - null / undefined / 空串 / anon_*（匿名游客）统一归为 null（仅可访问全站公共能力）；
+ * - 兼容传入 usr_<userId> 或裸 <userId>，落库与匹配统一使用裸 <userId>。
+ */
+export function normalizePersonalOwnerId(ownerId?: string | null): string | null {
+  if (typeof ownerId !== 'string') {
+    return null;
+  }
+  const trimmed = ownerId.trim();
+  if (!trimmed || trimmed.startsWith('anon_')) {
+    return null;
+  }
+  if (trimmed.startsWith('usr_')) {
+    const bare = trimmed.slice(4).trim();
+    return bare || null;
+  }
+  return trimmed;
+}
+
+function attachSkillOwnership(row: Row): SkillRecord {
+  const base = mapSkillRecordRow(row);
+  const ownerId = row.owner_id == null ? null : String(row.owner_id);
+  return {
+    ...base,
+    ownerId,
+    scope: ownerId ? 'personal' : 'global',
+  };
+}
+
+function attachMcpOwnership(row: Row): McpServerRecord {
+  const base = mapMcpServerRecordRow(row);
+  const ownerId = row.owner_id == null ? null : String(row.owner_id);
+  return {
+    ...base,
+    ownerId,
+    scope: ownerId ? 'personal' : 'global',
+  };
+}
+
 // ========================= Skills =========================
 
-export function listSkills(db: DatabaseSync): SkillItem[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM skills
-       ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC, slug ASC`,
-    )
-    .all() as Row[];
-  return rows.map((row) => toSkillItem(mapSkillRecordRow(row)));
+export function listSkillRecords(
+  db: DatabaseSync,
+  options?: CapabilityListOptions,
+): SkillRecord[] {
+  const ownerId = normalizePersonalOwnerId(options?.ownerId);
+  const scope: CapabilityListScope = options?.scope ?? (ownerId ? 'workspace' : 'global');
+
+  let rows: Row[];
+  if (scope === 'all') {
+    rows = db
+      .prepare(
+        `SELECT * FROM skills
+         ORDER BY CASE WHEN owner_id IS NULL THEN 0 ELSE 1 END,
+                  CASE WHEN source = 'builtin' THEN 0 ELSE 1 END,
+                  created_at ASC, slug ASC`,
+      )
+      .all() as Row[];
+  } else if (scope === 'workspace' && ownerId) {
+    rows = db
+      .prepare(
+        `SELECT * FROM skills
+         WHERE owner_id IS NULL OR owner_id = ?
+         ORDER BY CASE WHEN owner_id IS NULL THEN 0 ELSE 1 END,
+                  CASE WHEN source = 'builtin' THEN 0 ELSE 1 END,
+                  created_at ASC, slug ASC`,
+      )
+      .all(ownerId) as Row[];
+  } else {
+    rows = db
+      .prepare(
+        `SELECT * FROM skills
+         WHERE owner_id IS NULL
+         ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END,
+                  created_at ASC, slug ASC`,
+      )
+      .all() as Row[];
+  }
+  return rows.map(attachSkillOwnership);
+}
+
+export function listSkills(
+  db: DatabaseSync,
+  options?: CapabilityListOptions,
+): SkillItem[] {
+  return listSkillRecords(db, options).map(toSkillItem);
 }
 
 export function getSkillRecordById(db: DatabaseSync, id: string): SkillRecord | null {
   const row = db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Row | undefined;
-  return row ? mapSkillRecordRow(row) : null;
+  return row ? attachSkillOwnership(row) : null;
 }
 
-export function getSkillRecordBySlug(db: DatabaseSync, slug: string): SkillRecord | null {
-  const row = db.prepare('SELECT * FROM skills WHERE slug = ?').get(slug) as Row | undefined;
-  return row ? mapSkillRecordRow(row) : null;
+export function getSkillRecordBySlug(
+  db: DatabaseSync,
+  slug: string,
+  ownerId?: string | null,
+): SkillRecord | null {
+  const normOwner = normalizePersonalOwnerId(ownerId);
+  const row = normOwner
+    ? (db
+        .prepare('SELECT * FROM skills WHERE owner_id = ? AND slug = ?')
+        .get(normOwner, slug) as Row | undefined)
+    : (db
+        .prepare('SELECT * FROM skills WHERE owner_id IS NULL AND slug = ?')
+        .get(slug) as Row | undefined);
+  return row ? attachSkillOwnership(row) : null;
+}
+
+/**
+ * 运行时按 slug 解析可见技能：优先匹配用户个人项，再回退全站公共项（游客仅可见公共项）。
+ */
+export function resolveSkillRecordBySlug(
+  db: DatabaseSync,
+  slug: string,
+  ownerId?: string | null,
+  onlyEnabled = false,
+): SkillRecord | null {
+  const normOwner = normalizePersonalOwnerId(ownerId);
+  const enabledClause = onlyEnabled ? ' AND enabled = 1' : '';
+  const row = normOwner
+    ? (db
+        .prepare(
+          `SELECT * FROM skills
+           WHERE slug = ? AND (owner_id = ? OR owner_id IS NULL)${enabledClause}
+           ORDER BY enabled DESC, CASE WHEN owner_id = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+        .get(slug, normOwner, normOwner) as Row | undefined)
+    : (db
+        .prepare(
+          `SELECT * FROM skills
+           WHERE slug = ? AND owner_id IS NULL${enabledClause}
+           LIMIT 1`,
+        )
+        .get(slug) as Row | undefined);
+  return row ? attachSkillOwnership(row) : null;
+}
+
+export function countPersonalSkillsByOwner(db: DatabaseSync, ownerId: string): number {
+  const normOwner = normalizePersonalOwnerId(ownerId);
+  if (!normOwner) {
+    return 0;
+  }
+  const row = db
+    .prepare('SELECT COUNT(*) AS c FROM skills WHERE owner_id = ?')
+    .get(normOwner) as Row | undefined;
+  return Number(row?.c ?? 0);
 }
 
 export function listSkillRecordsByPluginId(db: DatabaseSync, pluginId: string): SkillRecord[] {
   const rows = db
     .prepare('SELECT * FROM skills WHERE plugin_id = ? ORDER BY slug ASC')
     .all(pluginId) as Row[];
-  return rows.map(mapSkillRecordRow);
+  return rows.map(attachSkillOwnership);
 }
 
 export function getSkillById(db: DatabaseSync, id: string): SkillItem | null {
@@ -66,14 +204,20 @@ export function getSkillById(db: DatabaseSync, id: string): SkillItem | null {
   return record ? toSkillItem(record) : null;
 }
 
-export function getSkillBySlug(db: DatabaseSync, slug: string): SkillItem | null {
-  const record = getSkillRecordBySlug(db, slug);
+export function getSkillBySlug(
+  db: DatabaseSync,
+  slug: string,
+  ownerId?: string | null,
+): SkillItem | null {
+  const record = getSkillRecordBySlug(db, slug, ownerId);
   return record ? toSkillItem(record) : null;
 }
 
 export function createCustomSkill(
   db: DatabaseSync,
   input: {
+    id?: string;
+    ownerId?: string | null;
     slug: string;
     name: string;
     description: string;
@@ -88,19 +232,21 @@ export function createCustomSkill(
     pluginId?: string | null;
   },
 ): SkillItem {
-  const id = crypto.randomUUID();
+  const id = input.id?.trim() || crypto.randomUUID();
+  const ownerId = normalizePersonalOwnerId(input.ownerId);
   const now = Date.now();
   const files = input.files ?? [];
   const hasScripts = input.hasScripts ?? files.some((f) => f.kind === 'script');
   db.prepare(
     `INSERT INTO skills (
-      id, slug, name, description, trigger_hint, content_md,
+      id, owner_id, slug, name, description, trigger_hint, content_md,
       stacks_json, tags_json, source, enabled,
       files_json, has_scripts, storage_dir, plugin_id,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
+    ownerId,
     input.slug,
     input.name,
     input.description,
@@ -221,7 +367,7 @@ export function upsertBuiltinSkill(
     storageDir?: string | null;
   },
 ): { synced: boolean; skill: SkillItem } {
-  const existing = getSkillRecordBySlug(db, input.slug);
+  const existing = getSkillRecordBySlug(db, input.slug, null);
   const now = Date.now();
   const files = input.files ?? [];
   const hasScripts = input.hasScripts ?? files.some((f) => f.kind === 'script');
@@ -256,11 +402,11 @@ export function upsertBuiltinSkill(
   const id = crypto.randomUUID();
   db.prepare(
     `INSERT INTO skills (
-      id, slug, name, description, trigger_hint, content_md,
+      id, owner_id, slug, name, description, trigger_hint, content_md,
       stacks_json, tags_json, source, enabled,
       files_json, has_scripts, storage_dir, plugin_id,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'builtin', ?, ?, ?, ?, NULL, ?, ?)`,
+    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'builtin', ?, ?, ?, ?, NULL, ?, ?)`,
   ).run(
     id,
     input.slug,
@@ -333,25 +479,80 @@ export function upsertProviderConfigAtomic(
 
 // ========================= MCP Servers =========================
 
-export function listMcpServerRecords(db: DatabaseSync): McpServerRecord[] {
-  const rows = db
-    .prepare('SELECT * FROM mcp_servers ORDER BY created_at ASC, slug ASC')
-    .all() as Row[];
-  return rows.map(mapMcpServerRecordRow);
+export function listMcpServerRecords(
+  db: DatabaseSync,
+  options?: CapabilityListOptions,
+): McpServerRecord[] {
+  const ownerId = normalizePersonalOwnerId(options?.ownerId);
+  const scope: CapabilityListScope = options?.scope ?? (ownerId ? 'workspace' : 'global');
+
+  let rows: Row[];
+  if (scope === 'all') {
+    rows = db
+      .prepare(
+        `SELECT * FROM mcp_servers
+         ORDER BY CASE WHEN owner_id IS NULL THEN 0 ELSE 1 END,
+                  created_at ASC, slug ASC`,
+      )
+      .all() as Row[];
+  } else if (scope === 'workspace' && ownerId) {
+    rows = db
+      .prepare(
+        `SELECT * FROM mcp_servers
+         WHERE owner_id IS NULL OR owner_id = ?
+         ORDER BY CASE WHEN owner_id IS NULL THEN 0 ELSE 1 END,
+                  created_at ASC, slug ASC`,
+      )
+      .all(ownerId) as Row[];
+  } else {
+    rows = db
+      .prepare(
+        `SELECT * FROM mcp_servers
+         WHERE owner_id IS NULL
+         ORDER BY created_at ASC, slug ASC`,
+      )
+      .all() as Row[];
+  }
+  return rows.map(attachMcpOwnership);
 }
 
-export function listMcpServers(db: DatabaseSync): McpServerItem[] {
-  return listMcpServerRecords(db).map(toMcpServerItem);
+export function listMcpServers(
+  db: DatabaseSync,
+  options?: CapabilityListOptions,
+): McpServerItem[] {
+  return listMcpServerRecords(db, options).map(toMcpServerItem);
 }
 
 export function getMcpServerRecordById(db: DatabaseSync, id: string): McpServerRecord | null {
   const row = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id) as Row | undefined;
-  return row ? mapMcpServerRecordRow(row) : null;
+  return row ? attachMcpOwnership(row) : null;
 }
 
-export function getMcpServerRecordBySlug(db: DatabaseSync, slug: string): McpServerRecord | null {
-  const row = db.prepare('SELECT * FROM mcp_servers WHERE slug = ?').get(slug) as Row | undefined;
-  return row ? mapMcpServerRecordRow(row) : null;
+export function getMcpServerRecordBySlug(
+  db: DatabaseSync,
+  slug: string,
+  ownerId?: string | null,
+): McpServerRecord | null {
+  const normOwner = normalizePersonalOwnerId(ownerId);
+  const row = normOwner
+    ? (db
+        .prepare('SELECT * FROM mcp_servers WHERE owner_id = ? AND slug = ?')
+        .get(normOwner, slug) as Row | undefined)
+    : (db
+        .prepare('SELECT * FROM mcp_servers WHERE owner_id IS NULL AND slug = ?')
+        .get(slug) as Row | undefined);
+  return row ? attachMcpOwnership(row) : null;
+}
+
+export function countPersonalMcpServersByOwner(db: DatabaseSync, ownerId: string): number {
+  const normOwner = normalizePersonalOwnerId(ownerId);
+  if (!normOwner) {
+    return 0;
+  }
+  const row = db
+    .prepare('SELECT COUNT(*) AS c FROM mcp_servers WHERE owner_id = ?')
+    .get(normOwner) as Row | undefined;
+  return Number(row?.c ?? 0);
 }
 
 export function listMcpServerRecordsByPluginId(
@@ -361,12 +562,13 @@ export function listMcpServerRecordsByPluginId(
   const rows = db
     .prepare('SELECT * FROM mcp_servers WHERE plugin_id = ? ORDER BY slug ASC')
     .all(pluginId) as Row[];
-  return rows.map(mapMcpServerRecordRow);
+  return rows.map(attachMcpOwnership);
 }
 
 export function createMcpServerRecord(
   db: DatabaseSync,
   input: {
+    ownerId?: string | null;
     slug: string;
     name: string;
     description: string;
@@ -382,16 +584,18 @@ export function createMcpServerRecord(
   },
 ): McpServerRecord {
   const id = crypto.randomUUID();
+  const ownerId = normalizePersonalOwnerId(input.ownerId);
   const now = Date.now();
   db.prepare(
     `INSERT INTO mcp_servers (
-      id, slug, name, description, transport, endpoint_url, command,
+      id, owner_id, slug, name, description, transport, endpoint_url, command,
       args_json, headers_json, encrypted_secrets, approval_policy,
       enabled, cached_tools_json, last_status, last_error, last_checked_at,
       plugin_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', NULL, NULL, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', NULL, NULL, ?, ?, ?)`,
   ).run(
     id,
+    ownerId,
     input.slug,
     input.name,
     input.description,

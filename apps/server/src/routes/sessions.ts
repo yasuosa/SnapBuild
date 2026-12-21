@@ -14,10 +14,12 @@ import type {
   SessionListResponse,
   SessionRunsResponse,
   SubmitApprovalResponse,
+  SubmitQuestionAnswerResponse,
   UpdateSessionResponse,
   VersionDetailResponse,
 } from '@snapbuild/shared';
 import { approvalCoordinator } from '../agent/approvalCoordinator.js';
+import { questionCoordinator } from '../agent/questionCoordinator.js';
 import { getDb } from '../db/index.js';
 import {
   createSession,
@@ -152,8 +154,22 @@ const submitApprovalSchema = z.object({
   reason: z.string().trim().max(500).optional(),
 });
 
+const questionAnswerItemSchema = z.object({
+  questionId: z.string().trim().min(1).max(64),
+  selectedLabels: z.array(z.string().trim().min(1).max(120)).max(10).default([]),
+  customText: z.string().trim().max(1000).optional(),
+});
+
+const submitQuestionAnswerSchema = z.object({
+  action: z.enum(['submit', 'skip']),
+  answers: z.array(questionAnswerItemSchema).max(10).optional(),
+  freeformReply: z.string().trim().max(1500).optional(),
+});
+
 const continueRunSchema = z.object({
   userHint: z.string().trim().max(2000, '补充指示不能超过 2000 字符').optional(),
+  questionAction: z.enum(['submit', 'skip']).optional(),
+  questionAnswers: z.array(questionAnswerItemSchema).max(10).optional(),
 });
 
 const saveManualVersionSchema = z.object({
@@ -409,6 +425,7 @@ export function createSessionRoutes(): Hono {
     activeRunRegistry.cancelActiveRunForSession(sessionId, 'session_deleted');
     sessionLock.abort(sessionId, 'session_deleted');
     approvalCoordinator.clearSessionTrust(sessionId);
+    questionCoordinator.clearSessionPending(sessionId);
     deleteSession(db, sessionId, ownerId, strictOwner);
     removeDiskAttachmentFiles(attachmentPaths);
     return c.json({ ok: true });
@@ -573,6 +590,37 @@ export function createSessionRoutes(): Hono {
     return c.json(body);
   });
 
+  router.post('/runs/:runId/questions/:questionId', async (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const runId = c.req.param('runId');
+    const questionId = c.req.param('questionId');
+    const input = await parseBody(c, submitQuestionAnswerSchema);
+
+    const run = getGenerationRun(db, runId);
+    if (!run) {
+      throw new AppError(404, 'QUESTION_NOT_FOUND', '澄清提问不存在或关联任务已结束');
+    }
+
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const ownedSession = getSession(db, run.sessionId, ownerId, strictOwner);
+    if (!ownedSession) {
+      throw new AppError(403, 'QUESTION_FORBIDDEN', '无权回复其他用户的生成任务提问');
+    }
+
+    const outcome = questionCoordinator.submitAnswer(runId, questionId, input);
+    if (outcome === 'not_found') {
+      throw new AppError(404, 'QUESTION_NOT_FOUND', '澄清提问不存在、已回复或已超时');
+    }
+
+    const body: SubmitQuestionAnswerResponse = {
+      ok: true,
+      questionId,
+      action: input.action,
+    };
+    return c.json(body);
+  });
+
   const launchPreparedRunOverSSE = (
     c: Context,
     db: ReturnType<typeof getDb>,
@@ -592,13 +640,15 @@ export function createSessionRoutes(): Hono {
         abortController: prepared.abortController,
       });
     } catch (err) {
-      try {
-        releaseReservedRunQuota(db, prepared.ownerId, prepared.isByok, {
-          ymd: prepared.quotaYmd,
-          clientIpHash: prepared.clientIpHash,
-        });
-      } catch {
-        // 忽略回滚配额异常
+      if (!prepared.skipRunQuotaReservation) {
+        try {
+          releaseReservedRunQuota(db, prepared.ownerId, prepared.isByok, {
+            ymd: prepared.quotaYmd,
+            clientIpHash: prepared.clientIpHash,
+          });
+        } catch {
+          // 忽略回滚配额异常
+        }
       }
       sessionLock.release(sessionId, prepared.abortController);
       throw err;

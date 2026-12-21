@@ -1,4 +1,9 @@
-import type { AgentMode, AgentStopReason, GenerationRunStatus } from './agent.js';
+import type {
+  AgentMode,
+  AgentStopReason,
+  GenerationRunStatus,
+  QuestionTimeoutAction,
+} from './agent.js';
 import type { MailDeliveryMode, OAuthProviderId, UserRole, UserStatus } from './auth.js';
 import type { PluginKind, PluginSourceType } from './marketplace.js';
 import type { McpServerStatus, McpTransportType } from './mcp.js';
@@ -37,6 +42,11 @@ export interface SiteOpsConfig {
   autoBackupEnabled: boolean;
   autoBackupIntervalHours: number;
   autoBackupRetentionCount: number;
+  questionTimeoutSec: number;
+  questionTimeoutAction: QuestionTimeoutAction;
+  allowUserCustomSkills: boolean;
+  allowUserCustomMcp: boolean;
+  allowUserSkillScripts: boolean;
 }
 
 export interface PublicSiteConfigResponse {
@@ -47,6 +57,9 @@ export interface PublicSiteConfigResponse {
   requireEmailVerification: boolean;
   allowUserByok: boolean;
   allowGuestTrialRuns: number;
+  allowUserCustomSkills?: boolean;
+  allowUserCustomMcp?: boolean;
+  allowUserSkillScripts?: boolean;
 }
 
 export interface AdminAuthStatusResponse {
@@ -166,6 +179,7 @@ export interface AdminMcpHealthItem {
   lastError: string | null;
   toolCount: number;
   lastCheckedAt: number | null;
+  ownerId?: string | null;
 }
 
 export interface AdminPluginHealthResponse {

@@ -24,7 +24,11 @@ import {
   updateInstalledPlugin,
   uploadCustomCodePlugin,
 } from '../services/marketplaceService.js';
-import { isAdminRequest, requireAdminRoleMiddleware } from '../security/adminRoleGuard.js';
+import {
+  isAdminRequest,
+  recordAdminConfigAudit,
+  requireAdminRoleMiddleware,
+} from '../security/adminRoleGuard.js';
 import { AppError } from '../utils/httpError.js';
 
 const configValueSchema = z.union([z.string(), z.number(), z.boolean()]);
@@ -77,6 +81,15 @@ async function parseBody<T extends z.ZodTypeAny>(c: Context, schema: T): Promise
 }
 
 const VALID_KINDS = new Set<PluginKind>(['provider', 'tool', 'mcp', 'skill', 'template']);
+
+function extractSafeUrlOrigin(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
 
 function sanitizeManifestForNonAdmin(manifest: PluginManifest): PluginManifest {
   const { codeUrl, mcpPreset, ...rest } = manifest;
@@ -151,6 +164,16 @@ export function createMarketplaceRoutes(): Hono {
     const input = await parseBody(c, installPluginSchema);
     const db = getDb();
     const plugin = await installMarketplacePlugin(db, input);
+    recordAdminConfigAudit(c, 'admin.marketplace.install', 'plugin', plugin.pluginId, {
+      kind: plugin.kind,
+      sourceType: plugin.sourceType,
+      version: plugin.version,
+      confirmCodeExecution: Boolean(input.confirmCodeExecution),
+      configKeys: Object.keys(input.config ?? {}),
+      secretKeys: Object.entries(input.secrets ?? {})
+        .filter(([, v]) => Boolean(v.trim()))
+        .map(([k]) => k),
+    });
     const body: InstalledPluginDetailResponse = { plugin };
     return c.json(body, 201);
   });
@@ -169,6 +192,14 @@ export function createMarketplaceRoutes(): Hono {
       ...input,
       confirmCodeExecution: true,
     });
+    recordAdminConfigAudit(c, 'admin.marketplace.upload_code', 'plugin', plugin.pluginId, {
+      kind: plugin.kind,
+      name: plugin.manifest.name,
+      version: plugin.version,
+      codeSha256: plugin.codeSha256,
+      codeBytes: Buffer.byteLength(input.code, 'utf8'),
+      permissions: plugin.permissions,
+    });
     const body: InstalledPluginDetailResponse = { plugin };
     return c.json(body, 201);
   });
@@ -178,6 +209,14 @@ export function createMarketplaceRoutes(): Hono {
     const input = await parseBody(c, updateInstalledPluginSchema);
     const db = getDb();
     const plugin = await updateInstalledPlugin(db, pluginId, input);
+    recordAdminConfigAudit(c, 'admin.marketplace.update', 'plugin', plugin.pluginId, {
+      enabled: plugin.enabled,
+      updatedConfigKeys: Object.keys(input.config ?? {}),
+      updatedSecretKeys: Object.entries(input.secrets ?? {})
+        .filter(([, v]) => Boolean(v.trim()))
+        .map(([k]) => k),
+      clearedSecretKeys: input.clearSecrets ?? [],
+    });
     const body: InstalledPluginDetailResponse = { plugin };
     return c.json(body);
   });
@@ -186,6 +225,7 @@ export function createMarketplaceRoutes(): Hono {
     const pluginId = c.req.param('pluginId');
     const db = getDb();
     await uninstallMarketplacePlugin(db, pluginId);
+    recordAdminConfigAudit(c, 'admin.marketplace.uninstall', 'plugin', pluginId, {});
     return c.json({ ok: true });
   });
 
@@ -193,6 +233,10 @@ export function createMarketplaceRoutes(): Hono {
     const input = await parseBody(c, addRegistrySchema);
     const db = getDb();
     const registry = await addMarketplaceRegistry(db, input);
+    recordAdminConfigAudit(c, 'admin.marketplace.registry_add', 'marketplace_registry', registry.id, {
+      name: registry.name,
+      origin: extractSafeUrlOrigin(registry.url),
+    });
     return c.json({ registry }, 201);
   });
 
@@ -204,6 +248,10 @@ export function createMarketplaceRoutes(): Hono {
       registryId,
       c.req.raw.signal,
     );
+    recordAdminConfigAudit(c, 'admin.marketplace.registry_sync', 'marketplace_registry', registryId, {
+      name: result.registry.name,
+      itemCount: result.itemCount,
+    });
     return c.json(result);
   });
 
@@ -211,6 +259,7 @@ export function createMarketplaceRoutes(): Hono {
     const registryId = c.req.param('id');
     const db = getDb();
     deleteMarketplaceRegistry(db, registryId);
+    recordAdminConfigAudit(c, 'admin.marketplace.registry_delete', 'marketplace_registry', registryId, {});
     return c.json({ ok: true });
   });
 

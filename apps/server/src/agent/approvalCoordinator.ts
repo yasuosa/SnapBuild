@@ -5,6 +5,7 @@ import type {
   ApprovalDecision,
   ApprovalRiskLevel,
   GenerateSSEEvent,
+  PendingApprovalSnapshot,
 } from '@snapbuild/shared';
 import { createGenerationStep } from '../db/repositories.js';
 
@@ -14,7 +15,16 @@ interface PendingApprovalEntry {
   approvalId: string;
   runId: string;
   sessionId: string;
+  stepIndex: number;
   callId: string;
+  toolSource: AgentToolSource;
+  toolName: string;
+  title: string;
+  summary: string;
+  riskLevel: ApprovalRiskLevel;
+  argsPreview: Record<string, unknown>;
+  codePreview?: string;
+  expiresAt: number;
   trustKey: string;
   settle: (outcome: { decision: ApprovalDecision; reason?: string }) => void;
 }
@@ -71,6 +81,28 @@ class ApprovalCoordinator {
     return this.sessionTrustedKeys.get(sessionId)?.has(trustKey) ?? false;
   }
 
+  getPendingForRun(runId: string): PendingApprovalSnapshot | null {
+    for (const entry of this.pendingApprovals.values()) {
+      if (entry.runId === runId) {
+        return {
+          runId: entry.runId,
+          approvalId: entry.approvalId,
+          stepIndex: entry.stepIndex,
+          callId: entry.callId,
+          toolSource: entry.toolSource,
+          toolName: entry.toolName,
+          title: entry.title,
+          summary: entry.summary,
+          riskLevel: entry.riskLevel,
+          argsPreview: { ...entry.argsPreview },
+          ...(entry.codePreview ? { codePreview: entry.codePreview } : {}),
+          expiresAt: entry.expiresAt,
+        };
+      }
+    }
+    return null;
+  }
+
   clearSessionTrust(sessionId: string): void {
     this.sessionTrustedKeys.delete(sessionId);
     for (const [approvalId, entry] of Array.from(this.pendingApprovals.entries())) {
@@ -118,28 +150,11 @@ class ApprovalCoordinator {
     const startedAt = Date.now();
     const expiresAt = startedAt + APPROVAL_TIMEOUT_MS;
 
-    await params.emit({
-      event: 'approval_required',
-      data: {
-        runId: params.runId,
-        approvalId,
-        stepIndex: params.stepIndex,
-        callId: params.callId,
-        toolSource: params.toolSource,
-        toolName: params.toolName,
-        title: params.title,
-        summary: params.summary,
-        riskLevel: params.riskLevel,
-        argsPreview: params.argsPreview,
-        ...(params.codePreview ? { codePreview: params.codePreview } : {}),
-        expiresAt,
-      },
-    });
-
-    const outcome = await new Promise<{ decision: ApprovalDecision; reason?: string }>((resolve) => {
+    let cleanupAndResolve!: (res: { decision: ApprovalDecision; reason?: string }) => void;
+    const pendingPromise = new Promise<{ decision: ApprovalDecision; reason?: string }>((resolve) => {
       let settled = false;
 
-      const cleanupAndResolve = (res: { decision: ApprovalDecision; reason?: string }) => {
+      cleanupAndResolve = (res: { decision: ApprovalDecision; reason?: string }) => {
         if (settled) {
           return;
         }
@@ -160,11 +175,21 @@ class ApprovalCoordinator {
 
       params.signal.addEventListener('abort', onAbort, { once: true });
 
+      // 先登记待审批快照再发出 approval_required，避免重连查询 active-run 或快速提交时产生竞态窗口
       this.pendingApprovals.set(approvalId, {
         approvalId,
         runId: params.runId,
         sessionId: params.sessionId,
+        stepIndex: params.stepIndex,
         callId: params.callId,
+        toolSource: params.toolSource,
+        toolName: params.toolName,
+        title: params.title,
+        summary: params.summary,
+        riskLevel: params.riskLevel,
+        argsPreview: params.argsPreview,
+        ...(params.codePreview ? { codePreview: params.codePreview } : {}),
+        expiresAt,
         trustKey: params.trustKey,
         settle: cleanupAndResolve,
       });
@@ -173,6 +198,31 @@ class ApprovalCoordinator {
         onAbort();
       }
     });
+
+    try {
+      await params.emit({
+        event: 'approval_required',
+        data: {
+          runId: params.runId,
+          approvalId,
+          stepIndex: params.stepIndex,
+          callId: params.callId,
+          toolSource: params.toolSource,
+          toolName: params.toolName,
+          title: params.title,
+          summary: params.summary,
+          riskLevel: params.riskLevel,
+          argsPreview: params.argsPreview,
+          ...(params.codePreview ? { codePreview: params.codePreview } : {}),
+          expiresAt,
+        },
+      });
+    } catch (err) {
+      cleanupAndResolve({ decision: 'aborted', reason: '推送审批事件失败' });
+      throw err;
+    }
+
+    const outcome = await pendingPromise;
 
     if (outcome.decision === 'approve_session') {
       let trustedSet = this.sessionTrustedKeys.get(params.sessionId);

@@ -2,10 +2,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { getSkillRecordBySlug } from '../db/repositories.js';
+import { normalizePersonalOwnerId, resolveSkillRecordBySlug } from '../db/repositories.js';
 import { buildMinimalChildEnv } from '../security/minimalEnv.js';
+import { siteConfigService } from '../services/siteConfigService.js';
 import { resolveSkillBundleDir } from '../services/skillService.js';
 import { validateSkillBundleFilePath } from '../services/zipImport.js';
+import { isPathInsideDir } from '../utils/paths.js';
 
 const MAX_SCRIPT_ARGS = 16;
 const MAX_ARG_LENGTH = 512;
@@ -54,37 +56,53 @@ function detectPythonExecutable(): { cmd: string; prefixArgs: string[] } | null 
   return null;
 }
 
-function isInsideDir(target: string, root: string): boolean {
-  const resolvedRoot = path.resolve(root);
-  const resolvedTarget = path.resolve(target);
-  return (
-    resolvedTarget === resolvedRoot ||
-    resolvedTarget.startsWith(resolvedRoot + path.sep)
-  );
-}
-
 export interface ResolvedSkillScript {
   slug: string;
   skillName: string;
+  ownerId: string | null;
   scriptPath: string;
   skillAbsDir: string;
   scriptAbsPath: string;
   extension: '.mjs' | '.js' | '.py';
 }
 
+export interface SkillScriptAccessOptions {
+  maxChars?: number;
+  ownerId?: string | null;
+  allowUserSkillScripts?: boolean;
+}
+
 export function resolveRunnableSkillScript(
   db: DatabaseSync,
   rawSlug: string,
   rawScript: string,
+  ownerId?: string | null,
+  allowUserSkillScripts?: boolean,
 ): ResolvedSkillScript {
   const slug = rawSlug.trim().toLowerCase();
   if (!slug) {
     throw new Error('缺少必填参数 slug');
   }
 
-  const skill = getSkillRecordBySlug(db, slug);
+  const siteCfg = siteConfigService.getConfig(db);
+  const effectiveOwnerId = siteCfg.allowUserCustomSkills
+    ? normalizePersonalOwnerId(ownerId)
+    : null;
+  const skill = resolveSkillRecordBySlug(db, slug, effectiveOwnerId, true);
   if (!skill || !skill.enabled) {
     throw new Error(`技能 "${slug}" 不存在或已被停用`);
+  }
+
+  if (skill.ownerId) {
+    const scriptsAllowed =
+      allowUserSkillScripts !== undefined
+        ? allowUserSkillScripts
+        : siteCfg.allowUserSkillScripts;
+    if (!scriptsAllowed) {
+      throw new Error(
+        '个人技能脚本执行默认已关闭，请联系管理员在后台开启 allowUserSkillScripts 或将其上架为全局技能',
+      );
+    }
   }
 
   const validated = validateSkillBundleFilePath(rawScript);
@@ -112,13 +130,13 @@ export function resolveRunnableSkillScript(
   }
 
   const absScript = path.resolve(skillDir, validated.path);
-  if (!isInsideDir(absScript, skillDir) || !fs.existsSync(absScript)) {
+  if (!isPathInsideDir(absScript, skillDir) || !fs.existsSync(absScript)) {
     throw new Error(`脚本文件不存在：${validated.path}`);
   }
 
   const realSkillDir = fs.realpathSync(skillDir);
   const realScriptPath = fs.realpathSync(absScript);
-  if (!isInsideDir(realScriptPath, realSkillDir)) {
+  if (!isPathInsideDir(realScriptPath, realSkillDir)) {
     throw new Error('禁止执行符号链接越界脚本');
   }
 
@@ -130,6 +148,7 @@ export function resolveRunnableSkillScript(
   return {
     slug: skill.slug,
     skillName: skill.name,
+    ownerId: skill.ownerId ?? null,
     scriptPath: validated.path,
     skillAbsDir: realSkillDir,
     scriptAbsPath: realScriptPath,
@@ -165,9 +184,26 @@ export function readScriptCodePreview(
   db: DatabaseSync,
   slug: string,
   script: string,
-  maxChars = 1600,
+  maxCharsOrOptions: number | SkillScriptAccessOptions = 1600,
+  ownerId?: string | null,
+  allowUserSkillScripts?: boolean,
 ): { resolved: ResolvedSkillScript; codePreview: string } {
-  const resolved = resolveRunnableSkillScript(db, slug, script);
+  const opts: SkillScriptAccessOptions =
+    typeof maxCharsOrOptions === 'object' && maxCharsOrOptions !== null
+      ? maxCharsOrOptions
+      : {
+          maxChars: maxCharsOrOptions,
+          ownerId,
+          allowUserSkillScripts,
+        };
+  const maxChars = opts.maxChars ?? 1600;
+  const resolved = resolveRunnableSkillScript(
+    db,
+    slug,
+    script,
+    opts.ownerId,
+    opts.allowUserSkillScripts,
+  );
   const raw = fs.readFileSync(resolved.scriptAbsPath, 'utf8');
   const codePreview =
     raw.length > maxChars ? `${raw.slice(0, maxChars)}\n// ...（已截断预览，全文共 ${raw.length} 字符）` : raw;
@@ -193,9 +229,17 @@ export async function runSkillScript(params: {
   args?: unknown;
   input?: string;
   signal?: AbortSignal;
+  ownerId?: string | null;
+  allowUserSkillScripts?: boolean;
 }): Promise<RunSkillScriptResult> {
   const startedAt = Date.now();
-  const resolved = resolveRunnableSkillScript(params.db, params.slug, params.script);
+  const resolved = resolveRunnableSkillScript(
+    params.db,
+    params.slug,
+    params.script,
+    params.ownerId,
+    params.allowUserSkillScripts,
+  );
   const cleanArgs = validateSkillScriptArgs(params.args);
 
   let stdinData: string | undefined;

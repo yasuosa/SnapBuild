@@ -45,6 +45,7 @@ import { AttachmentTray } from './AttachmentTray';
 import { FileChangesCard } from './FileChangesCard';
 import { GenerationStepsCard } from './GenerationStepsCard';
 import { ToolApprovalCard } from './ToolApprovalCard';
+import { UserQuestionCard } from './UserQuestionCard';
 import { VersionSnapshotCard } from './VersionSnapshotCard';
 
 const COMPACT_SYSTEM_PREFIX = '[CONTEXT_COMPACTED]';
@@ -238,6 +239,11 @@ function StageHandoffCard({
 }: StageHandoffCardProps) {
   const [userHint, setUserHint] = useState('');
   const [tasksExpanded, setTasksExpanded] = useState(false);
+
+  // awaiting_question 由专属 UserQuestionCard(mode="paused") 承接，避免重复渲染两张续跑卡
+  if (stopReason === 'awaiting_question') {
+    return null;
+  }
 
   const remainingTasks = checkpointSummary?.remainingTasks ?? [];
   const verifyErrors = checkpointSummary?.lastVerifyErrors ?? [];
@@ -525,11 +531,13 @@ const EMPTY_CONTINUATIONS: LiveContinuationInfo[] = [];
 interface ChatMessageItemProps {
   message: Message;
   versions: Version[];
+  isLatestMessage?: boolean;
 }
 
 export const ChatMessageItem = memo(function ChatMessageItem({
   message,
   versions,
+  isLatestMessage = false,
 }: ChatMessageItemProps) {
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
   // 按 message.id 作用域订阅高频流式状态，确保历史消息在流式 delta 期间返回稳定常量引用、零重渲染
@@ -601,6 +609,14 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     isStreamingTarget ? s.submittingApprovalId : null,
   );
   const respondToApproval = useWorkspaceStore((s) => s.respondToApproval);
+  const pendingQuestion = useWorkspaceStore((s) =>
+    isStreamingTarget ? s.pendingQuestion : null,
+  );
+  const submittingQuestion = useWorkspaceStore((s) =>
+    isStreamingTarget ? s.submittingQuestion : false,
+  );
+  const submitQuestionAnswer = useWorkspaceStore((s) => s.submitQuestionAnswer);
+  const resumePausedQuestion = useWorkspaceStore((s) => s.resumePausedQuestion);
   const ensureRunSteps = useWorkspaceStore((s) => s.ensureRunSteps);
   const versionFilesCache = useWorkspaceStore((s) => s.versionFilesCache);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
@@ -640,9 +656,18 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     !isCurrentStreaming &&
     Boolean(
       runOutcome &&
+        runOutcome.stopReason !== 'awaiting_question' &&
         (STAGE_HANDOFF_STOP_REASONS.has(runOutcome.stopReason) ||
           (runOutcome.stopReason === 'aborted' && runOutcome.canContinue)),
     );
+
+  const pausedQuestion =
+    !isCurrentStreaming &&
+    !isGenerating &&
+    isLatestMessage &&
+    runOutcome?.stopReason === 'awaiting_question'
+      ? (runOutcome.checkpointSummary?.pausedQuestion ?? null)
+      : null;
 
   const stageSnapshotBadge = useMemo<{
     label: string;
@@ -887,33 +912,38 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       );
 
   const showInlineApproval = Boolean(isCurrentStreaming && pendingApproval);
+  const showInlineQuestion = Boolean(isCurrentStreaming && pendingQuestion);
   const completedFilesInStream = streamingChangeItems.filter((i) => i.completed).length;
   const hasTextOrFiles = Boolean(displayContent) || streamingFileOrder.length > 0 || Boolean(planSummary);
   const lastLiveStep = liveTraceSteps[liveTraceSteps.length - 1];
   const isPlanStreaming = isCurrentStreaming && liveRunMode === 'plan';
   const statusLabel = showInlineApproval
     ? '等待审批确认'
-    : isCurrentStreaming && liveContinuation
-      ? `第 ${liveContinuation.continuationIndex + 1} 阶段续跑中`
-      : streamingFileOrder.length > 0
-      ? '正在编写代码'
-      : isPlanStreaming
-        ? planSummary
-          ? '执行计划已就绪'
-          : lastLiveStep
-            ? '只读分析项目中'
-            : '规划方案中'
-        : useAgentTimeline && lastLiveStep
-          ? lastLiveStep.kind === 'verify'
-            ? '构建预检中'
-            : lastLiveStep.kind === 'approval'
-              ? '等待审批确认'
-              : 'Agent 工具执行中'
-          : reasoningText
-            ? '深度思考中'
-            : useAgentTimeline
-              ? 'Agent 规划中'
-              : '分析需求中';
+    : showInlineQuestion
+      ? '等待你的回复'
+      : isCurrentStreaming && liveContinuation
+        ? `第 ${liveContinuation.continuationIndex + 1} 阶段续跑中`
+        : streamingFileOrder.length > 0
+          ? '正在编写代码'
+          : isPlanStreaming
+            ? planSummary
+              ? '执行计划已就绪'
+              : lastLiveStep
+                ? '只读分析项目中'
+                : '规划方案中'
+            : useAgentTimeline && lastLiveStep
+              ? lastLiveStep.kind === 'verify'
+                ? '构建预检中'
+                : lastLiveStep.kind === 'approval'
+                  ? '等待审批确认'
+                  : lastLiveStep.kind === 'question'
+                    ? '等待需求确认'
+                    : 'Agent 工具执行中'
+              : reasoningText
+                ? '深度思考中'
+                : useAgentTimeline
+                  ? 'Agent 规划中'
+                  : '分析需求中';
 
   const handleSelectFile = (path: string, preferDiff = false) => {
     if (resultVersion) {
@@ -951,6 +981,8 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const isNoCodeCompleted =
     !isCurrentStreaming &&
     !isStageHandoff &&
+    !pausedQuestion &&
+    runOutcome?.stopReason !== 'awaiting_question' &&
     message.status === 'completed' &&
     !resultVersion &&
     completedChangeItems.length === 0 &&
@@ -1155,6 +1187,18 @@ export const ChatMessageItem = memo(function ChatMessageItem({
 
         {displayContent && <MarkdownText content={displayContent} />}
 
+        {/* 内联 Agent 反问澄清卡（实时挂起态）：挂载在当前流式 AI 消息末尾 */}
+        {showInlineQuestion && pendingQuestion && (
+          <UserQuestionCard
+            mode="live"
+            question={pendingQuestion}
+            submitting={submittingQuestion}
+            onSubmit={(action, answers, freeformReply) =>
+              void submitQuestionAnswer(action, answers, freeformReply)
+            }
+          />
+        )}
+
         {/* Plan 规划模式输出的结构化执行计划卡 */}
         {planSummary && (
           <ExecutionPlanCard
@@ -1203,6 +1247,17 @@ export const ChatMessageItem = memo(function ChatMessageItem({
 
         {resultVersion && (
           <VersionSnapshotCard version={resultVersion} stageBadge={stageSnapshotBadge} />
+        )}
+
+        {pausedQuestion && resolvedRunId && (
+          <UserQuestionCard
+            mode="paused"
+            pausedQuestion={pausedQuestion}
+            submitting={isGenerating}
+            onSubmit={(action, answers, userHint) =>
+              void resumePausedQuestion(resolvedRunId, action, answers, userHint)
+            }
+          />
         )}
 
         {isStageHandoff && runOutcome && resolvedRunId && !handoffDismissed && (

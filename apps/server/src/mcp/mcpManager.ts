@@ -14,6 +14,7 @@ import type {
 import {
   getMcpServerRecordById,
   listMcpServerRecords,
+  normalizePersonalOwnerId,
   updateMcpServerProbeResult,
   type McpServerRecord,
 } from '../db/repositories.js';
@@ -25,6 +26,7 @@ import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
 export const MCP_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,48}$/;
+export const MAX_PERSONAL_MCP_PER_USER = 10;
 
 const ALLOWED_STDIO_COMMANDS = new Set([
   'node',
@@ -216,6 +218,7 @@ function computeServerConfigHash(server: McpServerRecord): string {
     .createHash('sha256')
     .update(
       JSON.stringify({
+        ownerId: server.ownerId ?? null,
         transport: server.transport,
         endpointUrl: server.endpointUrl,
         command: server.command,
@@ -227,7 +230,11 @@ function computeServerConfigHash(server: McpServerRecord): string {
     .digest('hex');
 }
 
-export function createGuardedMcpFetch(): typeof fetch {
+export function createGuardedMcpFetch(options?: { strictNoLoopback?: boolean }): typeof fetch {
+  const urlOptions = options?.strictNoLoopback
+    ? { allowLoopback: false, strictNoLoopback: true }
+    : { allowLoopback: true };
+
   return async (input, init) => {
     let currentUrl =
       typeof input === 'string'
@@ -250,7 +257,7 @@ export function createGuardedMcpFetch(): typeof fetch {
           : undefined;
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
-    let validated = await validateExternalUrl(currentUrl, { allowLoopback: true });
+    let validated = await validateExternalUrl(currentUrl, urlOptions);
 
     for (let hop = 0; hop <= MAX_MCP_REDIRECT_HOPS; hop++) {
       const nextInit: RequestInit = {
@@ -297,7 +304,7 @@ export function createGuardedMcpFetch(): typeof fetch {
         }
 
         // 每跳跟进前重走 SSRF 校验，阻断借 3xx 跳转探测内网或云元数据地址
-        const nextValidated = await validateExternalUrl(nextParsed.href, { allowLoopback: true });
+        const nextValidated = await validateExternalUrl(nextParsed.href, urlOptions);
 
         // 跨源跳转剥离敏感认证头，防止凭据泄露给第三方域
         if (nextValidated.origin !== validated.origin) {
@@ -516,15 +523,19 @@ class McpConnectionManager {
     signal?: AbortSignal,
   ): Promise<{ client: Client; transport: Transport }> {
     const decryptedSecrets = decryptSecrets(server.encryptedSecrets);
+    const isPersonal = Boolean(server.ownerId);
     let transport: Transport;
 
     if (server.transport === 'streamable-http' || server.transport === 'sse') {
       if (!server.endpointUrl?.trim()) {
         throw new Error('MCP 服务缺少远程 Endpoint URL');
       }
-      const validatedUrl = await validateExternalUrl(server.endpointUrl, { allowLoopback: true });
+      const urlOptions = isPersonal
+        ? { allowLoopback: false, strictNoLoopback: true }
+        : { allowLoopback: true };
+      const validatedUrl = await validateExternalUrl(server.endpointUrl, urlOptions);
       const headers = resolveHttpHeaders(server.headers, decryptedSecrets);
-      const guardedFetch = createGuardedMcpFetch();
+      const guardedFetch = createGuardedMcpFetch({ strictNoLoopback: isPersonal });
 
       if (server.transport === 'streamable-http') {
         transport = new StreamableHTTPClientTransport(validatedUrl, {
@@ -538,6 +549,13 @@ class McpConnectionManager {
         });
       }
     } else {
+      if (isPersonal) {
+        throw new AppError(
+          403,
+          'PERSONAL_MCP_STDIO_FORBIDDEN',
+          '个人 MCP 仅支持远程 streamable-http / sse 协议，禁止运行本地 stdio 进程',
+        );
+      }
       if (!siteConfigService.getConfig().allowStdioMcp) {
         throw new AppError(403, 'STDIO_MCP_DISABLED', '站点管理员已禁用本地 stdio 类型 MCP 服务');
       }
@@ -693,21 +711,49 @@ class McpConnectionManager {
   }
 
   /**
-   * 为本轮 Agent 生成收集已启用 MCP 服务的工具定义与双向路由表。
+   * 为本轮 Agent 生成收集已启用 MCP 服务的工具定义与双向路由表（多租户隔离：全站公共 + 当前用户个人项，同名 slug 个人优先）。
    * 单个 MCP 不可达时自动降级跳过，不阻塞主生成链路。
    */
   async resolveAgentTools(
     db: DatabaseSync,
     enabledSlugs?: string[],
     signal?: AbortSignal,
+    ownerId?: string | null,
   ): Promise<{
     toolDefinitions: LLMToolDefinition[];
     routeMap: Map<string, AgentMcpToolRoute>;
   }> {
-    const allowStdioMcp = siteConfigService.getConfig(db).allowStdioMcp;
-    const allEnabled = listMcpServerRecords(db).filter(
-      (s) => s.enabled && (allowStdioMcp || s.transport !== 'stdio'),
-    );
+    const siteCfg = siteConfigService.getConfig(db);
+    const allowStdioMcp = siteCfg.allowStdioMcp;
+    const effectiveOwnerId = siteCfg.allowUserCustomMcp
+      ? normalizePersonalOwnerId(ownerId)
+      : null;
+
+    const visibleRecords = listMcpServerRecords(db, {
+      ownerId: effectiveOwnerId,
+      scope: 'workspace',
+    });
+
+    const effectiveBySlug = new Map<string, McpServerRecord>();
+    for (const server of visibleRecords) {
+      if (!server.enabled) {
+        continue;
+      }
+      // 个人 MCP 强制禁止 stdio 协议；全局 MCP 受站点 allowStdioMcp 策略约束
+      if (server.ownerId && server.transport === 'stdio') {
+        continue;
+      }
+      if (!server.ownerId && server.transport === 'stdio' && !allowStdioMcp) {
+        continue;
+      }
+      const prev = effectiveBySlug.get(server.slug);
+      // 同名 slug 优先采用用户个人 MCP 覆盖全站公共 MCP
+      if (!prev || (server.ownerId && !prev.ownerId)) {
+        effectiveBySlug.set(server.slug, server);
+      }
+    }
+
+    const allEnabled = Array.from(effectiveBySlug.values());
     const slugFilter =
       Array.isArray(enabledSlugs)
         ? new Set(enabledSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))

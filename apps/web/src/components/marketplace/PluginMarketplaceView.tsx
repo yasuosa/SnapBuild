@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderArchive,
   Globe,
+  KeyRound,
   LayoutTemplate,
   Loader2,
   Plug,
@@ -18,37 +19,28 @@ import {
   RefreshCw,
   Search,
   Settings2,
-  ShieldAlert,
   Sparkles,
   Terminal,
   Trash2,
+  User,
   Wrench,
   X,
 } from 'lucide-react';
 import type {
   InstalledPluginItem,
   MarketplaceCatalogItem,
-  MarketplaceRegistrySource,
   McpApprovalPolicy,
   McpServerItem,
   McpTransportType,
-  PluginPermission,
   ProviderSettingsItem,
 } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
+import { useAuthStore } from '../../stores/useAuthStore';
 import { toast } from '../../stores/useToastStore';
 import { useWorkspaceStore, type MarketplaceTab } from '../../stores/useWorkspaceStore';
 import { StackBadge } from '../common/StackBadge';
-import { CodePluginUploadModal } from './CodePluginUploadModal';
 import { McpServerDrawer } from './McpServerDrawer';
-import { RemoteRegistriesModal } from './RemoteRegistriesModal';
-
-const PERMISSION_LABELS: Record<PluginPermission, string> = {
-  network: 'network（网络访问）',
-  env: 'env（插件环境变量）',
-  workspace_read: 'workspace_read（只读工作区）',
-};
 
 function formatTransportLabel(transport: McpTransportType): string {
   if (transport === 'streamable-http') return 'HTTP';
@@ -67,15 +59,20 @@ function matchesQuery(q: string, fields: Array<string | undefined | null>): bool
   return fields.some((f) => Boolean(f && f.toLowerCase().includes(q)));
 }
 
+function isPersonalMcp(srv: McpServerItem): boolean {
+  return srv.scope === 'personal' || Boolean(srv.ownerId);
+}
+
 export function PluginMarketplaceView() {
   const open = useWorkspaceStore((s) => s.marketplaceOpen);
   const initialTab = useWorkspaceStore((s) => s.marketplaceInitialTab);
   const closeMarketplace = useWorkspaceStore((s) => s.closeMarketplace);
+  const canEditGlobal = useWorkspaceStore((s) => s.canEditGlobal);
+  const siteConfig = useWorkspaceStore((s) => s.siteConfig);
 
   const providers = useWorkspaceStore((s) => s.providers);
   const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
   const refreshProviders = useWorkspaceStore((s) => s.refreshProviders);
-  const applyProviderUpdate = useWorkspaceStore((s) => s.applyProviderUpdate);
   const openModelSettings = useWorkspaceStore((s) => s.openModelSettings);
   const settingsOpen = useWorkspaceStore((s) => s.settingsOpen);
 
@@ -92,30 +89,29 @@ export function PluginMarketplaceView() {
   const refreshInstalledPlugins = useWorkspaceStore((s) => s.refreshInstalledPlugins);
   const refreshCustomTemplates = useWorkspaceStore((s) => s.refreshCustomTemplates);
 
+  const authenticated = useAuthStore((s) => s.authenticated);
+  const user = useAuthStore((s) => s.user);
+  const isAdminSession = useAuthStore((s) => s.isAdminSession);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
+
+  const isAdmin = canEditGlobal || isAdminSession || user?.role === 'admin';
+  const allowUserCustomMcp = siteConfig?.allowUserCustomMcp !== false;
+  const allowUserCustomSkills = siteConfig?.allowUserCustomSkills !== false;
+
   const [activeTab, setActiveTab] = useState<MarketplaceTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
 
   const [catalogItems, setCatalogItems] = useState<MarketplaceCatalogItem[]>([]);
-  const [registries, setRegistries] = useState<MarketplaceRegistrySource[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
 
-  // 子抽屉与子弹层状态
+  // 个人远程 MCP 抽屉状态（全站公共 MCP / 插件安装 / 代码插件上传统一收归 /admin/extensions）
   const [mcpDrawerOpen, setMcpDrawerOpen] = useState(false);
   const [editingMcp, setEditingMcp] = useState<McpServerItem | null>(null);
-  const [uploadModalOpen, setUploadModalOpen] = useState(false);
-  const [registriesModalOpen, setRegistriesModalOpen] = useState(false);
 
-  // 第三方代码插件安全授权确认弹窗
-  const [codeConfirmItem, setCodeConfirmItem] = useState<MarketplaceCatalogItem | null>(null);
-  const [codeConfirmChecked, setCodeConfirmChecked] = useState(false);
-
-  // 操作中状态
-  const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
-  const [busyProviderId, setBusyProviderId] = useState<string | null>(null);
+  // 个人 MCP 操作中状态
   const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
   const [togglingMcpId, setTogglingMcpId] = useState<string | null>(null);
   const [confirmDeleteMcpId, setConfirmDeleteMcpId] = useState<string | null>(null);
-  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
 
   const reloadAllData = useCallback(async () => {
     setCatalogLoading(true);
@@ -129,10 +125,9 @@ export function PluginMarketplaceView() {
         refreshCustomTemplates(),
       ]);
       setCatalogItems(catalogRes.items);
-      setRegistries(catalogRes.registries);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '加载插件市场目录失败';
-      toast.error('加载插件市场失败', msg);
+      const msg = err instanceof Error ? err.message : '加载能力目录失败';
+      toast.error('加载能力与扩展失败', msg);
     } finally {
       setCatalogLoading(false);
     }
@@ -148,47 +143,21 @@ export function PluginMarketplaceView() {
     if (!open) return;
     setActiveTab(initialTab);
     setConfirmDeleteMcpId(null);
-    setConfirmUninstallId(null);
     void reloadAllData();
   }, [open, initialTab, reloadAllData]);
 
-  // Esc 优先关闭代码授权确认弹层，无子弹窗/抽屉时瞬时返回底层工作台
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (codeConfirmItem) {
-        e.stopPropagation();
-        if (!busyPluginId) {
-          setCodeConfirmItem(null);
-          setCodeConfirmChecked(false);
-        }
-        return;
-      }
-      if (
-        mcpDrawerOpen ||
-        uploadModalOpen ||
-        registriesModalOpen ||
-        settingsOpen ||
-        skillsModalOpen
-      ) {
+      if (mcpDrawerOpen || settingsOpen || skillsModalOpen) {
         return;
       }
       closeMarketplace();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    open,
-    mcpDrawerOpen,
-    uploadModalOpen,
-    registriesModalOpen,
-    codeConfirmItem,
-    busyPluginId,
-    settingsOpen,
-    skillsModalOpen,
-    closeMarketplace,
-  ]);
+  }, [open, mcpDrawerOpen, settingsOpen, skillsModalOpen, closeMarketplace]);
 
   const q = searchQuery.trim().toLowerCase();
 
@@ -205,7 +174,6 @@ export function PluginMarketplaceView() {
     [catalogItems],
   );
 
-  // 本地上传的独立代码插件（不在市场目录中的插件）
   const uploadedOnlyPlugins = useMemo(
     () => installedPlugins.filter((p) => !catalogIdSet.has(p.pluginId)),
     [installedPlugins, catalogIdSet],
@@ -286,12 +254,20 @@ export function PluginMarketplaceView() {
     [filteredUploadedOnly],
   );
 
-  // 各分类实时计数（不受当前选中 Tab 影响，反映当前搜索词下的真实项目数）
+  const personalSkillCount = useMemo(
+    () => skills.filter((s) => s.scope === 'personal' || Boolean(s.ownerId)).length,
+    [skills],
+  );
+  const personalMcpCount = useMemo(
+    () => mcpServers.filter((srv) => isPersonalMcp(srv)).length,
+    [mcpServers],
+  );
+
   const tabCounts = useMemo(() => {
     const providerCount =
       filteredProviders.length + catalogByKind.provider.length + uploadedProviderPlugins.length;
     const mcpCount = filteredMcpServers.length + catalogByKind.mcp.length;
-    const skillCount = catalogByKind.skill.length;
+    const skillCount = skills.length + catalogByKind.skill.length;
     const toolCount = catalogByKind.tool.length + uploadedToolPlugins.length;
     const templateCount = catalogByKind.template.length;
     return {
@@ -307,42 +283,46 @@ export function PluginMarketplaceView() {
     catalogByKind,
     uploadedProviderPlugins.length,
     filteredMcpServers.length,
+    skills.length,
     uploadedToolPlugins.length,
   ]);
 
   if (!open) return null;
 
-  const handleSetDefaultProvider = async (provider: ProviderSettingsItem) => {
-    if (busyProviderId) return;
-    const needsKey = provider.meta.requiresApiKey && !provider.isConfigured;
-    if (needsKey) {
-      openModelSettings(provider.meta.id);
+  const openAdminUrl = (path: string) => {
+    window.open(path, '_blank', 'noopener,noreferrer');
+  };
+
+  const getAdminManagePath = (): string => {
+    if (activeTab === 'provider') return '/admin/models';
+    if (activeTab === 'mcp') return '/admin/extensions?tab=mcp';
+    if (activeTab === 'skill') return '/admin/extensions?tab=skills';
+    return '/admin/extensions?tab=plugins';
+  };
+
+  const handleOpenAddPersonalMcp = () => {
+    if (!allowUserCustomMcp) {
+      toast.info('当前站点暂未开放用户自定义 MCP 连接器');
       return;
     }
-    setBusyProviderId(provider.meta.id);
-    try {
-      const res = await api.updateProviderConfig(provider.meta.id, { setActive: true });
-      applyProviderUpdate(res.provider, res.activeProviderId);
-      toast.success(`已切换默认模型为「${res.provider.meta.name}」`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '切换默认模型失败';
-      toast.error('切换失败', msg);
-    } finally {
-      setBusyProviderId(null);
+    if (!authenticated) {
+      closeMarketplace();
+      openAuthModal('login', '登录后可接入你私有的远程 MCP 服务（HTTP / SSE）');
+      return;
     }
+    setEditingMcp(null);
+    setMcpDrawerOpen(true);
   };
 
   const handleToggleMcp = async (srv: McpServerItem) => {
-    if (togglingMcpId) return;
+    if (!isPersonalMcp(srv) || srv.canEdit === false || togglingMcpId) return;
     setTogglingMcpId(srv.id);
     try {
       const res = await api.updateMcpServer(srv.id, { enabled: !srv.enabled });
-      setMcpServers(mcpServers.map((item) => (item.id === res.server.id ? res.server : item)));
-      toast.success(
-        res.server.enabled ? `已启用 MCP「${res.server.name}」` : `已停用 MCP「${res.server.name}」`,
-      );
+      setMcpServers(mcpServers.map((item) => (item.id === srv.id ? res.server : item)));
+      toast.success(res.server.enabled ? `已启用个人 MCP「${srv.name}」` : `已停用「${srv.name}」`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '更新 MCP 状态失败';
+      const msg = err instanceof Error ? err.message : '切换 MCP 状态失败';
       toast.error('操作失败', msg);
     } finally {
       setTogglingMcpId(null);
@@ -350,30 +330,18 @@ export function PluginMarketplaceView() {
   };
 
   const handleTestMcp = async (srv: McpServerItem) => {
-    if (testingMcpId) return;
+    if (!isPersonalMcp(srv) || srv.canEdit === false || testingMcpId) return;
     setTestingMcpId(srv.id);
     try {
       const res = await api.testMcpServer(srv.id);
-      setMcpServers(
-        mcpServers.map((item) =>
-          item.id === srv.id
-            ? {
-                ...item,
-                lastStatus: res.ok ? 'connected' : 'error',
-                lastError: res.ok ? null : res.message,
-                lastCheckedAt: Date.now(),
-                cachedTools: res.ok ? res.tools : item.cachedTools,
-              }
-            : item,
-        ),
-      );
       if (res.ok) {
-        toast.success(`「${srv.name}」连接正常`, `发现 ${res.tools.length} 个工具 · ${res.latencyMs}ms`);
+        toast.success(`MCP「${srv.name}」连通正常`, res.message);
       } else {
-        toast.error(`「${srv.name}」连接失败`, res.message);
+        toast.warning(`MCP「${srv.name}」测试未通过`, res.message);
       }
+      await refreshMcpServers();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'MCP 连接测试失败';
+      const msg = err instanceof Error ? err.message : '测试 MCP 连接失败';
       toast.error('测试连接失败', msg);
     } finally {
       setTestingMcpId(null);
@@ -381,93 +349,15 @@ export function PluginMarketplaceView() {
   };
 
   const handleDeleteMcp = async (srv: McpServerItem) => {
+    if (!isPersonalMcp(srv) || srv.canEdit === false) return;
     try {
       await api.deleteMcpServer(srv.id);
       setMcpServers(mcpServers.filter((item) => item.id !== srv.id));
       setConfirmDeleteMcpId(null);
-      toast.success(`已删除 MCP 服务「${srv.name}」`);
+      toast.success(`已删除个人 MCP「${srv.name}」`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '删除 MCP 服务失败';
       toast.error('删除失败', msg);
-    }
-  };
-
-  const executeInstallPlugin = async (
-    item: MarketplaceCatalogItem,
-    confirmCodeExecution = false,
-  ) => {
-    const pluginId = item.manifest.id;
-    if (busyPluginId) return;
-    setBusyPluginId(pluginId);
-    try {
-      const res = await api.installMarketplacePlugin({
-        pluginId,
-        ...(confirmCodeExecution ? { confirmCodeExecution: true } : {}),
-      });
-      const toolCount = res.plugin.runtimeTools?.length ?? 0;
-      const hint =
-        item.manifest.kind === 'template'
-          ? '新模板已同步至首页启动页'
-          : item.manifest.kind === 'skill'
-            ? '新 Skill 已加入技能库'
-            : item.manifest.kind === 'mcp'
-              ? 'MCP 连接器已添加，可立即配置或测试连接'
-              : toolCount > 0
-                ? `已加载 ${toolCount} 个隔离运行时工具`
-                : '插件已安装并启用';
-      toast.success(`已安装「${item.manifest.name}」`, hint);
-      setCodeConfirmItem(null);
-      setCodeConfirmChecked(false);
-      await reloadAllData();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '安装市场插件失败';
-      toast.error('安装失败', msg);
-    } finally {
-      setBusyPluginId(null);
-    }
-  };
-
-  const handleInstallClick = (item: MarketplaceCatalogItem) => {
-    if (item.manifest.requiresCodeExecution || item.manifest.codeUrl) {
-      setCodeConfirmItem(item);
-      setCodeConfirmChecked(false);
-      return;
-    }
-    void executeInstallPlugin(item, false);
-  };
-
-  const handleToggleInstalledPlugin = async (plugin: InstalledPluginItem) => {
-    if (busyPluginId) return;
-    setBusyPluginId(plugin.pluginId);
-    try {
-      await api.updateInstalledPlugin(plugin.pluginId, { enabled: !plugin.enabled });
-      toast.success(
-        !plugin.enabled
-          ? `已启用插件「${plugin.manifest.name}」`
-          : `已停用插件「${plugin.manifest.name}」`,
-      );
-      await reloadAllData();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '切换插件状态失败';
-      toast.error('操作失败', msg);
-    } finally {
-      setBusyPluginId(null);
-    }
-  };
-
-  const handleUninstallPlugin = async (pluginId: string, displayName: string) => {
-    if (busyPluginId) return;
-    setBusyPluginId(pluginId);
-    try {
-      await api.uninstallPlugin(pluginId);
-      setConfirmUninstallId(null);
-      toast.success(`已卸载插件「${displayName}」`);
-      await reloadAllData();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '卸载插件失败';
-      toast.error('卸载失败', msg);
-    } finally {
-      setBusyPluginId(null);
     }
   };
 
@@ -477,16 +367,15 @@ export function PluginMarketplaceView() {
     const modelName =
       typeof provider.config.model === 'string' && provider.config.model
         ? provider.config.model
-        : provider.meta.defaultModels[0]?.id ?? null;
-    const isBusy = busyProviderId === provider.meta.id;
+        : null;
 
     return (
       <div
-        key={`provider-${provider.meta.id}`}
+        key={`prov-${provider.meta.id}`}
         className={cn(
           'flex flex-col justify-between rounded-xl border bg-[var(--bg-surface)] p-4 transition-colors',
           isActive
-            ? 'border-[var(--border-strong)] shadow-xs'
+            ? 'border-[var(--accent-focus)]/50'
             : 'border-[var(--border-subtle)] hover:border-[var(--border-default)]',
         )}
       >
@@ -520,7 +409,7 @@ export function PluginMarketplaceView() {
                       : 'bg-[var(--accent-soft)] text-[var(--accent-focus)]',
                   )}
                 >
-                  {provider.meta.isBuiltin ? '内置模型' : '扩展插件'}
+                  {provider.meta.isBuiltin ? '平台托管' : '扩展插件'}
                 </span>
                 {isActive && (
                   <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
@@ -545,26 +434,27 @@ export function PluginMarketplaceView() {
 
         <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           <span className="text-[11px] text-[var(--text-muted)]">
-            {isConfigured ? '已就绪' : '待配置密钥'}
+            {isConfigured ? '平台已就绪' : '待后台配置'}
           </span>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => openModelSettings(provider.meta.id)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-            >
-              <Settings2 className="h-3 w-3" />
-              <span>配置</span>
-            </button>
-            {!isActive && (
+            {authenticated && siteConfig?.allowUserByok !== false && (
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => void handleSetDefaultProvider(provider)}
-                className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                onClick={() => openModelSettings(undefined, 'byok')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
               >
-                {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>设为默认</span>
+                <KeyRound className="h-3 w-3" />
+                <span>个人 Key</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => openAdminUrl('/admin/models')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <span>后台配置</span>
+                <ExternalLink className="h-3 w-3" />
               </button>
             )}
           </div>
@@ -574,6 +464,8 @@ export function PluginMarketplaceView() {
   };
 
   const renderMcpServerCard = (srv: McpServerItem) => {
+    const personal = isPersonalMcp(srv);
+    const editable = personal && srv.canEdit !== false;
     const isTesting = testingMcpId === srv.id;
     const isToggling = togglingMcpId === srv.id;
     const isConfirmDelete = confirmDeleteMcpId === srv.id;
@@ -613,38 +505,64 @@ export function PluginMarketplaceView() {
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                 <span className="font-mono text-[10.5px] text-[var(--text-muted)]">/{srv.slug}</span>
-                <span className="rounded border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-focus)]">
+                {personal ? (
+                  <span className="inline-flex items-center gap-0.5 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
+                    <User className="h-2.5 w-2.5" />
+                    <span>个人私有</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                    <Globe className="h-2.5 w-2.5" />
+                    <span>全站公共</span>
+                  </span>
+                )}
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-secondary)]">
                   {formatTransportLabel(srv.transport)}
                 </span>
-                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                   {formatApprovalPolicyLabel(srv.approvalPolicy)}
                 </span>
               </div>
             </div>
 
-            <button
-              type="button"
-              role="switch"
-              aria-checked={srv.enabled}
-              disabled={isToggling}
-              title={srv.enabled ? '点击停用' : '点击启用'}
-              onClick={() => void handleToggleMcp(srv)}
-              className={cn(
-                'relative mt-0.5 h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-50',
-                srv.enabled ? 'bg-[var(--status-success)]' : 'bg-[var(--border-strong)]',
-              )}
-            >
+            {editable ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={srv.enabled}
+                disabled={isToggling}
+                title={srv.enabled ? '点击停用' : '点击启用'}
+                onClick={() => void handleToggleMcp(srv)}
+                className={cn(
+                  'relative mt-0.5 h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-50',
+                  srv.enabled ? 'bg-[var(--status-success)]' : 'bg-[var(--border-strong)]',
+                )}
+              >
+                <span
+                  className={cn(
+                    'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                    srv.enabled && 'translate-x-3.5',
+                  )}
+                />
+              </button>
+            ) : (
               <span
                 className={cn(
-                  'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
-                  srv.enabled && 'translate-x-3.5',
+                  'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                  srv.enabled
+                    ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]',
                 )}
-              />
-            </button>
+              >
+                {srv.enabled ? '已启用' : '已停用'}
+              </span>
+            )}
           </div>
 
           <p className="text-[12px] leading-relaxed text-[var(--text-secondary)] line-clamp-2">
-            {srv.description || srv.endpointUrl || `${srv.command ?? ''} ${srv.args.join(' ')}`}
+            {srv.description ||
+              (personal ? srv.endpointUrl : null) ||
+              '由站点管理员统一托管的公共 MCP 工具服务，可在对话输入框直接勾选启用'}
           </p>
 
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
@@ -660,7 +578,7 @@ export function PluginMarketplaceView() {
             )}
           </div>
 
-          {srv.lastError && (
+          {personal && srv.lastError && (
             <div className="flex items-start gap-1.5 rounded-md border border-[var(--status-danger)]/25 bg-[var(--status-danger-soft)] px-2 py-1 text-[11px] text-[var(--status-danger)]">
               <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
               <span className="line-clamp-2 break-words">{srv.lastError}</span>
@@ -668,128 +586,78 @@ export function PluginMarketplaceView() {
           )}
         </div>
 
-        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-          {isConfirmDelete ? (
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-[var(--status-danger)]">确认删除？</span>
+        {editable ? (
+          <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+            {isConfirmDelete ? (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-[var(--status-danger)]">确认删除？</span>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteMcp(srv)}
+                  className="rounded bg-[var(--status-danger)] px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer"
+                >
+                  删除
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteMcpId(null)}
+                  className="rounded border border-[var(--border-default)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={() => void handleDeleteMcp(srv)}
-                className="rounded bg-[var(--status-danger)] px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer"
+                onClick={() => setConfirmDeleteMcpId(srv.id)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
               >
-                删除
+                <Trash2 className="h-3 w-3" />
+                <span>删除</span>
+              </button>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isTesting}
+                onClick={() => void handleTestMcp(srv)}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {isTesting ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                <span>测试连接</span>
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmDeleteMcpId(null)}
-                className="rounded border border-[var(--border-default)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] cursor-pointer"
+                onClick={() => {
+                  setEditingMcp(srv);
+                  setMcpDrawerOpen(true);
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
               >
-                取消
+                <Settings2 className="h-3 w-3" />
+                <span>编辑</span>
               </button>
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteMcpId(srv.id)}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
-            >
-              <Trash2 className="h-3 w-3" />
-              <span>删除</span>
-            </button>
-          )}
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={isTesting}
-              onClick={() => void handleTestMcp(srv)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {isTesting ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3 w-3" />
-              )}
-              <span>测试连接</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingMcp(srv);
-                setMcpDrawerOpen(true);
-              }}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-            >
-              <Settings2 className="h-3 w-3" />
-              <span>配置</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  const renderInstalledPluginControls = (plugin: InstalledPluginItem) => {
-    const busy = busyPluginId === plugin.pluginId;
-    const confirming = confirmUninstallId === plugin.pluginId;
-
-    return (
-      <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={plugin.enabled}
-            disabled={busy}
-            title={plugin.enabled ? '点击停用' : '点击启用'}
-            onClick={() => void handleToggleInstalledPlugin(plugin)}
-            className={cn(
-              'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer disabled:opacity-50',
-              plugin.enabled ? 'bg-[var(--status-success)]' : 'bg-[var(--border-strong)]',
-            )}
-          >
-            <span
-              className={cn(
-                'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
-                plugin.enabled && 'translate-x-3.5',
-              )}
-            />
-          </button>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            {plugin.enabled ? '已启用' : '已停用'}
-          </span>
-        </div>
-
-        {confirming ? (
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleUninstallPlugin(plugin.pluginId, plugin.manifest.name)}
-              className="inline-flex h-6.5 items-center gap-1 rounded bg-[var(--status-danger)] px-2 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
-            >
-              {busy && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>确认卸载</span>
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirmUninstallId(null)}
-              className="inline-flex h-6.5 items-center rounded border border-[var(--border-default)] px-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer"
-            >
-              取消
-            </button>
           </div>
         ) : (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setConfirmUninstallId(plugin.pluginId)}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] transition-colors cursor-pointer"
-          >
-            <Trash2 className="h-3 w-3" />
-            <span>卸载</span>
-          </button>
+          <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
+            <span>对话输入框中可直接勾选启用</span>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => openAdminUrl('/admin/extensions?tab=mcp')}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+              >
+                <span>后台管理</span>
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            )}
+          </div>
         )}
       </div>
     );
@@ -799,7 +667,6 @@ export function PluginMarketplaceView() {
     const { manifest } = item;
     const installed = installedMap.get(manifest.id) ?? item.installedPlugin;
     const isInstalled = Boolean(installed || item.installed);
-    const busy = busyPluginId === manifest.id;
     const runtimeTools = installed?.runtimeTools ?? [];
     const needsCodeAuth = Boolean(manifest.requiresCodeExecution || manifest.codeUrl);
 
@@ -818,7 +685,7 @@ export function PluginMarketplaceView() {
                 {isInstalled && (
                   <span className="inline-flex items-center gap-0.5 rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
                     <Check className="h-2.5 w-2.5" />
-                    <span>已安装</span>
+                    <span>全站已安装</span>
                   </span>
                 )}
               </div>
@@ -833,7 +700,7 @@ export function PluginMarketplaceView() {
 
             {needsCodeAuth && (
               <span
-                title="包含第三方 JS 代码，将在独立隔离 Node 子进程中运行"
+                title="包含服务端隔离 JS 代码插件，仅管理员可在后台授权安装"
                 className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warning)]"
               >
                 <Code2 className="h-2.5 w-2.5" />
@@ -846,17 +713,11 @@ export function PluginMarketplaceView() {
             {manifest.description}
           </p>
 
-          {/* 按插件类型展示专属元数据 */}
           {manifest.mcpPreset && (
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
               <span className="rounded border border-[var(--accent-focus)]/25 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[var(--accent-focus)]">
                 MCP · {formatTransportLabel(manifest.mcpPreset.transport)}
               </span>
-              {manifest.mcpPreset.endpointUrl && (
-                <span className="truncate font-mono text-[var(--text-muted)]">
-                  {manifest.mcpPreset.endpointUrl}
-                </span>
-              )}
             </div>
           )}
 
@@ -895,7 +756,6 @@ export function PluginMarketplaceView() {
             </div>
           )}
 
-          {/* 已发现运行时工具预览 */}
           {runtimeTools.length > 0 && (
             <div className="space-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
               <div className="flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)]">
@@ -915,7 +775,6 @@ export function PluginMarketplaceView() {
             </div>
           )}
 
-          {/* 标签行 */}
           {manifest.tags.length > 0 && (
             <div className="flex flex-wrap items-center gap-1">
               {manifest.tags.slice(0, 4).map((tag) => (
@@ -930,24 +789,25 @@ export function PluginMarketplaceView() {
           )}
         </div>
 
-        {installed ? (
-          renderInstalledPluginControls(installed)
-        ) : (
-          <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-            <span className="truncate text-[10.5px] text-[var(--text-muted)]">
-              来源：{item.registryName}
-            </span>
+        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+          <span className="truncate text-[10.5px] text-[var(--text-muted)]">
+            {isInstalled
+              ? installed?.enabled !== false
+                ? '全站已启用'
+                : '全站已停用'
+              : `来源：${item.registryName} · 管理员可在后台安装`}
+          </span>
+          {isAdmin && (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => handleInstallClick(item)}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+              onClick={() => openAdminUrl('/admin/extensions?tab=plugins')}
+              className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
-              <span>{needsCodeAuth ? '安全授权并安装' : '一键安装'}</span>
+              <span>后台管理</span>
+              <ExternalLink className="h-2.5 w-2.5" />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   };
@@ -967,19 +827,13 @@ export function PluginMarketplaceView() {
                   {plugin.manifest.name}
                 </h4>
                 <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
-                  本地上传 JS
+                  扩展 JS 插件
                 </span>
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <span className="font-mono">{plugin.pluginId}</span>
                 <span>·</span>
                 <span className="font-mono">v{plugin.version}</span>
-                {plugin.codeSha256 && (
-                  <>
-                    <span>·</span>
-                    <span className="font-mono">sha256:{plugin.codeSha256.slice(0, 10)}</span>
-                  </>
-                )}
               </div>
             </div>
           </div>
@@ -987,19 +841,6 @@ export function PluginMarketplaceView() {
           <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
             {plugin.manifest.description}
           </p>
-
-          {plugin.permissions.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
-              {plugin.permissions.map((perm) => (
-                <span
-                  key={perm}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
-                >
-                  {perm}
-                </span>
-              ))}
-            </div>
-          )}
 
           {tools.length > 0 && (
             <div className="space-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
@@ -1021,16 +862,28 @@ export function PluginMarketplaceView() {
           )}
         </div>
 
-        {renderInstalledPluginControls(plugin)}
+        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
+          <span>{plugin.enabled ? '全站已启用' : '全站已停用'}</span>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openAdminUrl('/admin/extensions?tab=plugins')}
+              className="inline-flex items-center gap-1 font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+            >
+              <span>后台管理</span>
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
     );
   };
 
   const TABS: Array<{ id: MarketplaceTab; label: string; Icon: typeof Blocks }> = [
     { id: 'all', label: '全部', Icon: Blocks },
-    { id: 'provider', label: 'AI 模型', Icon: Cpu },
     { id: 'mcp', label: 'MCP 连接器', Icon: Plug },
     { id: 'skill', label: 'Skill 技能', Icon: Sparkles },
+    { id: 'provider', label: 'AI 模型', Icon: Cpu },
     { id: 'tool', label: '工具插件', Icon: Puzzle },
     { id: 'template', label: '模板包', Icon: LayoutTemplate },
   ];
@@ -1043,8 +896,8 @@ export function PluginMarketplaceView() {
 
   const hasAnyVisible =
     (showProviderSection && tabCounts.provider > 0) ||
-    (showMcpSection && tabCounts.mcp > 0) ||
-    (showSkillSection && tabCounts.skill > 0) ||
+    (showMcpSection && (tabCounts.mcp > 0 || activeTab === 'mcp')) ||
+    (showSkillSection && (tabCounts.skill > 0 || activeTab === 'skill')) ||
     (showToolSection && tabCounts.tool > 0) ||
     (showTemplateSection && tabCounts.template > 0);
 
@@ -1067,7 +920,7 @@ export function PluginMarketplaceView() {
           <div className="flex items-center gap-2">
             <Blocks className="h-4 w-4 text-[var(--text-primary)]" />
             <h1 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
-              插件与能力市场
+              能力与扩展中心
             </h1>
           </div>
         </div>
@@ -1093,42 +946,41 @@ export function PluginMarketplaceView() {
           )}
         </div>
 
-        {/* 右侧操作按钮 */}
+        {/* 右侧操作按钮：普通用户可上传/管理个人 Skill 与远程 MCP；管理员可一键跳后台 */}
         <div className="flex flex-wrap items-center gap-2 order-2 md:order-3">
-          <button
-            type="button"
-            onClick={() => {
-              setEditingMcp(null);
-              setMcpDrawerOpen(true);
-            }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>接入 MCP</span>
-          </button>
+          {allowUserCustomMcp && (
+            <button
+              type="button"
+              onClick={handleOpenAddPersonalMcp}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>接入个人 MCP</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setUploadModalOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-          >
-            <Code2 className="h-3.5 w-3.5" />
-            <span>上传 JS 插件</span>
-          </button>
+          {allowUserCustomSkills && (
+            <button
+              type="button"
+              onClick={() => setSkillsModalOpen(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>个人 Skill 管理</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setRegistriesModalOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-          >
-            <Globe className="h-3.5 w-3.5" />
-            <span>远程源管理</span>
-            {registries.length > 0 && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-primary)]">
-                {registries.length}
-              </span>
-            )}
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openAdminUrl(getAdminManagePath())}
+              title="前往管理后台统一管理全站模型 API、公共 Skill/MCP 与插件市场"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+            >
+              <span>后台管理</span>
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -1171,7 +1023,7 @@ export function PluginMarketplaceView() {
           type="button"
           disabled={catalogLoading}
           onClick={() => void reloadAllData()}
-          title="刷新插件与连接器状态"
+          title="刷新能力与连接器状态"
           className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <RefreshCw className={cn('h-3 w-3', catalogLoading && 'animate-spin')} />
@@ -1185,24 +1037,118 @@ export function PluginMarketplaceView() {
           {catalogLoading && catalogItems.length === 0 && providers.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-20 text-[13px] text-[var(--text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
-              <span>正在加载插件市场目录…</span>
+              <span>正在加载能力与扩展目录…</span>
             </div>
           ) : !hasAnyVisible ? (
             <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] py-16 text-center">
               <Blocks className="h-6 w-6 text-[var(--text-muted)]" />
               <p className="text-[13px] font-medium text-[var(--text-primary)]">
-                未找到匹配的插件或扩展能力
+                未找到匹配的扩展能力
               </p>
               <p className="text-[12px] text-[var(--text-muted)]">
-                可调整搜索关键词，或点击右上角接入自定义 MCP / 上传 JS 代码插件。
+                可调整搜索关键词，或点击右上角接入个人远程 MCP / 上传个人 Skill 技能包。
               </p>
             </div>
           ) : (
             <>
-              {/* 1. AI 模型分区 */}
+              {/* 1. MCP 连接器分区 */}
+              {showMcpSection && (tabCounts.mcp > 0 || activeTab === 'mcp') && (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Plug className="h-4 w-4 text-[var(--accent-focus)]" />
+                      <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        MCP 连接器
+                      </h2>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        可用 {filteredMcpServers.length} 个（含个人私有 {personalMcpCount} 个）
+                      </span>
+                    </div>
+                    {allowUserCustomMcp && (
+                      <button
+                        type="button"
+                        onClick={handleOpenAddPersonalMcp}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>接入个人远程 MCP</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {filteredMcpServers.length > 0 && (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                      {filteredMcpServers.map((srv) => renderMcpServerCard(srv))}
+                    </div>
+                  )}
+
+                  {catalogByKind.mcp.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11.5px] font-medium text-[var(--text-muted)]">
+                        官方 MCP 配方目录（管理员在后台统一安装）
+                      </div>
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                        {catalogByKind.mcp.map((item) => renderCatalogCard(item))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeTab === 'mcp' &&
+                    filteredMcpServers.length === 0 &&
+                    catalogByKind.mcp.length === 0 && (
+                      <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
+                        暂未配置 MCP 连接器，点击右上角「+ 接入个人远程 MCP」即可连接你的 HTTP / SSE 工具服务。
+                      </div>
+                    )}
+                </section>
+              )}
+
+              {/* 2. Skill 技能分区 */}
+              {showSkillSection && (tabCounts.skill > 0 || activeTab === 'skill') && (
+                <section className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-[var(--text-secondary)]" />
+                      <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        Skill 技能包
+                      </h2>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        可用 {skills.length} 个（含个人私有 {personalSkillCount} 个）
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setSkillsModalOpen(true)}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Terminal className="h-3 w-3" />
+                      <span>
+                        {allowUserCustomSkills
+                          ? '管理 / 上传个人 Skill 包 (.zip)'
+                          : '查看全部可用 Skill'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {catalogByKind.skill.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                      {catalogByKind.skill.map((item) => renderCatalogCard(item))}
+                    </div>
+                  ) : (
+                    activeTab === 'skill' && (
+                      <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
+                        当前已加载 {skills.length} 个 Skill，点击右上角可新建、编辑或上传你的个人 .zip 技能包。
+                      </div>
+                    )
+                  )}
+                </section>
+              )}
+
+              {/* 3. AI 模型引擎只读概览分区 */}
               {showProviderSection && tabCounts.provider > 0 && (
                 <section className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Cpu className="h-4 w-4 text-[var(--text-secondary)]" />
                       <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
@@ -1217,7 +1163,7 @@ export function PluginMarketplaceView() {
                       onClick={() => openModelSettings()}
                       className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      <span>打开完整模型配置</span>
+                      <span>配置个人 Key / 查看托管状态</span>
                       <ExternalLink className="h-3 w-3" />
                     </button>
                   </div>
@@ -1230,124 +1176,30 @@ export function PluginMarketplaceView() {
                 </section>
               )}
 
-              {/* 2. MCP 连接器分区 */}
-              {showMcpSection && (tabCounts.mcp > 0 || activeTab === 'mcp') && (
-                <section className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Plug className="h-4 w-4 text-[var(--accent-focus)]" />
-                      <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        MCP 连接器
-                      </h2>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                        {filteredMcpServers.length} 已配置 · {catalogByKind.mcp.length} 市场配方
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingMcp(null);
-                        setMcpDrawerOpen(true);
-                      }}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                    >
-                      <Plus className="h-3 w-3" />
-                      <span>接入 MCP 服务</span>
-                    </button>
-                  </div>
-
-                  {filteredMcpServers.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="text-[11.5px] font-medium text-[var(--text-muted)]">
-                        已配置的 MCP 服务
-                      </div>
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                        {filteredMcpServers.map((srv) => renderMcpServerCard(srv))}
-                      </div>
-                    </div>
-                  )}
-
-                  {catalogByKind.mcp.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="text-[11.5px] font-medium text-[var(--text-muted)]">
-                        市场 MCP 配方（一键安装接入）
-                      </div>
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                        {catalogByKind.mcp.map((item) => renderCatalogCard(item))}
-                      </div>
-                    </div>
-                  )}
-
-                  {activeTab === 'mcp' &&
-                    filteredMcpServers.length === 0 &&
-                    catalogByKind.mcp.length === 0 && (
-                      <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                        暂未配置 MCP 连接器，点击右上角「+ 接入 MCP」即可连接外部工具。
-                      </div>
-                    )}
-                </section>
-              )}
-
-              {/* 3. Skill 技能分区 */}
-              {showSkillSection && (tabCounts.skill > 0 || activeTab === 'skill') && (
-                <section className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="h-4 w-4 text-[var(--text-secondary)]" />
-                      <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        Skill 技能包
-                      </h2>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                        本地已加载 {skills.length} 个 · 市场可安装 {catalogByKind.skill.length} 个
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setSkillsModalOpen(true)}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                    >
-                      <Terminal className="h-3 w-3" />
-                      <span>管理 / 上传本地 Skill 包 (.zip)</span>
-                    </button>
-                  </div>
-
-                  {catalogByKind.skill.length > 0 ? (
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                      {catalogByKind.skill.map((item) => renderCatalogCard(item))}
-                    </div>
-                  ) : (
-                    activeTab === 'skill' && (
-                      <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                        暂无额外市场 Skill 配方，可点击右上角管理或上传本地 .zip 技能包。
-                      </div>
-                    )
-                  )}
-                </section>
-              )}
-
-              {/* 4. 工具插件（含第三方 JS 代码插件）分区 */}
+              {/* 4. 工具插件分区（只读展示，安装与上传收归 /admin/extensions） */}
               {showToolSection && (tabCounts.tool > 0 || activeTab === 'tool') && (
                 <section className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Puzzle className="h-4 w-4 text-[var(--text-secondary)]" />
                       <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        工具插件（隔离 JS 运行时）
+                        工具插件（服务端隔离运行时）
                       </h2>
                       <span className="font-mono text-[11px] text-[var(--text-muted)]">
                         {tabCounts.tool}
                       </span>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setUploadModalOpen(true)}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                    >
-                      <Code2 className="h-3 w-3" />
-                      <span>+ 上传 JS 插件</span>
-                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => openAdminUrl('/admin/extensions?tab=plugins')}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      >
+                        <Code2 className="h-3 w-3" />
+                        <span>前往后台上传 / 安装</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
 
                   {tabCounts.tool > 0 ? (
@@ -1358,7 +1210,7 @@ export function PluginMarketplaceView() {
                   ) : (
                     activeTab === 'tool' && (
                       <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                        暂无已安装或市场工具插件，点击「+ 上传 JS 插件」即可挂载隔离运行的 .mjs 工具插件。
+                        暂无已安装的扩展工具插件（服务端代码插件由管理员在管理后台统一审核安装）。
                       </div>
                     )
                   )}
@@ -1375,9 +1227,6 @@ export function PluginMarketplaceView() {
                     </h2>
                     <span className="font-mono text-[11px] text-[var(--text-muted)]">
                       {catalogByKind.template.length}
-                    </span>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      · 安装后即时同步至首页启动页
                     </span>
                   </div>
 
@@ -1399,10 +1248,12 @@ export function PluginMarketplaceView() {
         </div>
       </div>
 
-      {/* 子抽屉 / 弹层 */}
+      {/* 个人远程 MCP 配置抽屉（严格禁用 STDIO，仅允许公网 HTTP/SSE） */}
       <McpServerDrawer
         open={mcpDrawerOpen}
         server={editingMcp}
+        scope="personal"
+        allowStdio={false}
         onClose={() => {
           setMcpDrawerOpen(false);
           setEditingMcp(null);
@@ -1417,156 +1268,6 @@ export function PluginMarketplaceView() {
           void refreshMcpServers();
         }}
       />
-
-      <CodePluginUploadModal
-        open={uploadModalOpen}
-        onClose={() => setUploadModalOpen(false)}
-        onUploaded={() => {
-          void reloadAllData();
-        }}
-      />
-
-      <RemoteRegistriesModal
-        open={registriesModalOpen}
-        registries={registries}
-        onClose={() => setRegistriesModalOpen(false)}
-        onChanged={reloadAllData}
-      />
-
-      {/* 第三方 JS 代码执行显式安全授权确认对话框 */}
-      {codeConfirmItem && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
-          onClick={() => {
-            if (!busyPluginId) {
-              setCodeConfirmItem(null);
-              setCodeConfirmChecked(false);
-            }
-          }}
-        >
-          <div
-            className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--status-warning)]/60 bg-[var(--bg-surface)] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[var(--status-warning)]/25 bg-[var(--status-warning-soft)]/55 px-5 py-3.5">
-              <div className="flex items-start gap-2.5">
-                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning)]" />
-                <div>
-                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                    第三方 JS 代码插件安全授权确认
-                  </h3>
-                  <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                    该插件包含可执行 JavaScript 代码，需您核实来源与权限后方可安装启用。
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={Boolean(busyPluginId)}
-                onClick={() => {
-                  setCodeConfirmItem(null);
-                  setCodeConfirmChecked(false);
-                }}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-3.5 text-[12px]">
-              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[var(--text-muted)]">插件名称</span>
-                  <span className="font-semibold text-[var(--text-primary)]">
-                    {codeConfirmItem.manifest.name}{' '}
-                    <span className="font-mono font-normal text-[11px] text-[var(--text-muted)]">
-                      ({codeConfirmItem.manifest.id}@{codeConfirmItem.manifest.version})
-                    </span>
-                  </span>
-                </div>
-
-                <div className="flex items-start justify-between gap-3">
-                  <span className="shrink-0 text-[var(--text-muted)]">代码来源</span>
-                  <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                    {codeConfirmItem.manifest.codeUrl || `内置市场 (${codeConfirmItem.registryName})`}
-                  </span>
-                </div>
-
-                <div className="flex items-start justify-between gap-3">
-                  <span className="shrink-0 text-[var(--text-muted)]">SHA-256 摘要</span>
-                  <span className="break-all text-right font-mono text-[10.5px] text-[var(--text-secondary)]">
-                    {codeConfirmItem.manifest.sha256 || '安装时服务端实时校验摘要'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  声明权限清单
-                </div>
-                {codeConfirmItem.manifest.permissions &&
-                codeConfirmItem.manifest.permissions.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {codeConfirmItem.manifest.permissions.map((perm) => (
-                      <span
-                        key={perm}
-                        className="rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
-                      >
-                        {PERMISSION_LABELS[perm] ?? perm}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)]">
-                    未申请额外系统权限（纯计算 / 数据处理）
-                  </div>
-                )}
-              </div>
-
-              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                安全隔离机制：该插件代码仅在独立的 Node.js 子进程中按需加载执行，与主服务进程隔离，受执行超时与输出体积上限约束；您可随时在市场中一键停用或卸载。
-              </div>
-
-              <label className="flex items-start gap-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={codeConfirmChecked}
-                  onChange={(e) => setCodeConfirmChecked(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--action-primary-bg)] cursor-pointer"
-                />
-                <span className="text-[12px] leading-snug text-[var(--text-primary)]">
-                  我已核实上述插件来源、摘要与权限清单，确认授权在隔离独立子进程中执行该插件代码。
-                </span>
-              </label>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
-              <button
-                type="button"
-                disabled={Boolean(busyPluginId)}
-                onClick={() => {
-                  setCodeConfirmItem(null);
-                  setCodeConfirmChecked(false);
-                }}
-                className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={!codeConfirmChecked || Boolean(busyPluginId)}
-                onClick={() => void executeInstallPlugin(codeConfirmItem, true)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-              >
-                {busyPluginId === codeConfirmItem.manifest.id && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                )}
-                <span>确认授权并安装</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

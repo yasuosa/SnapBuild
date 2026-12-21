@@ -16,7 +16,11 @@ import {
 import { getGuestTrialRemaining, getTodayYmd } from '../services/quotaService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
-import { isAdminRequest } from './adminRoleGuard.js';
+import {
+  hasAdminSessionCookie,
+  isAdminConsoleRequest,
+  isAdminRequest,
+} from './adminRoleGuard.js';
 import {
   buildSetCookieString,
   getAnonId,
@@ -329,7 +333,7 @@ type GuestTrialAccessDecision = 'allow' | 'trial_exceeded' | 'auth_required';
  * 强制登录模式下若管理员开放游客体验配额（allowGuestTrialRuns > 0）：
  * - 新建会话、发起生成仅在剩余体验次数（anonId 与 IP 哈希双维最小值）> 0 时放行，否则返回 GUEST_TRIAL_EXCEEDED；
  * - 严禁放行 POST/DELETE /api/attachments（游客试跑仅允许纯文本，杜绝匿名循环上传打满磁盘）；
- * - 查询活跃任务、续流、取消、审批与查看工作区结果，在剩余次数 > 0 或当日已启动过体验任务时放行；
+ * - 查询活跃任务、续流、取消、审批、反问回复、暂停提问续跑与查看工作区结果，在剩余次数 > 0 或当日已启动过体验任务时放行（其中 continue 路由在 prepareContinueGeneration 内严格兜底仅允许游客恢复 awaiting_question，禁止普通步数续跑）；
  * - 严禁放行 /api/admin/*、/api/profile/*、分享复刻及任何全局配置写接口。
  */
 function evaluateGuestTrialRoute(
@@ -375,7 +379,9 @@ function evaluateGuestTrialRoute(
     (upperMethod === 'POST' &&
       (/^\/api\/runs\/[^/]+\/cancel$/.test(normalizedPath) ||
         /^\/api\/sessions\/[^/]+\/active-run\/cancel$/.test(normalizedPath) ||
-        /^\/api\/runs\/[^/]+\/approvals\/[^/]+$/.test(normalizedPath)));
+        /^\/api\/runs\/[^/]+\/approvals\/[^/]+$/.test(normalizedPath) ||
+        /^\/api\/runs\/[^/]+\/questions\/[^/]+$/.test(normalizedPath) ||
+        /^\/api\/sessions\/[^/]+\/runs\/[^/]+\/continue$/.test(normalizedPath)));
 
   if (!isReadOrResumeRoute) {
     return 'auth_required';
@@ -481,6 +487,12 @@ export const userAuthMiddleware: MiddlewareHandler = async (c, next) => {
       !isPublicWhitelistedRoute(c.req.method, normalizedPath) &&
       !(isAdminRequest(c) && isGlobalAdminConfigRoute(normalizedPath))
     ) {
+      if (
+        isGlobalAdminConfigRoute(normalizedPath) &&
+        (isAdminConsoleRequest(c) || hasAdminSessionCookie(c))
+      ) {
+        throw new AppError(401, 'ADMIN_UNAUTHORIZED', '管理员未登录或会话已过期，请重新登录');
+      }
       if (siteConfig.allowGuestTrialRuns > 0) {
         const anonId = getAnonId(c);
         const ipHash = hashIp(getClientIp(c));
