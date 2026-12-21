@@ -406,7 +406,7 @@ function ExploreCardCover({ item }: { item: PublicShowcaseItem }) {
       <ExploreLiveThumbnail item={item} />
 
       {/* 顶角状态标识（实时缩略图之上仍保持可见） */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-2 p-3.5">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 p-3.5">
         <div className="flex items-center gap-1.5">
           {item.featured && (
             <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-focus)]/30 bg-[var(--bg-surface)]/92 px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--accent-focus)] shadow-xs backdrop-blur-xs">
@@ -421,7 +421,7 @@ function ExploreCardCover({ item }: { item: PublicShowcaseItem }) {
       </div>
 
       {/* 悬停快速预览浮层 */}
-      <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[var(--bg-canvas)]/28 opacity-0 backdrop-blur-[1.5px] transition-opacity duration-200 group-hover:opacity-100">
+      <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-[var(--bg-canvas)]/28 opacity-0 backdrop-blur-[1.5px] transition-opacity duration-200 group-hover:opacity-100">
         <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] shadow-md">
           <Eye className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
           <span>快速预览</span>
