@@ -7,12 +7,10 @@ import {
   ClipboardList,
   Clock,
   Compass,
-  Cpu,
   Eye,
   FolderUp,
   GitFork,
   Heart,
-  KeyRound,
   Layers,
   Loader2,
   Paperclip,
@@ -45,6 +43,7 @@ import {
   useWorkspaceStore,
 } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from '../chat/AttachmentTray';
+import { ComposerModelPill } from '../chat/ComposerModelPill';
 import {
   insertTranscriptAtTextareaCursor,
   VoiceInputButton,
@@ -206,15 +205,12 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
     return [...builtinList, ...marketList];
   }, [customTemplates]);
 
-  const activeProvider =
-    providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
   const draftRouting = resolveEffectivePlatformRouting({
     providers,
     activeProviderId,
     modelRouting,
     sessionOverride: sessionRoutingOverrides[DRAFT_ROUTING_KEY],
   });
-  const providerReady = draftRouting.execution.ready && draftRouting.thinking.ready;
   const isByokActive = Boolean(authenticated && quota?.isByokActive);
 
   // 未登录且开启强制登录：无试玩余额时走延迟登录拦截，有试玩余额时直接放行并提示剩余次数
@@ -688,40 +684,11 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   <span>Skill{selectedSkillSlugs.length > 0 ? ` (${selectedSkillSlugs.length})` : ''}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  title={
-                    isByokActive
-                      ? '当前使用个人 Key 模式，点击配置模型与本会话分工'
-                      : draftRouting.isDualDistinct
-                        ? `思考/规划：${draftRouting.thinking.providerName}${draftRouting.thinking.model ? ` (${draftRouting.thinking.model})` : ''}\n执行/写码：${draftRouting.execution.providerName}${draftRouting.execution.model ? ` (${draftRouting.execution.model})` : ''}`
-                        : '配置或切换 AI 模型与角色分工'
-                  }
-                  className="hidden sm:inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                >
-                  <span
-                    className={cn(
-                      'h-1.5 w-1.5 shrink-0 rounded-full',
-                      isByokActive || providerReady
-                        ? 'bg-[var(--status-success)]'
-                        : 'bg-[var(--status-warning)]',
-                    )}
-                  />
-                  {isByokActive ? (
-                    <KeyRound className="h-3 w-3 shrink-0 text-[var(--status-success)]" />
-                  ) : (
-                    <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                  )}
-                  <span className="truncate">
-                    {isByokActive
-                      ? '个人 Key 模式'
-                      : draftRouting.isDualDistinct
-                        ? '思考/执行双模型'
-                        : draftRouting.execution.providerName ||
-                          (activeProvider ? activeProvider.meta.name : '内置演示模式')}
-                  </span>
-                </button>
+                <ComposerModelPill
+                  routingKey={DRAFT_ROUTING_KEY}
+                  disabled={submitting}
+                  className="rounded-full bg-[var(--bg-subtle)]"
+                />
               </div>
 
               <div className="ml-auto flex items-center gap-2">

@@ -1465,13 +1465,19 @@ export function ModelSettingsModal() {
                   </div>
 
                   {!isPersonalByokActive && effectivePlatformRouting.isDualDistinct && (
-                    <span className="truncate font-mono text-[10px] text-[var(--accent-focus)]">
-                      {effectivePlatformRouting.thinking.model ||
-                        effectivePlatformRouting.thinking.providerName}{' '}
-                      →{' '}
-                      {effectivePlatformRouting.execution.model ||
-                        effectivePlatformRouting.execution.providerName}
-                    </span>
+                    effectiveDualAgentEnabled ? (
+                      <span className="truncate font-mono text-[10px] text-[var(--accent-focus)]">
+                        {effectivePlatformRouting.thinking.model ||
+                          effectivePlatformRouting.thinking.providerName}{' '}
+                        →{' '}
+                        {effectivePlatformRouting.execution.model ||
+                          effectivePlatformRouting.execution.providerName}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 whitespace-nowrap text-[10px] text-[var(--text-muted)]">
+                        已关闭
+                      </span>
+                    )
                   )}
                 </div>
 

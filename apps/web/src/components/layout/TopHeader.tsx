@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  Cpu,
   KeyRound,
   Layers,
   Loader2,
@@ -28,12 +27,7 @@ import {
 import { cn } from '../../lib/cn';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useThemeStore } from '../../stores/useThemeStore';
-import {
-  DRAFT_ROUTING_KEY,
-  resolveEffectivePlatformRouting,
-  sanitizeSessionRoutingOverride,
-  useWorkspaceStore,
-} from '../../stores/useWorkspaceStore';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 import { UserAvatar } from '../auth/UserAvatar';
 import { StackBadge } from '../common/StackBadge';
 import { SharePopover } from '../share/SharePopover';
@@ -46,13 +40,6 @@ function formatCompactTokens(value: number): string {
   return String(Math.round(value));
 }
 
-function shortenModelLabel(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  const withoutVendor = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
-  return withoutVendor.replace(/-\d{8}$/, '');
-}
-
 export interface TopHeaderProps {
   onNavigate?: (path: string) => void;
 }
@@ -63,16 +50,11 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
   const sessionShares = useWorkspaceStore((s) => s.sessionShares);
   const sharePopoverOpen = useWorkspaceStore((s) => s.sharePopoverOpen);
   const setSharePopoverOpen = useWorkspaceStore((s) => s.setSharePopoverOpen);
-  const providers = useWorkspaceStore((s) => s.providers);
-  const activeProviderId = useWorkspaceStore((s) => s.activeProviderId);
-  const modelRouting = useWorkspaceStore((s) => s.modelRouting);
-  const sessionRoutingOverrides = useWorkspaceStore((s) => s.sessionRoutingOverrides);
   const sidebarOpen = useWorkspaceStore((s) => s.sidebarOpen);
   const toggleSidebar = useWorkspaceStore((s) => s.toggleSidebar);
   const goHome = useWorkspaceStore((s) => s.goHome);
   const renameSession = useWorkspaceStore((s) => s.renameSession);
   const updateCurrentSessionStack = useWorkspaceStore((s) => s.updateCurrentSessionStack);
-  const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
   const allowUserByok = useWorkspaceStore((s) => s.allowUserByok);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
@@ -182,65 +164,6 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
       document.removeEventListener('keydown', onEsc);
     };
   }, [accountMenuOpen, authenticated, refreshQuota]);
-
-  const activeProvider =
-    providers.find((p) => p.meta.id === activeProviderId) ?? providers.find((p) => p.isActive);
-
-  const routingKey = currentSession?.id ?? DRAFT_ROUTING_KEY;
-  const sessionOverride = sanitizeSessionRoutingOverride(sessionRoutingOverrides[routingKey]);
-  const platformRouting = resolveEffectivePlatformRouting({
-    providers,
-    activeProviderId,
-    modelRouting,
-    sessionOverride,
-  });
-
-  const providerReady = isByokActive
-    ? true
-    : platformRouting.execution.ready && platformRouting.thinking.ready;
-
-  const byokHasDistinctOverride = Boolean(
-    isByokActive &&
-      sessionOverride &&
-      ((sessionOverride.thinkingProviderId &&
-        sessionOverride.executionProviderId &&
-        sessionOverride.thinkingProviderId !== sessionOverride.executionProviderId) ||
-        (sessionOverride.thinkingModel &&
-          sessionOverride.executionModel &&
-          sessionOverride.thinkingModel !== sessionOverride.executionModel) ||
-        Boolean(sessionOverride.thinkingProviderId && !sessionOverride.executionProviderId) ||
-        Boolean(sessionOverride.thinkingModel && !sessionOverride.executionModel)),
-  );
-
-  const isDualDistinct = !isByokActive && platformRouting.isDualDistinct;
-  const thinkingShortLabel = shortenModelLabel(
-    platformRouting.thinking.model || platformRouting.thinking.providerName,
-  );
-  const executionShortLabel = shortenModelLabel(
-    platformRouting.execution.model || platformRouting.execution.providerName,
-  );
-  const singleProviderLabel =
-    platformRouting.execution.providerName || activeProvider?.meta.name || '内置演示';
-  const singleModelLabel = platformRouting.execution.model || null;
-
-  const modelPillTooltip = (() => {
-    if (isByokActive) {
-      if (byokHasDistinctOverride && sessionOverride) {
-        const tLabel =
-          sessionOverride.thinkingModel || sessionOverride.thinkingProviderId || '当前个人默认';
-        const eLabel =
-          sessionOverride.executionModel || sessionOverride.executionProviderId || '当前个人默认';
-        return `当前使用个人自带 Key（BYOK · 思考/执行分工）\n思考/规划：${tLabel}\n执行/写码：${eLabel}\n点击管理个人 Key 与本会话模型分工`;
-      }
-      return '当前使用个人自带 Key 模式（不扣站点额度）\n点击管理个人 Key 与本会话模型分工';
-    }
-    const thinkingDesc = `${platformRouting.thinking.providerName}${platformRouting.thinking.model ? ` (${platformRouting.thinking.model})` : ''}`;
-    const executionDesc = `${platformRouting.execution.providerName}${platformRouting.execution.model ? ` (${platformRouting.execution.model})` : ''}`;
-    if (isDualDistinct) {
-      return `思考/规划：${thinkingDesc}\n执行/写码：${executionDesc}\n构建双阶段接力：${platformRouting.dualAgentEnabled ? '已开启' : '未开启'}${platformRouting.hasSessionOverride ? '\n（当前会话已自定义模型分工）' : ''}\n点击配置或调整模型分工`;
-    }
-    return `当前生效模型：${executionDesc}${platformRouting.hasSessionOverride ? '\n（当前会话已自定义覆盖）' : ''}\n点击配置或调整模型与角色分工`;
-  })();
 
   const startEditTitle = () => {
     if (!currentSession) return;
@@ -537,57 +460,6 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
             <SharePopover />
           </div>
         )}
-
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="flex h-7 max-w-[220px] xl:max-w-[280px] items-center gap-1.5 sm:gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[12px] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-          title={modelPillTooltip}
-        >
-          <span
-            className={cn(
-              'h-1.5 w-1.5 shrink-0 rounded-full',
-              isByokActive || providerReady
-                ? 'bg-[var(--status-success)]'
-                : 'bg-[var(--status-warning)]',
-            )}
-          />
-          {isByokActive ? (
-            <KeyRound className="h-3.5 w-3.5 shrink-0 text-[var(--status-success)]" />
-          ) : (
-            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          )}
-          {isByokActive ? (
-            <>
-              <span className="hidden sm:inline truncate font-medium">
-                {byokHasDistinctOverride ? '个人 Key · 双模型' : '个人 Key'}
-              </span>
-              <span className="hidden sm:inline shrink-0 rounded bg-[var(--status-success-soft)] px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none text-[var(--status-success)]">
-                BYOK
-              </span>
-            </>
-          ) : isDualDistinct ? (
-            <>
-              <span className="hidden sm:inline xl:hidden truncate font-medium">
-                思考/执行双模型
-              </span>
-              <span className="hidden xl:inline truncate font-medium">
-                {thinkingShortLabel} → {executionShortLabel}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="hidden sm:inline truncate font-medium">
-                {singleProviderLabel}
-              </span>
-              {singleModelLabel && (
-                <span className="hidden xl:inline truncate font-mono text-[11px] text-[var(--text-muted)]">
-                  · {singleModelLabel}
-                </span>
-              )}
-            </>
-          )}
-        </button>
 
         {showAdminEntry && (
           <a
