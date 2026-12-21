@@ -2126,6 +2126,7 @@ export async function executeGenerationStream(
       let stepRanVerifyOk = false;
       let stepRanVerifyFailed = false;
       let stepExecutedQuestion = false;
+      let stepLoadedNewSkill = false;
       let pausedForQuestion = false;
       const stepProse = (
         step1Parser ? step1Parser.getExplanationText() : activeState.currentStepProse
@@ -2829,6 +2830,10 @@ export async function executeGenerationStream(
             }
 
             if (toolRes.loadedSkillSlug) {
+              // 仅首次加载未读过的 Skill 记作开局正向推进，重复加载同一 Skill 仍受打转保护约束
+              if (!usedSkills.has(toolRes.loadedSkillSlug)) {
+                stepLoadedNewSkill = true;
+              }
               usedSkills.add(toolRes.loadedSkillSlug);
             }
 
@@ -2970,21 +2975,32 @@ export async function executeGenerationStream(
 
       if (!isPlanMode) {
         pushedGuidanceInCurrentStep = false;
-        const stepProgress = progress.recordStepEnd(workspace.getFileMap());
-        if (stepExecutedQuestion) {
-          // 需求澄清步骤属于有效人机推进，不计入无进展打转计数
-          progress.noProgressSteps = 0;
+        const NO_PROGRESS_NUDGE_THRESHOLD = 4;
+        const stepProgress = progress.recordStepEnd(workspace.getFileMap(), {
+          loadedNewSkill: stepLoadedNewSkill,
+          verifyPassed: stepRanVerifyOk,
+          executedQuestion: stepExecutedQuestion,
+        });
+
+        // 一旦恢复有效推进，立刻彻底清除历史停滞提醒标记，避免前几步埋下的提醒在后续只读校验通过时误爆止损
+        if (progress.stuckNudgeInjected) {
+          if (progress.stuckNudgeSource === 'no_progress' && stepProgress.madeProgress) {
+            progress.clearStuckNudge('no_progress');
+          } else if (progress.stuckNudgeSource === 'verify' && stepRanVerifyOk) {
+            progress.clearStuckNudge('verify');
+          }
         }
 
         // 3. 卡壳架构会诊（Stuck Consult，每 Run 最多 1 次）与恶性打转熔断
+        const hitNoProgressAfterNudge =
+          !stepProgress.madeProgress &&
+          (progress.stuckNudgeSource === 'no_progress' ||
+            progress.noProgressSteps >= NO_PROGRESS_NUDGE_THRESHOLD);
         const wouldHitStuckLoop =
-          progress.stuckNudgeInjected &&
-          (stepVerifyHitSameError ||
-            (!stepProgress.madeProgress &&
-              (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)));
+          progress.stuckNudgeInjected && (stepVerifyHitSameError || hitNoProgressAfterNudge);
         const hitVerifyFailureStreak =
           stepRanVerifyFailed && (consecutiveVerifyFailures >= 2 || stepVerifyHitSameError);
-        const hitNoProgressStuck = progress.noProgressSteps >= 3;
+        const hitNoProgressStuck = progress.noProgressSteps >= NO_PROGRESS_NUDGE_THRESHOLD;
         const hasMoreStepsPossible =
           stepIndex < stageEndStep ||
           (continuationCount < effectiveMaxAutoContinuations && stepIndex < maxTotalAgentSteps);
@@ -3244,7 +3260,7 @@ export async function executeGenerationStream(
         }
 
         if (!consultRescuedStep) {
-          // 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 3 步工作区与任务均零进展
+          // 恶性打转检测与熔断：同一编译错误指纹连出 2 次，或连续 4 步工作区/任务/技能/预检均零进展
           if (progress.stuckNudgeInjected) {
             if (stepVerifyHitSameError) {
               isStuck = true;
@@ -3254,19 +3270,13 @@ export async function executeGenerationStream(
                 : '连续多次编译预检触发相同错误，已自动止损';
               break;
             }
-            if (
-              !stepProgress.madeProgress &&
-              (progress.stuckNudgeSource === 'no_progress' || progress.noProgressSteps >= 2)
-            ) {
+            if (hitNoProgressAfterNudge) {
               isStuck = true;
               forcedStopReason = 'stuck_loop';
               stuckHint = '换策略提醒后仍无代码变更或任务推进，已自动止损';
               break;
             }
-            if (progress.lastVerifyOk === true && stepProgress.madeProgress) {
-              progress.stuckNudgeSource = null;
-            }
-          } else if (stepVerifyHitSameError || progress.noProgressSteps >= 3) {
+          } else if (stepVerifyHitSameError || progress.noProgressSteps >= NO_PROGRESS_NUDGE_THRESHOLD) {
             progress.stuckNudgeInjected = true;
             progress.stuckNudgeSource = stepVerifyHitSameError ? 'verify' : 'no_progress';
             const stuckNudgeMsg = stepVerifyHitSameError

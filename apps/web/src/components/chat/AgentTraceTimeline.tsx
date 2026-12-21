@@ -580,7 +580,7 @@ export function AgentTraceTimeline({
           tone = 'danger';
           break;
         case 'stuck_loop':
-          verifyLabel = '检测到重复报错 · 已止损';
+          verifyLabel = lastVerify?.isError ? '重复编译报错 · 已止损' : '停滞无推进 · 已止损';
           tone = 'warning';
           break;
         case 'quota_exhausted':

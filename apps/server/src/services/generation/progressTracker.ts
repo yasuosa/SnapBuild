@@ -27,6 +27,34 @@ export function computeVerifyErrorHash(errors: string[]): string | null {
   return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 16);
 }
 
+export interface StepProgressSignals {
+  /** 本步是否首次加载了尚未加载过的新 Skill（同一 Skill 重复加载不计入进展） */
+  loadedNewSkill?: boolean;
+  /** 本步是否通过了 verify_build 编译预检 */
+  verifyPassed?: boolean;
+  /** 本步是否执行了需求澄清反问（ask_user_question） */
+  executedQuestion?: boolean;
+}
+
+function getTaskStatusRank(status: AgentTaskItem['status']): number {
+  if (status === 'completed') return 2;
+  if (status === 'in_progress') return 1;
+  return 0;
+}
+
+function buildTaskRankMap(tasks: AgentTaskItem[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const t of tasks) {
+    const key = t.id || t.title;
+    const rank = getTaskStatusRank(t.status);
+    const prev = map.get(key);
+    if (prev === undefined || rank > prev) {
+      map.set(key, rank);
+    }
+  }
+  return map;
+}
+
 /**
  * 追踪 Agent 多步执行期间的任务清单、构建校验状态、工作区哈希变化与打转指纹，
  * 驱动事中节奏纠偏、恶性打转熔断、同 Run 有界自动续跑与结构化断点保存。
@@ -43,6 +71,7 @@ export class ProgressTracker {
   stuckNudgeSource: 'verify' | 'no_progress' | null = null;
 
   private lastCompletedTaskCount = 0;
+  private lastTaskRankMap = new Map<string, number>();
   private stageStartWorkspaceHash: string;
   private stageStartCompletedTaskCount = 0;
   private stageVerifyImproved = false;
@@ -112,27 +141,63 @@ export class ProgressTracker {
     return this.latestTasks.some((t) => t.status === 'pending' || t.status === 'in_progress');
   }
 
-  recordStepEnd(currentFileMap: Map<string, string>): {
+  clearStuckNudge(source: 'verify' | 'no_progress' | 'all' = 'all'): void {
+    if (source === 'all' || this.stuckNudgeSource === source) {
+      this.stuckNudgeInjected = false;
+      this.stuckNudgeSource = null;
+    }
+  }
+
+  recordStepEnd(
+    currentFileMap: Map<string, string>,
+    signals: StepProgressSignals = {},
+  ): {
     madeProgress: boolean;
     workspaceChanged: boolean;
     completedTaskCount: number;
+    taskStateAdvanced: boolean;
   } {
     const nextHash = computeWorkspaceHash(currentFileMap);
     const workspaceChanged = nextHash !== this.lastWorkspaceHash;
     const completedTaskCount = this.getCompletedTasks().length;
-    const taskProgressed = completedTaskCount > this.lastCompletedTaskCount;
+    const taskCompletedAdvanced = completedTaskCount > this.lastCompletedTaskCount;
+
+    // 单调正向任务推进：首次建立任务清单，或任一已有任务状态单调升阶（pending -> in_progress -> completed）
+    // 防止模型反复提交相同任务表或来回切换状态绕过停滞检测
+    const nextTaskRankMap = buildTaskRankMap(this.latestTasks);
+    let taskStateAdvanced = taskCompletedAdvanced;
+    if (!taskStateAdvanced && nextTaskRankMap.size > 0) {
+      if (this.lastTaskRankMap.size === 0) {
+        taskStateAdvanced = true;
+      } else {
+        for (const [key, rank] of nextTaskRankMap.entries()) {
+          const prevRank = this.lastTaskRankMap.get(key);
+          if (prevRank !== undefined && rank > prevRank) {
+            taskStateAdvanced = true;
+            break;
+          }
+        }
+      }
+    }
 
     this.lastWorkspaceHash = nextHash;
     this.lastCompletedTaskCount = completedTaskCount;
+    this.lastTaskRankMap = nextTaskRankMap;
 
-    const madeProgress = workspaceChanged || taskProgressed;
+    const madeProgress =
+      workspaceChanged ||
+      taskStateAdvanced ||
+      Boolean(signals.loadedNewSkill) ||
+      Boolean(signals.verifyPassed) ||
+      Boolean(signals.executedQuestion);
+
     if (madeProgress) {
       this.noProgressSteps = 0;
     } else {
       this.noProgressSteps += 1;
     }
 
-    return { madeProgress, workspaceChanged, completedTaskCount };
+    return { madeProgress, workspaceChanged, completedTaskCount, taskStateAdvanced };
   }
 
   hasPositiveProgressInStage(currentFileMap: Map<string, string>): boolean {
