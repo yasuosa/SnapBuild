@@ -30,6 +30,10 @@ const requiredFiles = [
   'fonts/playfair-display.woff2',
   'fonts/playfair-display-italic.woff2',
   'fonts/jetbrains-mono.woff2',
+  'ext/echarts.js',
+  'ext/d3.js',
+  'ext/three.js',
+  'ext/leaflet.js',
 ];
 
 const hasCjkSlices =

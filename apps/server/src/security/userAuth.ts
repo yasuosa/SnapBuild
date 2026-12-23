@@ -273,10 +273,17 @@ export function clearUserSessionCookie(c: Context): void {
   c.header('Set-Cookie', cookieStr, { append: true });
 }
 
+const RUNTIME_CAPABILITY_PROXY_RE = /^\/api\/runtime\/[^/]+\/proxy\/[0-9a-f]{32}(?:\/.*)?$/i;
+
 function isPublicWhitelistedRoute(method: string, normalizedPath: string): boolean {
   const upperMethod = method.toUpperCase();
 
   if (normalizedPath === '/api/auth' || normalizedPath.startsWith('/api/auth/')) {
+    return true;
+  }
+
+  // 128 位临时能力令牌鉴权的 L2 运行态代理端点（不读取任何 Cookie，供 null-origin 隔离沙箱 iframe 联调）
+  if (RUNTIME_CAPABILITY_PROXY_RE.test(normalizedPath)) {
     return true;
   }
 
@@ -287,6 +294,7 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
       normalizedPath === '/api/site/config' ||
       normalizedPath === '/api/audio/capabilities' ||
       normalizedPath === '/api/media/capabilities' ||
+      normalizedPath === '/api/runtime/capabilities' ||
       normalizedPath === '/api/public/showcase' ||
       normalizedPath === '/api/public/explore'
     ) {
@@ -407,9 +415,11 @@ function evaluateGuestTrialRoute(
  * 挂载在 anonIdentityMiddleware 之后，对 /api/admin/* 放行由独立 adminAuthMiddleware 接管。
  */
 export const userAuthMiddleware: MiddlewareHandler = async (c, next) => {
-  assertCsrfOriginMatchesHost(c);
-
   const normalizedPath = c.req.path.replace(/\/+$/, '') || '/';
+  // 无 Cookie 依赖的 128 位临时能力令牌代理端点允许来自 null-origin 隔离沙箱 iframe 的跨域请求
+  if (!RUNTIME_CAPABILITY_PROXY_RE.test(normalizedPath)) {
+    assertCsrfOriginMatchesHost(c);
+  }
   if (normalizedPath === '/api/admin' || normalizedPath.startsWith('/api/admin/')) {
     await next();
     return;

@@ -16,6 +16,7 @@ apps/web/public/sandbox/esbuild.wasm
 apps/web/public/sandbox/tailwindcss-browser.js
 apps/web/public/sandbox/fonts/
 apps/web/public/sandbox/fonts/cjk/
+apps/web/public/sandbox/ext/
 *.log
 .DS_Store
 Thumbs.db

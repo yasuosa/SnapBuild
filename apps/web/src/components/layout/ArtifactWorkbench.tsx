@@ -9,12 +9,14 @@ import {
   Maximize2,
   Monitor,
   Palette,
+  Rocket,
   RotateCw,
+  Server,
   SlidersHorizontal,
   Smartphone,
   Tablet,
 } from 'lucide-react';
-import type { VersionFile } from '@snapbuild/shared';
+import type { FullstackRuntimeStatus, VersionFile } from '@snapbuild/shared';
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
@@ -22,6 +24,7 @@ import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore, type PreviewViewport } from '../../stores/useWorkspaceStore';
 import { CodeViewer } from '../code/CodeViewer';
 import { DiffViewer } from '../code/DiffViewer';
+import { DeployExportModal } from '../preview/DeployExportModal';
 import { SandboxPreviewStage } from '../preview/SandboxPreviewStage';
 import { HistoryReadonlyBanner } from '../version/HistoryReadonlyBanner';
 
@@ -58,8 +61,12 @@ export function ArtifactWorkbench() {
   const toggleThemeStudio = useWorkspaceStore((s) => s.toggleThemeStudio);
   const draftFiles = useWorkspaceStore((s) => s.draftFiles);
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
+  const allowPublicShares = useWorkspaceStore((s) => s.siteConfig?.allowPublicShares ?? true);
 
   const [exporting, setExporting] = useState(false);
+  const [deployModalOpen, setDeployModalOpen] = useState(false);
+  const [runtimeDrawerOpen, setRuntimeDrawerOpen] = useState(false);
+  const [runtimeStatus, setRuntimeStatus] = useState<FullstackRuntimeStatus>('stopped');
   const [fetchedParentFiles, setFetchedParentFiles] = useState<Record<string, VersionFile[]>>({});
   const fetchingParentIdsRef = useRef<Set<string>>(new Set());
 
@@ -350,21 +357,58 @@ export function ArtifactWorkbench() {
             </>
           )}
 
-          {viewingVersionId && (
+          {viewingVersionId && viewingVersion && viewingVersion.backendStack !== 'none' && (
             <button
               type="button"
-              disabled={exporting || isGenerating}
-              onClick={() => void handleExportZip()}
-              title="导出当前版本项目压缩包"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              {exporting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
+              onClick={() => {
+                setRightTab('preview');
+                setRuntimeDrawerOpen((v) => !v);
+              }}
+              title="打开 L2 全栈后端运行控制台与 API 联调"
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer',
+                runtimeStatus === 'running'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                  : runtimeDrawerOpen
+                    ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
               )}
-              <span className="hidden lg:inline">导出 ZIP</span>
+            >
+              <Server className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">
+                {runtimeStatus === 'running' ? '后端运行中' : '全栈后端'}
+              </span>
             </button>
+          )}
+
+          {viewingVersionId && (
+            <>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => setDeployModalOpen(true)}
+                title="推送到 GitHub、Docker 部署包或公开托管"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--accent-focus)]/40 bg-[var(--accent-soft)] px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--accent-focus)] hover:opacity-90 disabled:opacity-40 transition-opacity cursor-pointer"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">发布</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exporting || isGenerating}
+                onClick={() => void handleExportZip()}
+                title="快速导出当前版本项目压缩包"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 sm:px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {exporting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden xl:inline">导出 ZIP</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -375,7 +419,11 @@ export function ArtifactWorkbench() {
       {/* 主体：保持 SandboxPreviewStage 存活，切换代码、变更与预览无重编译闪烁 */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div className={cn('h-full w-full', rightTab === 'preview' ? 'flex' : 'hidden')}>
-          <SandboxPreviewStage />
+          <SandboxPreviewStage
+            runtimeDrawerOpen={runtimeDrawerOpen}
+            onRuntimeDrawerOpenChange={setRuntimeDrawerOpen}
+            onRuntimeStatusChange={setRuntimeStatus}
+          />
         </div>
         {rightTab === 'code' && (
           <div className="flex h-full w-full">
@@ -388,6 +436,20 @@ export function ArtifactWorkbench() {
           </div>
         )}
       </div>
+
+      {currentSession && viewingVersion && (
+        <DeployExportModal
+          open={deployModalOpen}
+          onClose={() => setDeployModalOpen(false)}
+          sessionId={currentSession.id}
+          sessionTitle={currentSession.title}
+          versionId={viewingVersion.id}
+          versionNumber={viewingVersion.versionNumber}
+          frontendStack={viewingVersion.frontendStack}
+          backendStack={viewingVersion.backendStack}
+          allowPublicShares={allowPublicShares}
+        />
+      )}
     </section>
   );
 }

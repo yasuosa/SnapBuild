@@ -11,6 +11,7 @@ const require = createRequire(import.meta.url);
 const outDir = path.resolve(__dirname, '../web/public/sandbox');
 const fontsOutDir = path.join(outDir, 'fonts');
 const cjkFontsOutDir = path.join(fontsOutDir, 'cjk');
+const extOutDir = path.join(outDir, 'ext');
 const uiKitSrcRoot = path.resolve(__dirname, '../../packages/sandbox-ui-kit/src');
 const cjkManifestOutFile = path.resolve(
   __dirname,
@@ -18,6 +19,7 @@ const cjkManifestOutFile = path.resolve(
 );
 
 fs.mkdirSync(cjkFontsOutDir, { recursive: true });
+fs.mkdirSync(extOutDir, { recursive: true });
 
 // 精选 5 组高质量离线拉丁字体（共 7 个 latin WOFF2，约 205 KB），覆盖几何无衬线、科技展示、编辑衬线与代码等宽
 const BUNDLED_FONTS = [
@@ -321,12 +323,49 @@ module.exports.default = fn;
     .join('\n');
   fs.writeFileSync(path.join(cjkFontsOutDir, 'faces.css'), cjkFacesTemplate, 'utf8');
 
+  // 7. 预打包按需懒加载二级扩展库（echarts / d3 / three / leaflet）到 apps/web/public/sandbox/ext/
+  const SECONDARY_PACKAGES = ['echarts', 'd3', 'three', 'leaflet'];
+  let totalExtBytes = 0;
+  for (const pkgName of SECONDARY_PACKAGES) {
+    const extOutFile = path.join(extOutDir, `${pkgName}.js`);
+    await esbuild.build({
+      stdin: {
+        contents: `import * as mod from ${JSON.stringify(pkgName)};
+const keys = Object.keys(mod);
+const hasDefault = keys.includes('default');
+const defVal = hasDefault ? mod['default'] : undefined;
+const resolved = hasDefault && keys.length === 1 && defVal && (typeof defVal === 'object' || typeof defVal === 'function')
+  ? Object.assign({ default: defVal }, defVal)
+  : Object.assign({}, mod, hasDefault ? {} : { default: mod });
+window.__SNAP_EXT__ = window.__SNAP_EXT__ || {};
+window.__SNAP_EXT__[${JSON.stringify(pkgName)}] = resolved;`,
+        resolveDir: __dirname,
+        loader: 'js',
+      },
+      bundle: true,
+      format: 'iife',
+      platform: 'browser',
+      target: ['es2022'],
+      minify: true,
+      define: {
+        'process.env.NODE_ENV': '"production"',
+      },
+      outfile: extOutFile,
+    });
+    totalExtBytes += fs.statSync(extOutFile).size;
+  }
+  const leafletCssSrc = path.join(path.dirname(require.resolve('leaflet/package.json')), 'dist', 'leaflet.css');
+  if (fs.existsSync(leafletCssSrc)) {
+    fs.copyFileSync(leafletCssSrc, path.join(extOutDir, 'leaflet.css'));
+  }
+
   const report = [vendorOutFile, uiKitOutFile, wasmDest, twDest].map((file) => {
     const stat = fs.statSync(file);
     return `${path.basename(file)} (${(stat.size / 1024).toFixed(1)} KB)`;
   });
   report.push(`fonts/${BUNDLED_FONTS.length} latin woff2 (${(totalFontBytes / 1024).toFixed(1)} KB)`);
   report.push(`fonts/cjk/${allCjkSlices.length} slices (${(totalCjkBytes / 1024 / 1024).toFixed(2)} MB)`);
+  report.push(`ext/${SECONDARY_PACKAGES.length} lazy libs (${(totalExtBytes / 1024 / 1024).toFixed(2)} MB)`);
 
   console.log(`[sandbox-runtime] 离线底座构建完成 (${Date.now() - startTime}ms): ${report.join(', ')}`);
 }

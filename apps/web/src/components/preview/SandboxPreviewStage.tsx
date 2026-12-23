@@ -10,7 +10,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { VisualInspectAnchor } from '@snapbuild/shared';
+import type { FullstackRuntimeStatus, VisualInspectAnchor } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
@@ -32,6 +32,7 @@ import {
   type SelectedDesignElement,
 } from './DesignInspectorPanel';
 import { ThemeStudioPanel } from './ThemeStudioPanel';
+import { FullstackRuntimeDrawer } from './FullstackRuntimeDrawer';
 import { LiveGenerationStage } from './LiveGenerationStage';
 import { PreviewErrorOverlay } from './PreviewErrorOverlay';
 import { SandboxConsoleDrawer } from './SandboxConsoleDrawer';
@@ -81,10 +82,23 @@ function GeneratingOverlayPill() {
   );
 }
 
-export function SandboxPreviewStage() {
+interface SandboxPreviewStageProps {
+  runtimeDrawerOpen?: boolean;
+  onRuntimeDrawerOpenChange?: (open: boolean) => void;
+  onRuntimeStatusChange?: (status: FullstackRuntimeStatus) => void;
+}
+
+export function SandboxPreviewStage({
+  runtimeDrawerOpen,
+  onRuntimeDrawerOpenChange,
+  onRuntimeStatusChange,
+}: SandboxPreviewStageProps = {}) {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
   const enableSandboxCjkFonts = useWorkspaceStore(
     (s) => s.siteConfig?.enableSandboxCjkFonts ?? true,
+  );
+  const enableFullstackRuntime = useWorkspaceStore(
+    (s) => s.siteConfig?.enableFullstackRuntime ?? true,
   );
   const versions = useWorkspaceStore((s) => s.versions);
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
@@ -144,6 +158,11 @@ export function SandboxPreviewStage() {
   const [iframeKey, setIframeKey] = useState<number>(0);
   const [committingDraft, setCommittingDraft] = useState<boolean>(false);
   const [selectedDesignEl, setSelectedDesignEl] = useState<SelectedDesignElement | null>(null);
+  const [activeRuntimeProxyUrl, setActiveRuntimeProxyUrl] = useState<string | null>(null);
+  const [internalRuntimeDrawerOpen, setInternalRuntimeDrawerOpen] = useState<boolean>(false);
+
+  const isRuntimeDrawerOpen = runtimeDrawerOpen ?? internalRuntimeDrawerOpen;
+  const setRuntimeDrawerOpen = onRuntimeDrawerOpenChange ?? setInternalRuntimeDrawerOpen;
 
   const viewingVersion = useMemo(
     () => versions.find((v) => v.id === viewingVersionId) ?? null,
@@ -289,6 +308,11 @@ export function SandboxPreviewStage() {
     setDesignMode,
     setInspectMode,
   ]);
+
+  useEffect(() => {
+    setActiveRuntimeProxyUrl(null);
+    onRuntimeStatusChange?.('stopped');
+  }, [currentSession?.id, onRuntimeStatusChange]);
 
   useEffect(() => {
     if (inspectMode) {
@@ -749,7 +773,7 @@ export function SandboxPreviewStage() {
       return;
     }
 
-    const immediateKey = `${currentSession.id}|${viewingVersionId}|${sandboxRestartKey}|${theme}|${enableSandboxCjkFonts ? 1 : 0}|${viewingFiles.length}`;
+    const immediateKey = `${currentSession.id}|${viewingVersionId}|${sandboxRestartKey}|${theme}|${enableSandboxCjkFonts ? 1 : 0}|${activeRuntimeProxyUrl ?? ''}|${viewingFiles.length}`;
     const shouldDebounce =
       unsavedFileCount > 0 && immediateKey === prevImmediateCompileKeyRef.current;
     prevImmediateCompileKeyRef.current = immediateKey;
@@ -777,6 +801,8 @@ export function SandboxPreviewStage() {
         enableInspect: true,
         enableTelemetry: true,
         enableCjkFonts: enableSandboxCjkFonts,
+        runtimeProxyBaseUrl:
+          viewingVersion.backendStack !== 'none' ? activeRuntimeProxyUrl : null,
       })
         .then((result) => {
           if (cancelled) return;
@@ -820,6 +846,7 @@ export function SandboxPreviewStage() {
       }
     };
   }, [
+    activeRuntimeProxyUrl,
     clearConsoleLogs,
     currentSession?.id,
     effectiveFiles,
@@ -1198,6 +1225,23 @@ export function SandboxPreviewStage() {
               />
             )}
           </div>
+
+          {/* L2 真实全栈后端运行态抽屉（仅全栈版本展示） */}
+          {!isFullscreenPreview &&
+            currentSession &&
+            viewingVersion &&
+            viewingVersion.backendStack !== 'none' && (
+              <FullstackRuntimeDrawer
+                sessionId={currentSession.id}
+                versionId={viewingVersion.id}
+                backendStack={viewingVersion.backendStack}
+                enabledBySite={enableFullstackRuntime}
+                open={isRuntimeDrawerOpen}
+                onOpenChange={setRuntimeDrawerOpen}
+                onRuntimeProxyChange={setActiveRuntimeProxyUrl}
+                onRuntimeStatusChange={onRuntimeStatusChange}
+              />
+            )}
 
           {/* 底部沙箱控制台抽屉（全屏预览时隐藏） */}
           {!isFullscreenPreview && <SandboxConsoleDrawer />}

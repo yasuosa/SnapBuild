@@ -62,6 +62,7 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   enableSandboxCjkFonts: true,
   enableRenderCritic: true,
   enableRenderCriticVision: true,
+  enableFullstackRuntime: true,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -96,6 +97,7 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
     enableRenderCritic: cfg.enableRenderCritic,
     enableRenderCriticVision: cfg.enableRenderCriticVision,
+    enableFullstackRuntime: cfg.enableFullstackRuntime,
   };
 }
 
@@ -253,6 +255,9 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   if (typeof obj.enableRenderCriticVision === 'boolean') {
     base.enableRenderCriticVision = obj.enableRenderCriticVision;
   }
+  if (typeof obj.enableFullstackRuntime === 'boolean') {
+    base.enableFullstackRuntime = obj.enableFullstackRuntime;
+  }
 
   return base;
 }
@@ -288,6 +293,7 @@ export interface SiteOpsConfigPatch {
   enableSandboxCjkFonts?: boolean;
   enableRenderCritic?: boolean;
   enableRenderCriticVision?: boolean;
+  enableFullstackRuntime?: boolean;
 }
 
 class SiteConfigService {
@@ -321,6 +327,7 @@ class SiteConfigService {
       allowUserSkillScripts: cfg.allowUserSkillScripts,
       enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
       enableRenderCritic: cfg.enableRenderCritic,
+      enableFullstackRuntime: cfg.enableFullstackRuntime,
     };
   }
 
@@ -577,6 +584,9 @@ class SiteConfigService {
     }
     if (patch.enableRenderCriticVision !== undefined) {
       next.enableRenderCriticVision = Boolean(patch.enableRenderCriticVision);
+    }
+    if (patch.enableFullstackRuntime !== undefined) {
+      next.enableFullstackRuntime = Boolean(patch.enableFullstackRuntime);
     }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);

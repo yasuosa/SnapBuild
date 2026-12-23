@@ -12,6 +12,7 @@ import { pluginWorkerRunner } from './plugins/pluginWorkerRunner.js';
 import { cleanupExpiredOrphanAttachments } from './services/attachmentService.js';
 import { restoreInstalledPlugins } from './services/marketplaceService.js';
 import { opsScheduler } from './services/opsScheduler.js';
+import { fullstackRuntimeManager } from './services/runtime/runtimeManager.js';
 import { syncBuiltinSkills } from './services/skillService.js';
 import { stopVerifyBuildService } from './services/verifyBuild.js';
 import { loadEnvLocal, resolveProjectRoot } from './utils/paths.js';
@@ -59,6 +60,7 @@ async function bootstrap(): Promise<void> {
       void Promise.allSettled([
         mcpManager.shutdownAll(),
         pluginWorkerRunner.shutdownAll(),
+        fullstackRuntimeManager.stopAll(),
         stopVerifyBuildService(),
       ]).finally(() => {
         try {
