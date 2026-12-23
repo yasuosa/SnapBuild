@@ -117,7 +117,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   },
   {
     name: 'patch_file',
-    description: '对已有文件执行精确局部代码替换；search 必须在目标文件中精确唯一命中一次',
+    description: '对已有文件执行精确局部代码替换；search 必须在目标文件中唯一命中一次（支持安全行级缩进容错）',
     parameters: {
       type: 'object',
       properties: {
@@ -127,7 +127,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
         },
         search: {
           type: 'string',
-          description: '待替换的原始代码片段，必须与文件内容精确一致且仅出现 1 次',
+          description: '待替换的原始代码片段，必须与文件内容唯一匹配 1 次',
         },
         replace: {
           type: 'string',
@@ -135,6 +135,69 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
         },
       },
       required: ['path', 'search', 'replace'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'multi_patch_file',
+    description:
+      '对同一文件一次性原子执行多处独立局部替换（最多 20 处，基于变更前原文统一匹配且互不重叠），大幅提速二轮微调与多处修复',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '目标文件相对路径',
+        },
+        edits: {
+          type: 'array',
+          description: '待应用的局部替换数组（每项包含唯一匹配的 search 与替换后的 replace）',
+          items: {
+            type: 'object',
+            properties: {
+              search: {
+                type: 'string',
+                description: '待替换的原始代码片段（在变更前文件中唯一命中 1 次）',
+              },
+              replace: {
+                type: 'string',
+                description: '替换后的新代码片段（传空字符串表示删除）',
+              },
+            },
+            required: ['search', 'replace'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['path', 'edits'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'replace_lines',
+    description:
+      '按 1-indexed 闭区间行号 [start_line, end_line] 精准替换已有文件的局部代码段，适合配合 read_file 或视觉点选行号高速修补',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: '目标文件相对路径',
+        },
+        start_line: {
+          type: 'integer',
+          description: '起始行号（从 1 开始，包含）',
+        },
+        end_line: {
+          type: 'integer',
+          description: '结束行号（包含，须 >= start_line）',
+        },
+        content: {
+          type: 'string',
+          description: '用于替换该行区间的新代码（传空字符串表示删除这些行）',
+        },
+      },
+      required: ['path', 'start_line', 'end_line', 'content'],
       additionalProperties: false,
     },
   },
@@ -951,6 +1014,70 @@ export async function executeAgentTool(
             path: patchRes.path,
             action: 'upsert',
             content: patchRes.newContent,
+          },
+        };
+      }
+
+      case 'multi_patch_file': {
+        const targetPath = asString(args.path);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        const rawEdits = Array.isArray(args.edits) ? args.edits : [];
+        const edits = rawEdits.map((item, idx) => {
+          if (!item || typeof item !== 'object') {
+            throw new Error(`edits[${idx}] 必须为包含 search 与 replace 的对象`);
+          }
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.search !== 'string' || typeof rec.replace !== 'string') {
+            throw new Error(`edits[${idx}] 必须提供字符串类型的 search 与 replace`);
+          }
+          return { search: rec.search, replace: rec.replace };
+        });
+        const res = ctx.workspace.patchFileMulti(targetPath, edits);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `批量局部修补 ${res.path}（${res.appliedCount} 处，第 ${res.matchedLines.join('/')} 行）`,
+          llmOutput: `已原子完成 ${res.path} 的 ${res.appliedCount} 处局部修改（命中行：${res.matchedLines.join(', ')}，当前共 ${res.lineCount} 行）。`,
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: res.path,
+            action: 'upsert',
+            content: res.newContent,
+          },
+        };
+      }
+
+      case 'replace_lines': {
+        const targetPath = asString(args.path);
+        if (!targetPath.trim()) {
+          throw new Error('缺少必填参数 path');
+        }
+        const startLine = Number(args.start_line ?? args.startLine);
+        const endLine = Number(args.end_line ?? args.endLine);
+        const content =
+          typeof args.content === 'string'
+            ? args.content
+            : typeof args.replace === 'string'
+              ? args.replace
+              : null;
+        if (content === null) {
+          throw new Error('缺少必填参数 content（必须为字符串）');
+        }
+        const res = ctx.workspace.replaceLines(targetPath, startLine, endLine, content);
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `行区间替换 ${res.path}（L${res.startLine}-L${res.endLine}）`,
+          llmOutput: `已成功替换 ${res.path} 第 ${res.startLine}~${res.endLine} 行（原 ${res.replacedLineCount} 行，当前全文件共 ${res.lineCount} 行）。`,
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: res.path,
+            action: 'upsert',
+            content: res.newContent,
           },
         };
       }

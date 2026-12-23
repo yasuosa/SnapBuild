@@ -48,6 +48,8 @@ export interface SiteOpsConfig {
   allowUserCustomMcp: boolean;
   allowUserSkillScripts: boolean;
   enableSandboxCjkFonts: boolean;
+  enableRenderCritic: boolean;
+  enableRenderCriticVision: boolean;
 }
 
 export interface PublicSiteConfigResponse {
@@ -62,6 +64,7 @@ export interface PublicSiteConfigResponse {
   allowUserCustomMcp?: boolean;
   allowUserSkillScripts?: boolean;
   enableSandboxCjkFonts?: boolean;
+  enableRenderCritic?: boolean;
 }
 
 export interface AdminAuthStatusResponse {

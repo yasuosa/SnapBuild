@@ -767,6 +767,42 @@ export function createRunStreamProcessor(params: {
         });
         break;
       }
+      case 'render_critic_result': {
+        const d = evt.data;
+        const summary = d.passed
+          ? `双视口视觉验收通过${d.score !== null ? `（${d.score}/5）` : ''} · 溢出 ${d.desktopOverflowPx}/${d.mobileOverflowPx}px · WCAG 违规 ${d.axeViolationCount}`
+          : `双视口视觉验收发现 ${d.p0Issues.length} 处问题${d.score !== null ? `（${d.score}/5）` : ''}${d.willAutoFix ? '，自动定向修补中' : ''}`;
+        useStreamStore.setState((stream) => ({
+          liveTraceSteps: [
+            ...stream.liveTraceSteps,
+            {
+              id: `live-critic-${d.stepIndex}-${d.round}-${stream.liveTraceSteps.length}`,
+              runId: d.runId || stream.liveRunId || runMeta.runId,
+              stepIndex: d.stepIndex,
+              callId: `render_critic_round_${d.round}`,
+              kind: 'verify',
+              toolName: 'render_critic',
+              toolSource: 'builtin',
+              argsPreview: {
+                round: d.round,
+                passed: d.passed,
+                score: d.score,
+                desktopOverflowPx: d.desktopOverflowPx,
+                mobileOverflowPx: d.mobileOverflowPx,
+                brokenImagesCount: d.brokenImagesCount,
+                axeViolationCount: d.axeViolationCount,
+                p0Issues: d.p0Issues,
+                willAutoFix: d.willAutoFix,
+              },
+              resultSummary: summary,
+              isError: !d.passed,
+              durationMs: d.durationMs,
+              createdAt: Date.now(),
+            },
+          ],
+        }));
+        break;
+      }
       case 'step_end': {
         const usage = evt.data.usage;
         if (usage?.inputTokens) runMeta.inputTokens += usage.inputTokens;

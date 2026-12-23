@@ -300,7 +300,7 @@ module.exports.default = fn;
     totalFontBytes += fs.statSync(dest).size;
   }
 
-  // 6. 解析并复制分片 CJK 变量字体（Noto Sans SC / Noto Serif SC）到 apps/web/public/sandbox/fonts/cjk/，并生成前端分片清单
+  // 6. 解析并复制分片 CJK 变量字体（Noto Sans SC / Noto Serif SC）到 apps/web/public/sandbox/fonts/cjk/，并生成前端分片清单与服务端样式模板
   const allCjkSlices = [];
   let totalCjkBytes = 0;
   for (const cjkPkg of BUNDLED_CJK_FONT_PACKAGES) {
@@ -313,6 +313,13 @@ module.exports.default = fn;
     }
   }
   writeCjkFontManifestTs(allCjkSlices);
+  const cjkFacesTemplate = allCjkSlices
+    .map(
+      (s) =>
+        `@font-face{font-family:"${s.family}";font-style:normal;font-weight:${s.weight};font-display:swap;src:url("__SNAP_ORIGIN__/sandbox/fonts/cjk/${s.file}") format("woff2");unicode-range:${s.unicodeRange};}`,
+    )
+    .join('\n');
+  fs.writeFileSync(path.join(cjkFontsOutDir, 'faces.css'), cjkFacesTemplate, 'utf8');
 
   const report = [vendorOutFile, uiKitOutFile, wasmDest, twDest].map((file) => {
     const stat = fs.statSync(file);

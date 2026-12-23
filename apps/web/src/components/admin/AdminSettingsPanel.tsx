@@ -77,6 +77,8 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   allowUserCustomMcp: true,
   allowUserSkillScripts: false,
   enableSandboxCjkFonts: true,
+  enableRenderCritic: true,
+  enableRenderCriticVision: true,
 };
 
 const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
@@ -284,6 +286,12 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
     allowUserSkillScripts: Boolean(merged.allowUserSkillScripts),
     enableSandboxCjkFonts:
       merged.enableSandboxCjkFonts === undefined ? true : Boolean(merged.enableSandboxCjkFonts),
+    enableRenderCritic:
+      merged.enableRenderCritic === undefined ? true : Boolean(merged.enableRenderCritic),
+    enableRenderCriticVision:
+      merged.enableRenderCriticVision === undefined
+        ? true
+        : Boolean(merged.enableRenderCriticVision),
   };
 }
 
@@ -314,7 +322,9 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.allowUserCustomSkills === b.allowUserCustomSkills &&
     a.allowUserCustomMcp === b.allowUserCustomMcp &&
     a.allowUserSkillScripts === b.allowUserSkillScripts &&
-    a.enableSandboxCjkFonts === b.enableSandboxCjkFonts
+    a.enableSandboxCjkFonts === b.enableSandboxCjkFonts &&
+    a.enableRenderCritic === b.enableRenderCritic &&
+    a.enableRenderCriticVision === b.enableRenderCriticVision
   );
 }
 
@@ -794,6 +804,8 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       allowUserCustomMcp: Boolean(draft.allowUserCustomMcp),
       allowUserSkillScripts: Boolean(draft.allowUserSkillScripts),
       enableSandboxCjkFonts: Boolean(draft.enableSandboxCjkFonts),
+      enableRenderCritic: Boolean(draft.enableRenderCritic),
+      enableRenderCriticVision: Boolean(draft.enableRenderCriticVision),
     };
 
     setSavingSettings(true);
@@ -1801,6 +1813,48 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                       setDraft((prev) => ({
                         ...prev,
                         enableSandboxCjkFonts: !prev.enableSandboxCjkFonts,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      服务端双视口视觉自审（Render Critic + axe-core）
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      默认开启。首版或大幅变更编译通过后，使用本机无头浏览器在桌面（1440×900）与移动（390×844）双视口实测白屏、破图、溢出与 WCAG 对比度，发现硬伤自动静默修补（最多 1 轮）；无浏览器环境自动优雅跳过。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关服务端双视口视觉自审"
+                    checked={draft.enableRenderCritic}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableRenderCritic: !prev.enableRenderCritic,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      视觉自审启用多模态模型看图评审
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      需同时开启上方视觉自审并配置多模态视觉模型。将双视口截图与 DOM 事实一并交由视觉模型打分（&lt; 3.8 分自动返工 1 轮）；关闭时仅执行零模型成本的确定性 DOM 与 axe-core 门禁。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关视觉自审多模态看图评审"
+                    checked={draft.enableRenderCriticVision}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableRenderCriticVision: !prev.enableRenderCriticVision,
                       }))
                     }
                   />

@@ -147,6 +147,26 @@ export type GenerateSSEEvent =
         warnings?: string[];
       };
     }
+  | {
+      event: 'render_critic_result';
+      data: {
+        runId: string;
+        stepIndex: number;
+        round: number;
+        passed: boolean;
+        skipped?: boolean;
+        skipReason?: string;
+        score: number | null;
+        desktopOverflowPx: number;
+        mobileOverflowPx: number;
+        brokenImagesCount: number;
+        axeViolationCount: number;
+        p0Issues: string[];
+        visionSummary?: string;
+        willAutoFix: boolean;
+        durationMs: number;
+      };
+    }
   | { event: 'step_end'; data: { runId: string; stepIndex: number; usage: TokenUsage | null } }
   | { event: 'file_start'; data: { path: string; action: 'upsert' | 'delete' } }
   | { event: 'file_delta'; data: { path: string; delta: string } }

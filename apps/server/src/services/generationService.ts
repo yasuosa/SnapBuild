@@ -119,6 +119,16 @@ import {
   resolveSkillsForGeneration,
 } from './skillService.js';
 import { verifyBuild } from './verifyBuild.js';
+import {
+  formatRenderCriticFeedbackMessage,
+  runRenderCritic,
+  type RenderCriticVisionTarget,
+} from './renderCriticService.js';
+import {
+  formatPreFetchedMediaAssetsBlock,
+  parseDesignInspirationBrief,
+  preExecuteDesignMediaPlan,
+} from './generation/designInspiration.js';
 import { executeFastFallbackPipeline } from './generation/fastFallback.js';
 import {
   ProgressTracker,
@@ -159,6 +169,7 @@ import {
   injectInheritedStyleSpecIntoAgentMessages,
   injectVisionReportIntoAgentMessages,
   isLikelyConversationalOnlyPrompt,
+  isTargetedLocalEditPrompt,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   mergeInheritedPlanSkills,
@@ -1074,11 +1085,19 @@ export async function executeGenerationStream(
       mentionedFiles.length === 0 &&
       !approvedPlanText &&
       !request.errorContext;
+    const isFastLocalEditTurn = isTargetedLocalEditPrompt({
+      prompt: request.prompt,
+      hasExistingFiles: baseFiles.length > 0 && !stackChanged,
+      inspectAnchorsCount: inspectAnchors.length,
+      mentionedFilesCount: mentionedFiles.length,
+      hasAttachments: Boolean(attachmentsPayload && (attachmentImages.length > 0 || attachmentTextFiles.length > 0)),
+    });
     const shouldRunThinkerBrief =
       activeMode === 'agent' &&
       effectiveEnableDualAgent &&
       !approvedPlanText &&
       !isPureConversationalTurn &&
+      !isFastLocalEditTurn &&
       !isContinuation &&
       !parentRunId &&
       initialContinuationDepth === 0 &&
@@ -1615,6 +1634,36 @@ export async function executeGenerationStream(
 
           if (cleanedBrief) {
             architectBrief = cleanedBrief;
+            // 解析结构化 Design Inspiration 蓝图并在已配置媒体服务时并行预生成高价值配图
+            const { brief: designBrief } = parseDesignInspirationBrief(cleanedBrief);
+            if (designBrief && designBrief.mediaPlan.length > 0 && !abortController.signal.aborted) {
+              const prefetched = await preExecuteDesignMediaPlan(db, {
+                sessionId: session.id,
+                ownerId,
+                mediaPlan: designBrief.mediaPlan,
+                budget: mediaBudget,
+                signal: abortController.signal,
+              }).catch(() => []);
+              if (prefetched.length > 0) {
+                registerGeneratedImageAssets(
+                  prefetched.map((a) => ({
+                    id: a.attachmentId,
+                    name: a.name,
+                    relativePath: a.relativePath,
+                    mimeType: a.mimeType,
+                    sizeBytes: a.sizeBytes,
+                    width: a.width,
+                    height: a.height,
+                    assetUrl: a.virtualUrl,
+                    isCurrentTurn: true,
+                  })),
+                );
+                const mediaBlock = formatPreFetchedMediaAssetsBlock(prefetched);
+                if (mediaBlock) {
+                  architectBrief = `${architectBrief}\n\n${mediaBlock}`;
+                }
+              }
+            }
             const briefPreview = cleanedBrief.slice(0, 300);
             const handoffArgs = {
               phase: 'execution',
@@ -1805,6 +1854,8 @@ export async function executeGenerationStream(
     let budgetReminderInjected = false;
     let earlyExploreNudgeInjected = false;
     let stageWrapUpNudgeInjected = false;
+    let renderCriticRounds = 0;
+    const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 1;
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
     // Plan 模式多轮修订：取同一会话最近一份已完成的计划卡，供上下文注入与兜底继承
@@ -2649,6 +2700,162 @@ export async function executeGenerationStream(
             if (continueOutcome === 'continued') {
               lastStepStillWorking = true;
               continue;
+            }
+          } else if (
+            workspace.hasChanges() &&
+            progress.lastVerifyOk === true &&
+            renderCriticRounds <= MAX_RENDER_CRITIC_AUTOFIX_ROUNDS &&
+            request.errorContext?.autoHeal !== true &&
+            !abortController.signal.aborted &&
+            (!isFastLocalEditTurn || renderCriticRounds > 0)
+          ) {
+            // 服务端无头双视口视觉自审（Render Critic + axe-core + 可选 Vision MLLM），最多静默自修 1 轮
+            const latestSiteOps = siteConfigService.getConfig(db);
+            if (latestSiteOps.enableRenderCritic) {
+              const criticVisionTarget: RenderCriticVisionTarget | null =
+                latestSiteOps.enableRenderCriticVision
+                  ? visionTarget &&
+                    visionTarget.runtime.isConfigured &&
+                    visionTarget.summary.supportsVision !== false
+                    ? {
+                        providerId: visionTarget.providerId,
+                        providerName: visionTarget.summary.providerName,
+                        model: visionTarget.model,
+                        runtime: visionTarget.runtime,
+                      }
+                    : executionTarget.summary.supportsVision !== false
+                      ? {
+                          providerId: executionTarget.providerId,
+                          providerName: executionTarget.summary.providerName,
+                          model: executionTarget.model,
+                          runtime: executionTarget.runtime,
+                        }
+                      : null
+                  : null;
+
+              const criticRoundIndex = renderCriticRounds + 1;
+              renderCriticRounds = criticRoundIndex;
+
+              if (criticVisionTarget) {
+                await emit({
+                  event: 'model_phase_switched',
+                  data: {
+                    runId,
+                    phase: 'critic',
+                    fromPhase: 'execution',
+                    providerId: criticVisionTarget.providerId,
+                    providerName: criticVisionTarget.providerName,
+                    model: criticVisionTarget.model,
+                    reason: `正在执行双视口真机渲染与视觉验收（第 ${criticRoundIndex} 轮）`,
+                  },
+                });
+              }
+
+              const criticRes = await runRenderCritic({
+                db,
+                files: workspace.getFileMap(),
+                frontendStack,
+                backendStack,
+                entryFile: lastVerifyEntryFile,
+                enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
+                userPrompt: request.prompt,
+                enableVisionCritique: latestSiteOps.enableRenderCriticVision,
+                visionTarget: criticVisionTarget,
+                signal: abortController.signal,
+              });
+
+              if (criticRes.vision?.usage && addTokenUsage(mergedUsage, criticRes.vision.usage)) {
+                hasUsage = true;
+              }
+
+              const canAutoFixNow =
+                !criticRes.skipped &&
+                !criticRes.passed &&
+                criticRoundIndex <= MAX_RENDER_CRITIC_AUTOFIX_ROUNDS &&
+                stepIndex < stageEndStep &&
+                Date.now() - runStartTime < maxAgentDurationMs - 25_000;
+
+              const desktopOverflowPx = criticRes.desktop?.horizontalOverflowPx ?? 0;
+              const mobileOverflowPx = criticRes.mobile?.horizontalOverflowPx ?? 0;
+              const brokenImagesCount =
+                (criticRes.desktop?.brokenImages.length ?? 0) +
+                (criticRes.mobile?.brokenImages.length ?? 0);
+
+              if (!criticRes.skipped) {
+                const criticSummary = criticRes.passed
+                  ? `双视口视觉验收通过${criticRes.vision ? `（评分 ${criticRes.vision.score}/5）` : ''}（桌面/移动溢出 ${desktopOverflowPx}/${mobileOverflowPx}px，axe 违规 ${criticRes.axeViolationCount}，${criticRes.durationMs}ms）`
+                  : `双视口视觉验收发现 ${criticRes.p0Issues.length} 处硬伤${criticRes.vision ? `（评分 ${criticRes.vision.score}/5）` : ''}${canAutoFixNow ? '，正在静默自动定向修补' : ''}`;
+
+                createGenerationStep(db, {
+                  runId,
+                  stepIndex,
+                  callId: `render_critic_round_${criticRoundIndex}`,
+                  kind: 'verify',
+                  toolName: 'render_critic',
+                  toolSource: 'builtin',
+                  argsPreview: {
+                    round: criticRoundIndex,
+                    passed: criticRes.passed,
+                    score: criticRes.vision?.score ?? null,
+                    desktopOverflowPx,
+                    mobileOverflowPx,
+                    brokenImagesCount,
+                    axeViolationCount: criticRes.axeViolationCount,
+                    p0Issues: criticRes.p0Issues,
+                    willAutoFix: canAutoFixNow,
+                  },
+                  resultSummary: criticSummary,
+                  isError: !criticRes.passed,
+                  durationMs: criticRes.durationMs,
+                });
+
+                await emit({
+                  event: 'render_critic_result',
+                  data: {
+                    runId,
+                    stepIndex,
+                    round: criticRoundIndex,
+                    passed: criticRes.passed,
+                    score: criticRes.vision?.score ?? null,
+                    desktopOverflowPx,
+                    mobileOverflowPx,
+                    brokenImagesCount,
+                    axeViolationCount: criticRes.axeViolationCount,
+                    p0Issues: criticRes.p0Issues,
+                    ...(criticRes.vision?.summary ? { visionSummary: criticRes.vision.summary } : {}),
+                    willAutoFix: canAutoFixNow,
+                    durationMs: criticRes.durationMs,
+                  },
+                });
+              }
+
+              if (canAutoFixNow) {
+                if (criticVisionTarget) {
+                  await emit({
+                    event: 'model_phase_switched',
+                    data: {
+                      runId,
+                      phase: 'execution',
+                      fromPhase: 'critic',
+                      providerId: executionTarget.providerId,
+                      providerName: executionTarget.summary.providerName,
+                      model: executionTarget.model,
+                      reason: '视觉验收发现问题，已切回执行模型定向修补（1/1 轮）',
+                    },
+                  });
+                }
+                agentMessages.push({
+                  role: 'assistant',
+                  content: stepProseText.trim() || '已完成当前版本构建与预检。',
+                });
+                agentMessages.push({
+                  role: 'user',
+                  content: formatRenderCriticFeedbackMessage(criticRes),
+                });
+                hasRunVerifySinceLastEdit = false;
+                lastStepStillWorking = true;
+                continue;
+              }
             }
           }
         }

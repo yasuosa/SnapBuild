@@ -60,6 +60,8 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   allowUserCustomMcp: true,
   allowUserSkillScripts: false,
   enableSandboxCjkFonts: true,
+  enableRenderCritic: true,
+  enableRenderCriticVision: true,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -92,6 +94,8 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     allowUserCustomMcp: cfg.allowUserCustomMcp,
     allowUserSkillScripts: cfg.allowUserSkillScripts,
     enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
+    enableRenderCritic: cfg.enableRenderCritic,
+    enableRenderCriticVision: cfg.enableRenderCriticVision,
   };
 }
 
@@ -243,6 +247,12 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   if (typeof obj.enableSandboxCjkFonts === 'boolean') {
     base.enableSandboxCjkFonts = obj.enableSandboxCjkFonts;
   }
+  if (typeof obj.enableRenderCritic === 'boolean') {
+    base.enableRenderCritic = obj.enableRenderCritic;
+  }
+  if (typeof obj.enableRenderCriticVision === 'boolean') {
+    base.enableRenderCriticVision = obj.enableRenderCriticVision;
+  }
 
   return base;
 }
@@ -276,6 +286,8 @@ export interface SiteOpsConfigPatch {
   allowUserCustomMcp?: boolean;
   allowUserSkillScripts?: boolean;
   enableSandboxCjkFonts?: boolean;
+  enableRenderCritic?: boolean;
+  enableRenderCriticVision?: boolean;
 }
 
 class SiteConfigService {
@@ -308,6 +320,7 @@ class SiteConfigService {
       allowUserCustomMcp: cfg.allowUserCustomMcp,
       allowUserSkillScripts: cfg.allowUserSkillScripts,
       enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
+      enableRenderCritic: cfg.enableRenderCritic,
     };
   }
 
@@ -558,6 +571,12 @@ class SiteConfigService {
     }
     if (patch.enableSandboxCjkFonts !== undefined) {
       next.enableSandboxCjkFonts = Boolean(patch.enableSandboxCjkFonts);
+    }
+    if (patch.enableRenderCritic !== undefined) {
+      next.enableRenderCritic = Boolean(patch.enableRenderCritic);
+    }
+    if (patch.enableRenderCriticVision !== undefined) {
+      next.enableRenderCriticVision = Boolean(patch.enableRenderCriticVision);
     }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);
