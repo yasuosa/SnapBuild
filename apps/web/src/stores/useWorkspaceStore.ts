@@ -663,8 +663,10 @@ export interface WorkspaceState {
   visualHealth: SandboxVisualHealthReport | null;
   sandboxRestartKey: number;
 
-  // M4.2: 视觉点选、沙箱控制台与首渲自愈
+  // M4.2 + v0.16.0: 视觉点选、Figma 级设计直调、Theme Studio、沙箱控制台与首渲自愈
   inspectMode: boolean;
+  designMode: boolean;
+  themeStudioOpen: boolean;
   inspectAnchors: VisualInspectAnchor[];
   hoveredInspectAnchor: VisualInspectAnchor | null;
   focusComposerSignal: number;
@@ -825,6 +827,10 @@ export interface WorkspaceState {
   // M4.2 Actions: 视觉点选、Console、自愈、内存草稿、单文件撤回、Plan 与上下文压缩
   setInspectMode: (enabled: boolean) => void;
   toggleInspectMode: () => void;
+  setDesignMode: (enabled: boolean) => void;
+  toggleDesignMode: () => void;
+  setThemeStudioOpen: (open: boolean) => void;
+  toggleThemeStudio: () => void;
   addInspectAnchor: (anchor: VisualInspectAnchor) => void;
   removeInspectAnchor: (id: string) => void;
   clearInspectAnchors: () => void;
@@ -948,6 +954,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   sandboxRestartKey: 0,
 
   inspectMode: false,
+  designMode: false,
+  themeStudioOpen: false,
   inspectAnchors: [],
   hoveredInspectAnchor: null,
   focusComposerSignal: 0,
@@ -3834,18 +3842,63 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }));
   },
 
-  // M4.2: 视觉点选
+  // M4.2 + v0.16.0: 视觉点选与设计直调（互斥切换）
   setInspectMode: (enabled) =>
     set((state) => ({
       inspectMode: enabled,
+      designMode: enabled ? false : state.designMode,
+      themeStudioOpen: enabled ? false : state.themeStudioOpen,
       hoveredInspectAnchor: enabled ? state.hoveredInspectAnchor : null,
     })),
 
   toggleInspectMode: () =>
+    set((state) => {
+      const next = !state.inspectMode;
+      return {
+        inspectMode: next,
+        designMode: next ? false : state.designMode,
+        themeStudioOpen: next ? false : state.themeStudioOpen,
+        hoveredInspectAnchor: next ? state.hoveredInspectAnchor : null,
+      };
+    }),
+
+  setDesignMode: (enabled) =>
     set((state) => ({
-      inspectMode: !state.inspectMode,
-      hoveredInspectAnchor: !state.inspectMode ? state.hoveredInspectAnchor : null,
+      designMode: enabled,
+      inspectMode: enabled ? false : state.inspectMode,
+      themeStudioOpen: enabled ? false : state.themeStudioOpen,
+      hoveredInspectAnchor: null,
     })),
+
+  toggleDesignMode: () =>
+    set((state) => {
+      const next = !state.designMode;
+      return {
+        designMode: next,
+        inspectMode: next ? false : state.inspectMode,
+        themeStudioOpen: next ? false : state.themeStudioOpen,
+        hoveredInspectAnchor: null,
+      };
+    }),
+
+  setThemeStudioOpen: (open) =>
+    set((state) => ({
+      themeStudioOpen: open,
+      inspectMode: open ? false : state.inspectMode,
+      designMode: open ? false : state.designMode,
+      hoveredInspectAnchor: null,
+    })),
+
+  toggleThemeStudio: () =>
+    set((state) => {
+      const next = !state.themeStudioOpen;
+      return {
+        themeStudioOpen: next,
+        inspectMode: next ? false : state.inspectMode,
+        designMode: next ? false : state.designMode,
+        hoveredInspectAnchor: null,
+      };
+    }),
 
   addInspectAnchor: (anchor) => {
     const cleanId = (anchor.id || `anchor-${Date.now()}`).trim().slice(0, 64);

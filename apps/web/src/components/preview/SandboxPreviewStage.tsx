@@ -21,6 +21,17 @@ import {
   type SandboxBrokenImageInfo,
   type SandboxVisualHealthReport,
 } from './sandboxCompiler';
+import {
+  parseSourceLoc,
+  updateCssThemeTokensInSource,
+  updateElementClassNameInSource,
+  updateElementDirectTextInSource,
+} from './designAstWriter';
+import {
+  DesignInspectorPanel,
+  type SelectedDesignElement,
+} from './DesignInspectorPanel';
+import { ThemeStudioPanel } from './ThemeStudioPanel';
 import { LiveGenerationStage } from './LiveGenerationStage';
 import { PreviewErrorOverlay } from './PreviewErrorOverlay';
 import { SandboxConsoleDrawer } from './SandboxConsoleDrawer';
@@ -101,10 +112,14 @@ export function SandboxPreviewStage() {
   const setRightTab = useWorkspaceStore((s) => s.setRightTab);
   const setSelectedFilePath = useWorkspaceStore((s) => s.setSelectedFilePath);
 
-  // M4.2: 视觉点选、Console 日志、内存草稿与受控首渲自愈
+  // M4.2 + v0.16.0: 视觉点选、设计直调、Theme Studio、Console 日志、内存草稿与受控首渲自愈
   const inspectMode = useWorkspaceStore((s) => s.inspectMode);
   const setInspectMode = useWorkspaceStore((s) => s.setInspectMode);
   const toggleInspectMode = useWorkspaceStore((s) => s.toggleInspectMode);
+  const designMode = useWorkspaceStore((s) => s.designMode);
+  const setDesignMode = useWorkspaceStore((s) => s.setDesignMode);
+  const themeStudioOpen = useWorkspaceStore((s) => s.themeStudioOpen);
+  const setThemeStudioOpen = useWorkspaceStore((s) => s.setThemeStudioOpen);
   const inspectAnchors = useWorkspaceStore((s) => s.inspectAnchors);
   const hoveredInspectAnchor = useWorkspaceStore((s) => s.hoveredInspectAnchor);
   const addInspectAnchor = useWorkspaceStore((s) => s.addInspectAnchor);
@@ -112,6 +127,7 @@ export function SandboxPreviewStage() {
   const clearConsoleLogs = useWorkspaceStore((s) => s.clearConsoleLogs);
   const draftFiles = useWorkspaceStore((s) => s.draftFiles);
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
+  const setDraftFile = useWorkspaceStore((s) => s.setDraftFile);
   const discardDraftFiles = useWorkspaceStore((s) => s.discardDraftFiles);
   const commitDraftFiles = useWorkspaceStore((s) => s.commitDraftFiles);
   const requestFocusComposer = useWorkspaceStore((s) => s.requestFocusComposer);
@@ -127,6 +143,7 @@ export function SandboxPreviewStage() {
   const [srcdoc, setSrcdoc] = useState<string>('');
   const [iframeKey, setIframeKey] = useState<number>(0);
   const [committingDraft, setCommittingDraft] = useState<boolean>(false);
+  const [selectedDesignEl, setSelectedDesignEl] = useState<SelectedDesignElement | null>(null);
 
   const viewingVersion = useMemo(
     () => versions.find((v) => v.id === viewingVersionId) ?? null,
@@ -253,23 +270,43 @@ export function SandboxPreviewStage() {
     viewingVersionId,
   ]);
 
-  // 切走预览 Tab、进入生成/全屏或切换版本时自动退出点选模式
+  // 切走预览 Tab、进入生成/全屏或切换版本时自动退出点选与设计直调模式
   useEffect(() => {
     if (
-      inspectMode &&
+      (inspectMode || designMode) &&
       (isGenerating || isFullscreenPreview || rightTab !== 'preview' || previewStatus !== 'ready')
     ) {
-      setInspectMode(false);
+      if (inspectMode) setInspectMode(false);
+      if (designMode) setDesignMode(false);
     }
-  }, [inspectMode, isFullscreenPreview, isGenerating, previewStatus, rightTab, setInspectMode]);
+  }, [
+    designMode,
+    inspectMode,
+    isFullscreenPreview,
+    isGenerating,
+    previewStatus,
+    rightTab,
+    setDesignMode,
+    setInspectMode,
+  ]);
 
   useEffect(() => {
     if (inspectMode) {
       setInspectMode(false);
     }
-    // 仅在切换查看版本时重置点选
+    if (designMode) {
+      setDesignMode(false);
+    }
+    setSelectedDesignEl(null);
+    // 仅在切换查看版本时重置点选与设计选中态
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewingVersionId]);
+
+  useEffect(() => {
+    if (!designMode) {
+      setSelectedDesignEl(null);
+    }
+  }, [designMode]);
 
   // 同步宿主点选状态到沙箱 iframe
   useEffect(() => {
@@ -277,6 +314,13 @@ export function SandboxPreviewStage() {
     const enabled = inspectMode && !isGenerating && !isFullscreenPreview && rightTab === 'preview';
     postToSandbox('toggle_inspect', { enabled });
   }, [inspectMode, isFullscreenPreview, isGenerating, iframeKey, postToSandbox, previewStatus, rightTab]);
+
+  // 同步宿主 Design Mode 状态到沙箱 iframe
+  useEffect(() => {
+    if (previewStatus !== 'ready') return;
+    const enabled = designMode && !isGenerating && !isFullscreenPreview && rightTab === 'preview';
+    postToSandbox('toggle_design_mode', { enabled });
+  }, [designMode, isFullscreenPreview, isGenerating, iframeKey, postToSandbox, previewStatus, rightTab]);
 
   // 同步悬浮锚点高亮指令到沙箱 iframe
   useEffect(() => {
@@ -307,7 +351,9 @@ export function SandboxPreviewStage() {
               | 'visual_health'
               | 'inspect_select'
               | 'inspect_escape'
-              | 'inspect_toggle_shortcut';
+              | 'inspect_toggle_shortcut'
+              | 'design_select'
+              | 'design_inline_text_commit';
             payload?: Record<string, unknown>;
           }
         | null
@@ -512,6 +558,60 @@ export function SandboxPreviewStage() {
 
       if (data.type === 'inspect_escape') {
         setInspectMode(false);
+        setDesignMode(false);
+        setSelectedDesignEl(null);
+        return;
+      }
+
+      if (data.type === 'design_select') {
+        const p = data.payload ?? {};
+        const cs = (p.computedStyles && typeof p.computedStyles === 'object'
+          ? p.computedStyles
+          : {}) as SelectedDesignElement['computedStyles'];
+        setSelectedDesignEl({
+          tagName: typeof p.tagName === 'string' && p.tagName ? p.tagName : 'div',
+          sourceLoc: typeof p.sourceLoc === 'string' && p.sourceLoc.trim() ? p.sourceLoc.trim() : null,
+          selectorHint: typeof p.selectorHint === 'string' ? p.selectorHint : '',
+          className: typeof p.className === 'string' ? p.className : '',
+          directText: typeof p.directText === 'string' ? p.directText : '',
+          isDirectTextEditable: Boolean(p.isDirectTextEditable),
+          computedStyles: cs,
+        });
+        return;
+      }
+
+      if (data.type === 'design_inline_text_commit') {
+        const p = data.payload ?? {};
+        const sourceLocStr = typeof p.sourceLoc === 'string' ? p.sourceLoc : null;
+        const newText = typeof p.newText === 'string' ? p.newText : '';
+        const tagName = typeof p.tagName === 'string' ? p.tagName : undefined;
+        const parsed = parseSourceLoc(sourceLocStr);
+        if (!parsed) {
+          toast.warning('该元素缺少源码行号定位，请使用「AI 改码」修改');
+          return;
+        }
+        const st = useWorkspaceStore.getState();
+        const verFiles = st.viewingVersionId ? st.versionFilesCache[st.viewingVersionId] : undefined;
+        const matched =
+          st.draftFiles[parsed.filePath] ??
+          verFiles?.find((f) => f.path === parsed.filePath || f.path.endsWith(`/${parsed.filePath}`))?.content;
+        const targetFilePath =
+          st.draftFiles[parsed.filePath] !== undefined
+            ? parsed.filePath
+            : verFiles?.find((f) => f.path === parsed.filePath || f.path.endsWith(`/${parsed.filePath}`))?.path;
+        if (!targetFilePath || typeof matched !== 'string') {
+          toast.warning(`未找到对应源码文件：${parsed.filePath}`);
+          return;
+        }
+        const writeRes = updateElementDirectTextInSource(matched, parsed, newText, {
+          tagNameHint: tagName,
+        });
+        if (!writeRes.ok) {
+          toast.warning('原地文本写回受限', writeRes.reason);
+          return;
+        }
+        st.setDraftFile(targetFilePath, writeRes.content);
+        toast.success('文案已原地写回草稿源码');
         return;
       }
 
@@ -616,6 +716,7 @@ export function SandboxPreviewStage() {
     appendConsoleLog,
     requestFocusComposer,
     setInspectMode,
+    setDesignMode,
     setPreviewError,
     setPreviewStatus,
     setVisualHealth,
@@ -748,6 +849,123 @@ export function SandboxPreviewStage() {
     setRightTab('code');
   };
 
+  const resolveEffectiveFileByLoc = useCallback(
+    (rawPath: string): { path: string; content: string } | null => {
+      const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
+      const hit = effectiveFiles.find(
+        (f) => f.path === normalized || f.path.endsWith(`/${normalized}`),
+      );
+      return hit ?? null;
+    },
+    [effectiveFiles],
+  );
+
+  const handlePreviewLiveStyle = useCallback(
+    (styles: Record<string, string>, directText?: string) => {
+      postToSandbox('design_live_style', {
+        sourceLoc: selectedDesignEl?.sourceLoc ?? null,
+        styles,
+        ...(directText !== undefined ? { directText } : {}),
+      });
+    },
+    [postToSandbox, selectedDesignEl?.sourceLoc],
+  );
+
+  const handleApplyDesignClasses = useCallback(
+    (classes: string[]) => {
+      if (!selectedDesignEl) return;
+      const parsed = parseSourceLoc(selectedDesignEl.sourceLoc);
+      if (!parsed) {
+        toast.warning('当前元素缺少源码位置信息，请点击「AI 改码」处理');
+        return;
+      }
+      const target = resolveEffectiveFileByLoc(parsed.filePath);
+      if (!target) {
+        toast.warning(`未找到源码文件：${parsed.filePath}`);
+        return;
+      }
+      const res = updateElementClassNameInSource(target.content, parsed, classes, {
+        tagNameHint: selectedDesignEl.tagName,
+        isHtmlFile: target.path.toLowerCase().endsWith('.html'),
+      });
+      if (!res.ok) {
+        toast.warning('样式写回受限', res.reason);
+        return;
+      }
+      setDraftFile(target.path, res.content);
+    },
+    [resolveEffectiveFileByLoc, selectedDesignEl, setDraftFile],
+  );
+
+  const handleCommitDesignText = useCallback(
+    (newText: string) => {
+      if (!selectedDesignEl) return;
+      const parsed = parseSourceLoc(selectedDesignEl.sourceLoc);
+      if (!parsed) {
+        toast.warning('当前元素缺少源码位置信息，请点击「AI 改码」处理');
+        return;
+      }
+      const target = resolveEffectiveFileByLoc(parsed.filePath);
+      if (!target) {
+        toast.warning(`未找到源码文件：${parsed.filePath}`);
+        return;
+      }
+      const res = updateElementDirectTextInSource(target.content, parsed, newText, {
+        tagNameHint: selectedDesignEl.tagName,
+      });
+      if (!res.ok) {
+        toast.warning('文案写回受限', res.reason);
+        return;
+      }
+      setDraftFile(target.path, res.content);
+      toast.success('文案已写回草稿源码');
+    },
+    [resolveEffectiveFileByLoc, selectedDesignEl, setDraftFile],
+  );
+
+  const handleConvertDesignToAiAnchor = useCallback(
+    (el: SelectedDesignElement) => {
+      addInspectAnchor({
+        id: createRenderToken(),
+        tagName: el.tagName,
+        sourceLoc: el.sourceLoc,
+        textPreview: el.directText.slice(0, 60) || undefined,
+        selectorHint: el.selectorHint || undefined,
+        classPreview: el.className.slice(0, 80) || undefined,
+      });
+      setDesignMode(false);
+      requestFocusComposer();
+    },
+    [addInspectAnchor, requestFocusComposer, setDesignMode],
+  );
+
+  const handlePreviewThemeTokens = useCallback(
+    (tokens: Record<string, string>) => {
+      postToSandbox('design_live_theme_tokens', { tokens });
+    },
+    [postToSandbox],
+  );
+
+  const handleCommitThemeTokens = useCallback(
+    (selector: ':root' | '.dark', tokens: Record<string, string>) => {
+      const hasFrontendPrefix = effectiveFiles.some((f) => f.path.startsWith('frontend/'));
+      const prefix = hasFrontendPrefix ? 'frontend/' : '';
+      const existingCss =
+        effectiveFiles.find((f) => f.path === `${prefix}src/index.css`) ??
+        effectiveFiles.find((f) => f.path === `${prefix}src/styles.css`) ??
+        effectiveFiles.find((f) => f.path.endsWith('.css'));
+
+      const targetPath = existingCss ? existingCss.path : `${prefix}src/index.css`;
+      const baseContent = existingCss
+        ? existingCss.content
+        : '@import "tailwindcss";\n@custom-variant dark (&:where(.dark, .dark *));\n';
+
+      const updatedCss = updateCssThemeTokensInSource(baseContent, selector, tokens);
+      setDraftFile(targetPath, updatedCss);
+    },
+    [effectiveFiles, setDraftFile],
+  );
+
   const handleCommitDraft = async () => {
     if (committingDraft || isGenerating) return;
     setCommittingDraft(true);
@@ -827,7 +1045,8 @@ export function SandboxPreviewStage() {
             </div>
           )}
 
-          {/* 主预览容器：支持桌面 / 平板 / 手机三端视口切换（移动端 H5 默认满屏铺开，避免套壳边框） */}
+          {/* 主预览容器 + 右侧 Figma 级设计直调 / Theme Studio 侧栏 */}
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div
             className={cn(
               'relative flex min-h-0 flex-1 items-center justify-center overflow-auto',
@@ -950,6 +1169,32 @@ export function SandboxPreviewStage() {
                 onRetryCompile={restartSandbox}
                 onJumpToCode={handleJumpToCode}
                 onRollbackPrevious={() => void rollbackToPreviousVersion()}
+              />
+            )}
+          </div>
+
+          {!isFullscreenPreview && designMode && previewStatus === 'ready' && !isGenerating && (
+            <DesignInspectorPanel
+              selected={selectedDesignEl}
+              onClose={() => setDesignMode(false)}
+              onOpenThemeStudio={() => setThemeStudioOpen(true)}
+              onJumpToCode={handleJumpToCode}
+              onConvertToAiAnchor={handleConvertDesignToAiAnchor}
+              onPreviewLiveStyle={handlePreviewLiveStyle}
+              onApplyTailwindClasses={handleApplyDesignClasses}
+              onCommitDirectText={handleCommitDesignText}
+            />
+          )}
+
+          {!isFullscreenPreview &&
+            themeStudioOpen &&
+            previewStatus === 'ready' &&
+            !isGenerating && (
+              <ThemeStudioPanel
+                currentTheme={theme}
+                onClose={() => setThemeStudioOpen(false)}
+                onPreviewThemeTokens={handlePreviewThemeTokens}
+                onCommitThemeTokens={handleCommitThemeTokens}
               />
             )}
           </div>
