@@ -1,7 +1,14 @@
 import type { StyleDirectionCardOption } from '@snapbuild/shared';
+import type { TechAuthenticitySpec } from '../verifyBuild.js';
 import type { DesignMediaPlanItem } from './designInspiration.js';
 
 export type DomainBlueprintId =
+  | 'spatial_3d'
+  | 'geo_map'
+  | 'pro_dataviz'
+  | 'graph_network'
+  | 'canvas_creative'
+  | 'audio_studio'
   | 'event_ticketing'
   | 'brand_storefront'
   | 'interactive_game_tool'
@@ -12,6 +19,12 @@ export type DomainBlueprintId =
 export interface DomainExecutionRecipe {
   id: DomainBlueprintId;
   label: string;
+  /** 是否属于 3D/地图/图谱/专业可视化/物理画布/音频引擎驱动型应用（区别于营销官网，须采用沉浸式舞台+HUD构图） */
+  isEngineDriven?: boolean;
+  /** 推荐使用的专业引擎栈说明 */
+  recommendedEngine?: string;
+  /** verify_build 静态技术真实性闸门，拦截用静态图或 CSS 假效果敷衍专业技术需求 */
+  techAuthenticitySpec?: TechAuthenticitySpec;
   /** 该品类是否强依赖真实摄影/视觉主图（决定预生图与 verify_build 媒体闸门） */
   expectsRealPhotography: boolean;
   recommendedTheme: 'light' | 'dark';
@@ -25,6 +38,267 @@ export interface DomainExecutionRecipe {
 }
 
 const DOMAIN_RECIPES: Record<DomainBlueprintId, DomainExecutionRecipe> = {
+  spatial_3d: {
+    id: 'spatial_3d',
+    label: '3D WebGL 空间交互 / 数字地球 / 天体 / 3D 模型展台',
+    isEngineDriven: true,
+    recommendedEngine:
+      '`three` + `three/examples/jsm/controls/OrbitControls`（实时 WebGL 3D 渲染、着色器与轨道相机）',
+    techAuthenticitySpec: {
+      label: '3D / WebGL 空间交互应用',
+      requiredSignals: [
+        /\bfrom\s+['"](?:three(?:\/[^'"]*)?|cobe|@react-three\/[^'"]+|babylonjs|ogl|regl)['"]/,
+        /\bgetContext\s*\(\s*['"](?:webgl|webgl2|experimental-webgl)['"]/,
+      ],
+      guidance:
+        '请立即改用真实 3D WebGL 引擎（优先 `import * as THREE from "three"` 与 `import { OrbitControls } from "three/examples/jsm/controls/OrbitControls"`）在全视口 `<canvas>` 中构建真实 3D 球体/模型、程序化 `THREE.CanvasTexture`、大气菲涅耳着色器、深空星场与轨道交互，严禁使用平面 `<img>` 加 CSS 旋转冒充 3D。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '全视口（100vh / h-screen w-screen overflow-hidden）沉浸式 WebGL 3D 主舞台占据 100% 画布，四周以克制半透明毛玻璃悬浮 HUD 承载标题、视角预设、图层开关与实时遥测信息，绝不做成上下滚动的普通营销官网，也不把 3D 塞进一个小方框卡片。',
+    mandatoryModules: [
+      '全视口真实 `THREE.WebGLRenderer` + `PerspectiveCamera` + `OrbitControls` 3D 渲染引擎（开启阻尼拖拽旋转、滚轮缩放、`ResizeObserver` 响应尺寸变化、设备像素比限制 `Math.min(dpr, 2)` 及卸载时完整 `dispose()` 资源回收）',
+      '离线 100% 可靠的高精度矢量地球贴图与光影管线（制作 3D 地球时，**必须**导入 `world-atlas/countries-110m.json`、`topojson-client` 与 `d3-geo`，用 `geoEquirectangular().fitSize([2048, 1024], land)` 将真实 110m 精度世界大洲与海岸线绘制到离屏 `2048×1024` `<canvas>` 生成 `THREE.CanvasTexture`，并叠加地形渐变、国界细线、极地冰盖、程序化半透明云层、自定义 GLSL `ShaderMaterial` 大气菲涅耳辉光与 `THREE.Points` 深空星场；**严禁用几个手写多边形顶点画简陋色块冒充七大洲**，也严禁依赖易 404/CORS 失败的外网图片贴图）',
+      '真实 3D 空间数据图层与交互拾取（如经纬度转 3D 球面坐标 `latLonToVector3`、12+ 个全球关键城市/地标 3D 发光标记、大圆 `QuadraticBezierCurve3` 实时航线/卫星轨道动画、以及 `THREE.Raycaster` 点击或悬停拾取）',
+      '可折叠悬浮毛玻璃控制 HUD（图层开关：云层/夜景灯光/经纬网格/航线轨道/大气层；自转速度与太阳光照角滑块；昼夜/科研/暗影视觉模式切换；全球/亚洲/欧洲/北美/极地一键平滑飞入视角预设；暂停与复位控制）',
+      '地标/对象详情遥测浮卡（点击 3D 标记或列表项平滑移动相机聚焦，并展示精确经纬度、海拔、时区、人口或轨道参数；移动端自动折叠为底部抽屉，零横向溢出）',
+    ],
+    initialDataContract:
+      '预置 10~14 个真实全球城市/观测站/地标（精确经纬度、所属洲、时区、实时状态与指标）及 6~8 条跨洲 3D 航线/卫星轨道弧线；所有 3D 贴图由本地程序化 `CanvasTexture` 生成，零外网依赖、零破图、零静态平面假 3D 图片。',
+    signatureInteractions: [
+      '鼠标左键拖拽 360° 自由旋转 3D 地球/模型、滚轮平滑缩放、阻尼惯性滑动，并支持双击或一键复位',
+      '点击 3D 空间中的任意发光地标（Raycaster 拾取）或 HUD 快速地标按钮，相机沿球面插值平滑飞入聚焦并展开遥测详情卡',
+      '实时调节自转速度、光照角度、开关云层/经纬网格/航线/夜景灯光图层，画面即时 60fps 反馈',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/data/earthData.ts',
+      'src/three/proceduralTextures.ts',
+      'src/three/EarthScene.tsx',
+      'src/components/HudOverlay.tsx',
+      'src/components/LocationDetailCard.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'slider', 'switch', 'tabs', 'tooltip', 'sheet'],
+    recommendedMotion: ['number-ticker'],
+  },
+
+  geo_map: {
+    id: 'geo_map',
+    label: '交互式地理地图 / 航线追踪 / GIS 空间可视化',
+    isEngineDriven: true,
+    recommendedEngine:
+      '`d3-geo` + `topojson-client` + `world-atlas/countries-110m.json`（离线精准矢量版图）或 `leaflet` / `echarts`',
+    techAuthenticitySpec: {
+      label: '交互式地理地图与空间数据应用',
+      requiredSignals: [
+        /\bfrom\s+['"](?:leaflet|echarts|d3|d3-geo|topojson-client|world-atlas(?:\/[^'"]*)?|maplibre-gl)['"]/,
+        /\bL\.map\s*\(/,
+        /<canvas\b/i,
+      ],
+      guidance:
+        '请使用真实地图/地理投影引擎（离线优先 `d3-geo` + `topojson-client` + `world-atlas/countries-110m.json` 或 `leaflet` / `echarts`），实现真实缩放平移、坐标点位、路线与点击详情弹窗，严禁用静态图或方块假冒地图。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '全视口或 75% 主画布交互式地理地图 + 左侧/浮层搜索筛选与图层控制器 + 底部时间轴或详情抽屉，打开即见真实精准大洲与国界版图、动态点位与路线。',
+    mandatoryModules: [
+      '真实地理投影或交互地图画布（支持缩放、平移、悬停高亮国家/区域与点击聚焦）',
+      '分层数据叠加（标记点聚类/气泡、航线/物流轨迹连线、热力或分级设色图例）',
+      '悬浮搜索与多维筛选面板（按类别/状态/区域过滤点位，点击列表联动地图飞入居中）',
+      '详情侧边栏或浮卡（展示经纬度、指标趋势与操作按钮）',
+    ],
+    initialDataContract:
+      '预置 12~18 个真实经纬度点位与 6~8 条路线/关联数据，确保离线沙箱无外网瓦片时仍清晰展示精准地理轮廓（推荐 `d3-geo` + `world-atlas/countries-110m.json` 零瓦片依赖）。',
+    signatureInteractions: [
+      '缩放、拖拽平移地图，悬停区域高亮显示名称与指标 Tooltip',
+      '筛选类别或搜索城市即时高亮目标并平滑切换视口聚焦，点击点位弹出完整详情面板',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/data/geoData.ts',
+      'src/components/InteractiveMapCanvas.tsx',
+      'src/components/ControlSidebar.tsx',
+      'src/components/PointDetailDrawer.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'input', 'switch', 'tabs', 'sheet', 'slider'],
+    recommendedMotion: ['number-ticker'],
+  },
+
+  pro_dataviz: {
+    id: 'pro_dataviz',
+    label: '专业金融终端 / K 线行情 / 高阶多维可视化大屏',
+    isEngineDriven: true,
+    recommendedEngine: '`echarts`（K 线、MA/MACD/BOLL、热力、桑基、雷达、联动十字准星）',
+    techAuthenticitySpec: {
+      label: '专业数据可视化与金融终端',
+      requiredSignals: [
+        /\bfrom\s+['"](?:echarts|d3|recharts|lightweight-charts)['"]/,
+        /<canvas\b/i,
+      ],
+      guidance:
+        '请使用 `echarts`（或 `d3` / `lightweight-charts`）渲染真实交互式专业图表（含缩放滑块、十字准星 Tooltip、指标叠加与响应式 resize），严禁用静态 div 条形图敷衍。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '高信息密度专业终端工作台布局：顶部标的/品种实时行情条（`tabular-nums` 涨跌幅）+ 左侧品种列表 + 中央 65% 主 `echarts` 交互图表（K 线/多维大屏）+ 右侧深度盘口/分析面板。',
+    mandatoryModules: [
+      '顶部行情摘要与周期/指标工具栏（1m/15m/1H/1D/1W、MA/EMA/BOLL 开关、标的选择）',
+      '主 `echarts` 交互图区（带 `dataZoom` 缩放、十字准星 `axisPointer`、成交量副图联动与 `ResizeObserver` 自适应）',
+      '辅助多维分析区（盘口深度/资金流向/相关性热力或组合分布图）',
+      '交互式模拟下单或筛选明细表（支持实时更新持仓/自选列表并持久化 `localStorage`）',
+    ],
+    initialDataContract:
+      '预置 6~8 个真实感交易品种或分析维度，每个品种生成 90~120 根统计合理、连续波动的 OHLCV 历史数据，确保切换任意品种或周期都能瞬时刷新图表。',
+    signatureInteractions: [
+      '切换品种、时间周期与技术指标（MA5/MA20/BOLL）实时重绘主副联动图表',
+      '支持鼠标滚轮缩放 K 线区间、十字准星联动读数，以及模拟下单/加入自选实时更新面板',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/data/marketData.ts',
+      'src/components/TickerHeader.tsx',
+      'src/components/MainEChartPanel.tsx',
+      'src/components/OrderBookPanel.tsx',
+      'src/components/WatchlistSidebar.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'tabs', 'input', 'switch', 'table', 'sonner'],
+    recommendedMotion: ['number-ticker'],
+  },
+
+  graph_network: {
+    id: 'graph_network',
+    label: '节点流程图编排 / 知识图谱 / 网络拓扑画布',
+    isEngineDriven: true,
+    recommendedEngine:
+      '`@xyflow/react` + `@xyflow/react/dist/style.css`（节点工作流/架构图）或 `d3`（力导向知识图谱）或 `mermaid`',
+    techAuthenticitySpec: {
+      label: '节点画布 / 知识图谱 / 流程图应用',
+      requiredSignals: [
+        /\bfrom\s+['"](?:@xyflow\/react|reactflow|d3|cytoscape|mermaid|echarts|elkjs|dagre)['"]/,
+        /<canvas\b/i,
+      ],
+      guidance:
+        '请使用真实图谱/节点画布引擎（工作流/流程图优先 `import { ReactFlow, Background, Controls, MiniMap } from "@xyflow/react"` 并导入 `"@xyflow/react/dist/style.css"`；力导向知识图谱优先 `d3`），支持拖拽节点、缩放画布、连线与属性编辑。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '全视口交互画布工作台：左侧可添加节点组件库 + 中央无限缩放网格画布（`@xyflow/react` 或 `d3` 力导向画布）+ 右侧选中节点/边属性检查器 + 顶部运行/自动排版/导出工具栏。',
+    mandatoryModules: [
+      '顶部工作台工具栏（场景模板切换、新增节点、模拟运行/高亮链路、适配视口、导出 JSON）',
+      '核心交互画布（支持自由拖拽节点、滚轮缩放平移、拖拽创建新连线、小地图 MiniMap 与背景网格）',
+      '自定义高颜值节点卡片（带状态徽章、输入输出端口 Handle 与分类色标）',
+      '右侧属性检查器（点击节点或连线实时编辑标题、参数、权重或删除，并支持高亮上下游依赖）',
+    ],
+    initialDataContract:
+      '预置 8~14 个结构清晰、有真实业务含义的初始节点与连线关系，以及 2~3 套可一键切换的预设图谱/工作流模板，避免打开是空画布。',
+    signatureInteractions: [
+      '拖拽任意节点调整布局、从端口拖出新连线、点击画布控件一键自适应缩放',
+      '选中节点/边在右侧实时修改标签与配置，并可点击“试运行/路径追踪”沿连线依次高亮动画执行',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/data/graphPresets.ts',
+      'src/components/GraphToolbar.tsx',
+      'src/components/CustomNode.tsx',
+      'src/components/GraphCanvas.tsx',
+      'src/components/InspectorPanel.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'input', 'select', 'tabs', 'switch', 'sonner'],
+    recommendedMotion: [],
+  },
+
+  canvas_creative: {
+    id: 'canvas_creative',
+    label: '实时物理引擎 / 粒子系统 / 创意绘图白板',
+    isEngineDriven: true,
+    recommendedEngine: 'HTML5 `<canvas>` + `requestAnimationFrame` 或 `matter-js`（2D 刚体物理引擎）',
+    techAuthenticitySpec: {
+      label: '实时物理模拟 / 粒子 / 画板引擎',
+      requiredSignals: [
+        /<canvas\b/i,
+        /\bfrom\s+['"](?:matter-js|pixi\.js|konva|fabric|p5|three(?:\/[^'"]*)?)['"]/,
+      ],
+      guidance:
+        '请使用真实 HTML5 `<canvas>` 实时渲染循环（`requestAnimationFrame`）或 `matter-js` 物理引擎，实现高帧率交互画布与实时参数调节，严禁用静态 DOM 盒子假冒模拟。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '全视口实时 `<canvas>` 交互舞台 + 悬浮精炼工具条（模式/发射器/画笔/预设场景）+ 可折叠物理参数侧栏（重力、阻尼、粒子数、色彩方案、FPS 读数）。',
+    mandatoryModules: [
+      '全视口高 DPI 自适应 `<canvas>` 引擎（`ResizeObserver` + `devicePixelRatio` + `requestAnimationFrame` 并在卸载时取消动画帧）',
+      '丰富的鼠标/触控直接画布交互（点击发射/拖拽施力/绘制轨迹/放置障碍物）',
+      '悬浮参数与场景预设控制面板（3~4 个一键切换的精彩预设场景 + 实时滑块调节物理/粒子参数 + 暂停/单步/清空/导出 PNG 截图）',
+    ],
+    initialDataContract:
+      '开局自动运行一个视觉震撼的默认模拟场景（含合理粒子/刚体数量与流畅 60fps 节奏）及 3~4 套不同物理/艺术预设。',
+    signatureInteractions: [
+      '在画布上点击、按住拖拽即可实时产生引力/斥力/刚体/笔触，零延迟视觉反馈',
+      '滑动重力、弹性、速度、数量或切换预设模式即时作用于当前实时画面，支持一键保存画布 PNG',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/engine/simulationEngine.ts',
+      'src/data/presets.ts',
+      'src/components/CanvasStage.tsx',
+      'src/components/ControlPanel.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'slider', 'switch', 'tabs', 'sonner'],
+    recommendedMotion: [],
+  },
+
+  audio_studio: {
+    id: 'audio_studio',
+    label: 'Web Audio 合成器 / 鼓机步进音序器 / 音频频谱工作台',
+    isEngineDriven: true,
+    recommendedEngine: '原生 Web Audio API（`AudioContext` + `AnalyserNode`）或 `tone` + `<canvas>` 实时频谱',
+    techAuthenticitySpec: {
+      label: '交互式音频合成器与可视化工作台',
+      requiredSignals: [
+        /\b(?:AudioContext|webkitAudioContext)\b/,
+        /\bfrom\s+['"](?:tone|howler|wavesurfer\.js)['"]/,
+      ],
+      guidance:
+        '请接入真实 Web Audio API（`AudioContext` / `OscillatorNode` / `BiquadFilterNode` / `AnalyserNode`）或 `tone` 音频引擎，并配 `<canvas>` 实时波形/频谱可视化，让用户点击或按键真实发声。',
+    },
+    expectsRealPhotography: false,
+    recommendedTheme: 'dark',
+    heroComposition:
+      '硬件级暗色金属/模拟合成器工作台布局：顶部传输控制（播放/暂停、BPM 滑块、主音量、预设乐段）+ `<canvas>` 实时示波器/频谱仪 + 中央可演奏键盘/16步鼓机矩阵 + 音色包络/滤波器旋钮区。',
+    mandatoryModules: [
+      '真实 Web Audio 音频合成内核（首次点击自动 resume `AudioContext`，支持波形切换、ADSR 包络、低通滤波与多音轨调度，卸载时安全关闭）',
+      '实时 `<canvas>` 示波器与 FFT 频谱分析仪（连接 `AnalyserNode` 60fps 绘制音频波形）',
+      '可演奏交互界面（支持鼠标与电脑键盘弹奏的琴键，或 16 步多轨鼓机音序矩阵，并预置 3 套好听的音乐预设节奏）',
+      '音色参数控制区（Oscillator 波形、Cutoff 滤波、Resonance、Attack/Release、混响/延迟与总音量）',
+    ],
+    initialDataContract:
+      '预置 3~4 套可直接点击播放的好听节奏/旋律预设（如 Synthwave、Lo-Fi Beat、Ambient Pad），打开点击 Play 即有真实音乐与动态频谱。',
+    signatureInteractions: [
+      '点击琴键/鼓垫或按电脑键盘即时发出真实合成器音色，顶部 `<canvas>` 示波器同步跃动',
+      '点击 Play 运行 16 步循环音序器，实时点亮/取消格子或拖动 BPM 与滤波滑块无缝听见音色变化',
+    ],
+    fileStructureHint: [
+      'src/index.css',
+      'src/audio/synthEngine.ts',
+      'src/data/patterns.ts',
+      'src/components/VisualizerCanvas.tsx',
+      'src/components/SequencerOrKeyboard.tsx',
+      'src/components/SynthControls.tsx',
+      'src/App.tsx',
+    ],
+    recommendedUiKit: ['button', 'badge', 'slider', 'switch', 'tabs', 'select', 'sonner'],
+    recommendedMotion: [],
+  },
+
   event_ticketing: {
     id: 'event_ticketing',
     label: '音乐节 / 演出 / 活动互动票务站',
@@ -245,6 +519,55 @@ const DOMAIN_RECIPES: Record<DomainBlueprintId, DomainExecutionRecipe> = {
 export function resolveDomainBlueprint(userPrompt: string): DomainExecutionRecipe {
   const text = userPrompt.toLowerCase();
 
+  // 优先识别 6 类专业图形/引擎驱动型应用，绝不误落入普通营销官网或静态页面模板
+  if (
+    /(3d\s*地球|三维地球|立体地球|地球仪|数字地球|太阳系|行星系统|星系漫游|3d\s*(?:模型|场景|展台|展厅|展示|可视化|建筑|室内|漫游|粒子|汽车|球鞋|产品|图表|地图|城市|迷宫|魔方|球体|宇宙)|webgl|three\.?js|着色器|shader|glsl|3d\s*globe|3d\s*earth|solar\s*system|3d\s*model|3d\s*viewer|3d\s*showcase|interactive\s*globe)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.spatial_3d;
+  }
+
+  if (
+    /(地理地图|交互地图|地图导航|地图选址|物流追踪|全球航线|航班追踪|热力地图|gis|行政区划图|旅游路线图|轨迹回放|世界地图|中国地图|leaflet|geo\s*map|world\s*map|flight\s*tracker|route\s*map|choropleth)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.geo_map;
+  }
+
+  if (
+    /(知识图谱|关系图谱|力导向图|节点编排|工作流画布|工作流编辑器|流程图编辑器|流程图|思维导图|脑图|架构图编辑器|网络拓扑|依赖图|状态机画布|react\s*flow|xyflow|node\s*editor|workflow\s*builder|mind\s*map|knowledge\s*graph|force\s*graph|mermaid)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.graph_network;
+  }
+
+  if (
+    /(k线|蜡烛图|股票行情|加密货币行情|量化交易|金融终端|交易终端|热力图|桑基图|雷达图|漏斗图|实时大屏|数据大屏|可视化大屏|echarts|candlestick|trading\s*terminal|order\s*book|sankey|heatmap)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.pro_dataviz;
+  }
+
+  if (
+    /(合成器|电子琴|钢琴键盘|鼓机|节拍编排|音频频谱|音乐可视化|混音台|调音台|节拍器|调音器|daw|web\s*audio|tone\.?js|synthesizer|drum\s*machine|sequencer|audio\s*visualizer|piano)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.audio_studio;
+  }
+
+  if (
+    /(物理引擎|物理模拟|刚体碰撞|粒子系统|粒子效果|流体模拟|生命游戏|元胞自动机|像素画板|绘画白板|画板工具|矢量绘图|弹球物理|沙盒物理|matter\.?js|particle\s*system|fluid\s*sim|physics\s*sim|drawing\s*board|whiteboard|pixel\s*art|game\s*of\s*life)/i.test(
+      text,
+    )
+  ) {
+    return DOMAIN_RECIPES.canvas_creative;
+  }
+
   if (
     /(音乐节|演唱会|演出|livehouse|票务|购票|音乐会|话剧|戏剧|艺术节|漫展|展会|峰会|festival|concert|ticket|lineup|gig)/i.test(
       text,
@@ -254,7 +577,7 @@ export function resolveDomainBlueprint(userPrompt: string): DomainExecutionRecip
   }
 
   if (
-    /(老虎机|转盘|抽奖|大转盘|扭蛋|刮刮乐|棋牌|扑克|麻将|小游戏|街机|贪吃蛇|俄罗斯方块|2048|扫雷|五子棋|象棋|弹球|打砖块|节奏大师|计算器|番茄钟|节拍器|调音器|slot\s*machine|arcade|roulette|blackjack|casino|puzzle\s*game|mini\s*game)/i.test(
+    /(老虎机|转盘|抽奖|大转盘|扭蛋|刮刮乐|棋牌|扑克|麻将|小游戏|街机|贪吃蛇|俄罗斯方块|2048|扫雷|五子棋|象棋|弹球|打砖块|节奏大师|计算器|番茄钟|slot\s*machine|arcade|roulette|blackjack|casino|puzzle\s*game|mini\s*game)/i.test(
       text,
     )
   ) {
@@ -401,13 +724,23 @@ export function synthesizeDomainMediaPlan(
  * 格式化为精炼高密度的领域成品契约，直接注入执行上下文确保每类应用一次交付即达到商用成品完整度。
  */
 export function formatDomainExecutionRecipeBlock(recipe: DomainExecutionRecipe): string {
-  return [
+  const lines: string[] = [
     `## 品类商用成品执行蓝图（自动匹配：${recipe.label}）`,
+  ];
+  if (recipe.recommendedEngine) {
+    lines.push(`- **首选专业技术引擎（必须真实接入，严禁静态图或 CSS 假实现）**：${recipe.recommendedEngine}`);
+  }
+  lines.push(
     `- **首屏构图公式**：${recipe.heroComposition}`,
     `- **必须交付的完整模块**：\n${recipe.mandatoryModules.map((m, i) => `  ${i + 1}. ${m}`).join('\n')}`,
     `- **初始预置数据硬契约**：${recipe.initialDataContract}`,
     `- **核心交互闭环**：\n${recipe.signatureInteractions.map((s) => `  - ${s}`).join('\n')}`,
     `- **推荐多文件架构**：${recipe.fileStructureHint.map((f) => `\`${f}\``).join('、')}`,
-    `- **推荐内置原语**：UI 组件 ${recipe.recommendedUiKit.map((c) => `\`@/components/ui/${c}\``).join('、')}；动效焦点（精选 2~3 处）${recipe.recommendedMotion.map((m) => `\`@/components/motion/${m}\``).join('、')}`,
-  ].join('\n');
+    `- **推荐内置原语**：UI 组件 ${recipe.recommendedUiKit.map((c) => `\`@/components/ui/${c}\``).join('、')}${
+      recipe.recommendedMotion.length > 0
+        ? `；动效焦点（精选 1~3 处）${recipe.recommendedMotion.map((m) => `\`@/components/motion/${m}\``).join('、')}`
+        : ''
+    }`,
+  );
+  return lines.join('\n');
 }

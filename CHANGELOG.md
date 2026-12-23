@@ -2,6 +2,21 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.24.0
+
+- **自托管按需动态 NPM-to-ESM 打包与持久化缓存服务（方案 C · `SnapPkg`）**：
+  - 新增 `dynamicPackageService.ts` 与公开端点 `POST /api/public/pkg/resolve`、`GET /api/public/pkg/:bundleKey/bundle.{js,css}`，并在 `userAuth.ts` 与 `app.ts` 放行无 Cookie 隔离沙箱与公开分享页跨域加载（含 ETag/304、ORB 安全错误头与 `immutable` 缓存）。
+  - 支持任意浏览器端兼容 npm 包、子路径、样式表与 JSON 数据按需导入（例如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react`、`@xyflow/react/dist/style.css`、`d3-geo`、`topojson-client`、`world-atlas/countries-110m.json`、`cobe`、`matter-js`、`tone`、`mermaid`、`marked`、`katex`、`gsap`、`simplex-noise` 等）：主工程已装包子路径走零网络快路径（~50ms），外部包在独立隔离目录 `data/pkg-cache/store/` 中以 `--ignore-scripts --no-audit --no-fund --legacy-peer-deps` 安全安装（默认优先 `registry.npmmirror.com` 国内镜像并自动回退 `registry.npmjs.org`，支持环境变量 `SNAPBUILD_NPM_REGISTRY` 自定义），由服务端原生 `esbuild` 打包为共享唯一 `window.__SNAP_VENDOR__`（React 19）与 `window.__SNAP_EXT__`（Three.js / ECharts / D3 / Leaflet）单例的浏览器 IIFE 与内联字体/图片的配套 CSS，并持久化落盘至 `data/pkg-cache/bundles/`。
+  - 在 `packages/shared/src/stacks.ts` 新增严格的 `parseNpmPackageSpecifier` 安全解析与黑名单门禁，自动拒绝路径穿越、外链 URL、Node 内置模块（`fs`/`child_process`/`crypto`/`node:*` 等）及服务端原生二进制包（`better-sqlite3`/`sharp`/`puppeteer` 等）。
+  - 全链路贯通 **服务端编译预检（`verifyBuild.ts`）**、**前端工作台与公开分享预览（`sandboxCompiler.ts`，同源 CSP 放行 `/api/public/pkg/` 并自动前置注入 `externalSecondaryDeps`）**、**服务端 Render Critic（`renderCriticCompiler.ts` + `renderCriticService.ts`）** 以及 **ZIP / GitHub 导出（`zipScaffold.ts` 自动扫描全部动态依赖并写入准确 `package.json` 版本号）**。
+- **通用专业能力与引擎路由器 + `[QUALITY:TECH_AUTHENTICITY]` 技术真实性门禁**：
+  - `domainBlueprints.ts` 扩展 6 大专业引擎驱动蓝图（`spatial_3d` 3D WebGL 与数字地球、`geo_map` 交互地理地图、`pro_dataviz` K 线与金融可视化终端、`graph_network` 节点工作流与知识图谱、`canvas_creative` 物理引擎与粒子画布、`audio_studio` Web Audio 合成器与频谱），优先于普通官网蓝图匹配，避免专业技术需求被误导为营销落地页。
+  - 修复 `promptHelpers.ts` 中思考简报阶段旧白名单未列出 `three`/`echarts`/`d3`/`leaflet` 与动态装包能力的根因，同步升级 `prompts.ts` 与 `styleDirections.ts`（专业引擎场景自动将 3 套预选风格卡切换为沉浸式主舞台 + 悬浮 HUD 皮肤且不预生平面假图）。
+  - `verifyBuild.ts` 与 `agent/tools.ts` 新增 `[QUALITY:TECH_AUTHENTICITY]` 静态门禁（单次 Run 最多阻塞一次），拦截用静态 `<img>` 套 CSS 旋转敷衍 3D、地图、图谱、物理模拟或音频需求的行为。
+- **新增内置技能 `interactive-3d-and-canvas` 与 Render Critic SwiftShader WebGL 软渲染支持**：
+  - 新增 `skills/interactive-3d-and-canvas/SKILL.md`（`defaultEnabled: true`）与数据库迁移 `014_v024_enable_3d_canvas_skill`，内置 Three.js + `OrbitControls` + `world-atlas/countries-110m.json` + `topojson-client` + `d3-geo` 离线高精度 110m 矢量地球贴图、大气菲涅耳着色器、深空星场、经纬度坐标转换与 6 大专业引擎实战范式。
+  - `renderCriticService.ts` 无头 Chrome 启用 ANGLE + SwiftShader 软渲染 WebGL（`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`），支持在无物理 GPU 服务器上真实渲染 Three.js / WebGL 3D 画面，DOM 审计新增 `<canvas>` 活跃计数识别，视觉评审新增「第 6 条一票否决红线（严禁专业技术需求造假）」。
+
 ## v0.23.1
 
 - **修复首页技术栈浮层与视觉风格浮层被下方胶囊和模板卡片遮挡的问题**：

@@ -307,11 +307,19 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
     if (/^\/api\/public\/assets\/[^/]+\/[0-9a-f]{32}\.[a-z0-9]{2,6}$/i.test(normalizedPath)) {
       return true;
     }
+    // 动态 npm 浏览器打包静态产物（供无 Cookie 的隔离 iframe 沙箱与公开分享页跨域加载）
+    if (/^\/api\/public\/pkg\/[a-f0-9]{16,40}\/bundle\.(?:js|css)$/i.test(normalizedPath)) {
+      return true;
+    }
   }
 
   if (upperMethod === 'POST') {
     // 仅放行密码解锁、举报与点赞；POST /api/public/shares/:slug/fork 必须受 requireLogin 拦截
     if (/^\/api\/public\/shares\/[^/]+\/(?:unlock|report|like)$/.test(normalizedPath)) {
+      return true;
+    }
+    // 公开按需解析已缓存或浏览器兼容动态 npm 依赖（受 CSRF 同源与严格包名白名单校验保护）
+    if (normalizedPath === '/api/public/pkg/resolve') {
       return true;
     }
   }

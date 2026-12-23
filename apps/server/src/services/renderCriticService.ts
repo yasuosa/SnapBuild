@@ -9,6 +9,7 @@ import type { BackendStack, FrontendStack, TokenUsage } from '@snapbuild/shared'
 import type { LLMAttachmentImage, LLMProviderPlugin } from '../llm/plugin.js';
 import type { ResolvedProviderRuntime } from '../llm/registry.js';
 import { readSignedPublicImageAsset } from './attachmentService.js';
+import { readDynamicPackageBundle } from './dynamicPackageService.js';
 import { compileCriticSrcdoc, resolveSandboxStaticDir } from './renderCriticCompiler.js';
 
 const require = createRequire(import.meta.url);
@@ -49,6 +50,7 @@ export interface CriticViewportReport {
   brokenImages: Array<{ src: string; alt: string }>;
   loadedFontsCount: number;
   loadedFontFamilies: string[];
+  canvasCount?: number;
   largeEmojiNodesCount: number;
   nestedBorderDepth3PlusCount: number;
   runtimeErrors: string[];
@@ -362,7 +364,12 @@ async function launchHeadlessChrome(chromePath: string): Promise<{
     chromePath,
     [
       '--headless=new',
-      '--disable-gpu',
+      // 启用 ANGLE + SwiftShader 软渲染 WebGL，确保无物理 GPU 的服务端也能真实渲染 Three.js / WebGL 3D 画面
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
+      '--enable-webgl',
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-extensions',
@@ -480,6 +487,27 @@ async function startEphemeralCriticServer(
       }
     }
 
+    const pkgMatch = /^\/api\/public\/pkg\/([a-f0-9]{16,40})\/bundle\.(js|css)$/.exec(pathname);
+    if (pkgMatch) {
+      const bundle = readDynamicPackageBundle(pkgMatch[1], pkgMatch[2] as 'js' | 'css');
+      if (bundle) {
+        res.writeHead(200, {
+          'Content-Type': bundle.contentType,
+          'Content-Length': String(bundle.content.byteLength),
+          ETag: bundle.etag,
+          'Access-Control-Allow-Origin': '*',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'public, max-age=600',
+        });
+        res.end(bundle.content);
+        return;
+      }
+      res.writeHead(404, errorHeaders);
+      res.end();
+      return;
+    }
+
     const assetMatch = /^\/api\/public\/assets\/([^/]+)\/([^/]+)$/.exec(pathname);
     if (assetMatch) {
       try {
@@ -532,7 +560,12 @@ const DOM_AUDIT_EXPRESSION = `
   const rootRect = root ? root.getBoundingClientRect() : { height: 0 };
   const rootHeight = Math.round(Math.max(rootRect.height || 0, document.body ? document.body.scrollHeight : 0));
   const textLen = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().length;
-  const isEmptyRoot = rootHeight < 40 || textLen === 0;
+  const activeCanvases = Array.from(document.querySelectorAll('canvas')).filter((c) => {
+    const r = c.getBoundingClientRect();
+    return r.width >= 60 && r.height >= 60;
+  });
+  const canvasCount = activeCanvases.length;
+  const isEmptyRoot = rootHeight < 40 || (textLen === 0 && canvasCount === 0);
   const overflowPx = Math.max(0, Math.round(document.documentElement.scrollWidth - window.innerWidth));
 
   const brokenImages = [];
@@ -588,6 +621,7 @@ const DOM_AUDIT_EXPRESSION = `
     brokenImages: brokenImages.slice(0, 10),
     loadedFontsCount: loadedSet.size,
     loadedFontFamilies: Array.from(loadedSet).slice(0, 12),
+    canvasCount,
     largeEmojiNodesCount,
     nestedBorderDepth3PlusCount,
     runtimeErrors: Array.isArray(window.__SNAP_CRITIC_ERRORS__) ? window.__SNAP_CRITIC_ERRORS__.slice(0, 10) : [],
@@ -791,7 +825,7 @@ export function evaluateDeterministicP0Issues(
     if (vp.runtimeErrors.length > 0) {
       issues.push(`${label}出现运行时报错：${vp.runtimeErrors[0]}`);
     }
-    if (vp.isEmptyRoot || vp.rootHeight < 120 || vp.textLength < 15) {
+    if (vp.isEmptyRoot || vp.rootHeight < 120 || (vp.textLength < 15 && (vp.canvasCount ?? 0) === 0)) {
       issues.push(`${label}疑似白屏或内容塌陷（rootHeight=${vp.rootHeight}px, 有效文本=${vp.textLength}字）`);
     }
     if (vp.brokenImages.length > 0) {
@@ -867,6 +901,7 @@ async function runVisionMllmCritique(params: {
   desktop: CriticViewportReport;
   mobile: CriticViewportReport;
   p0Issues: string[];
+  usedLibraries?: string[];
   userPrompt?: string;
   signal?: AbortSignal;
 }): Promise<CriticVisionAssessment | null> {
@@ -899,8 +934,10 @@ async function runVisionMllmCritique(params: {
   if (images.length === 0) return null;
 
   const domFacts = {
+    detectedLibraries: params.usedLibraries ?? [],
     desktop: {
       rootHeight: params.desktop.rootHeight,
+      canvasCount: params.desktop.canvasCount ?? 0,
       overflowPx: params.desktop.horizontalOverflowPx,
       brokenImages: params.desktop.brokenImages.length,
       loadedFonts: params.desktop.loadedFontFamilies,
@@ -910,6 +947,7 @@ async function runVisionMllmCritique(params: {
     },
     mobile: {
       rootHeight: params.mobile.rootHeight,
+      canvasCount: params.mobile.canvasCount ?? 0,
       overflowPx: params.mobile.horizontalOverflowPx,
       brokenImages: params.mobile.brokenImages.length,
       axeViolations: params.mobile.axeViolations,
@@ -923,8 +961,8 @@ async function runVisionMllmCritique(params: {
     '请严格基于截图肉眼可见事实与 DOM 事实打分（严禁臆造不存在的缺陷），并仅输出一个 JSON 对象：',
     '{"score":4.4,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的组件/Tailwind修补指令，指明要改哪块视觉或调用 generate_image 补图"]}',
     '',
-    '## v0 级评分标准与 5 条一票否决红线（命中任一红线则 score 必须 <= 3.7）',
-    '- **4.5~5.0**：商业旗舰成品水准，首屏饱满平衡、摄影图/界面视觉高级、层级克制、数据真实丰满。',
+    '## v0 级评分标准与 6 条一票否决红线（命中任一红线则 score 必须 <= 3.7）',
+    '- **4.5~5.0**：商业旗舰成品水准，首屏饱满平衡、摄影图/3D画布/界面视觉高级、层级克制、数据真实丰满。',
     '- **4.2~4.4**：现代整洁可直接交付，无明显视觉瑕疵与半成品感。',
     '- **<= 4.1（触发自动定向精修）**：存在以下任一红线或明显廉价感：',
     '  1. **半成品/空壳感**：页面内容稀疏、存在空白战绩/空卡片、“敬请期待”占位块、或明显缺失该品类核心模块。',
@@ -932,6 +970,7 @@ async function runVisionMllmCritique(params: {
     '  3. **首屏失衡或大面积空白空洞**：Hero 区超过 35% 无意义空白、图文元素重叠错位、或移动端严重挤压溢出。',
     '  4. **中文排版与对比度硬伤**：中文大标题出现发糊描边、明显孤字折行、或浅色底配浅色字 / 蓝底淡蓝字等 WCAG 对比度不足。',
     '  5. **廉价 AI 模板配色**：毫无层次的默认紫粉暗黑背景、刺眼荧光撞色、或密密麻麻框套框线框图。',
+    '  6. **专业技术需求造假**：当用户要求 3D/WebGL、地理地图、知识图谱、流程图、物理模拟或音频合成器时，严禁用平面 <img> 套 CSS 旋转、静态方块或空白画布敷衍。',
   ].join('\n');
 
   const userContent = [
@@ -1113,6 +1152,7 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
         desktop,
         mobile,
         p0Issues,
+        usedLibraries: compiled.usedLibraries,
         userPrompt: input.userPrompt,
         signal: input.signal,
       });

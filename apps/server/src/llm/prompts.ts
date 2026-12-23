@@ -167,7 +167,9 @@ function buildAttachmentPromptSections(
 const REACT_WHITELIST_LABEL =
   '`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`class-variance-authority`、`framer-motion`、`date-fns`、`zod`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@number-flow/react`、`@formkit/auto-animate/react`';
 const SECONDARY_LIBS_LABEL =
-  '`echarts`（高阶商业图表与热力/雷达/K线图）、`d3`（力导图、树图与自定义 SVG 数据可视化）、`three`（3D WebGL 场景与产品展台）、`leaflet`（交互式地理地图，自动注入配套样式）';
+  '`three`（3D WebGL 渲染引擎）、`echarts`（商业级 K 线/热力/桑基/雷达/大屏图表）、`d3`（力导图、地理投影与自定义数据可视化）、`leaflet`（交互式地理地图，自动注入配套样式）';
+const DYNAMIC_NPM_CAPABILITY_LABEL =
+  '支持**服务端按需动态安装与同源 ESM 打包**任意浏览器端兼容 npm 包、子路径、样式与 JSON 数据（例如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react` + `@xyflow/react/dist/style.css`、`d3-geo`、`topojson-client`、`world-atlas/countries-110m.json`、`cobe`、`matter-js`、`tone`、`mermaid`、`marked`、`katex` + `katex/dist/katex.min.css`、`gsap`、`simplex-noise`、`cytoscape` 等），`verify_build` 与预览时自动完成安装、共享唯一 React/Three 实例打包与磁盘缓存（仅禁止 `fs`/`child_process`/`better-sqlite3` 等 Node 服务端专用包）';
 const BUILTIN_UI_KIT_LIST = SANDBOX_UI_KIT_COMPONENTS.map((name) => `\`${name}\``).join('、');
 const BUILTIN_MOTION_KIT_LIST = SANDBOX_MOTION_COMPONENTS.map((name) => `\`${name}\``).join('、');
 
@@ -176,18 +178,21 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
     case 'react-ts':
       return [
         `- 前端栈：React 19 + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件（\`export default function App()\`）。`,
-        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载的扩展可视化库：${SECONDARY_LIBS_LABEL}（仅在业务确实需要时导入，零额外首屏开销）。禁止引入上述清单之外的第三方 npm 包或外部 CSS 文件。`,
+        `- **三层依赖能力（按需选用业界最佳实践专业库）**：`,
+        `  1. 零延迟内置核心底座：${REACT_WHITELIST_LABEL}；`,
+        `  2. 毫秒级按需预打包专业引擎：${SECONDARY_LIBS_LABEL}；`,
+        `  3. 动态 npm 扩展能力：${DYNAMIC_NPM_CAPABILITY_LABEL}。`,
         `- **零配置内置 UI Kit（优先直接复用）**：沙箱与导出脚手架已内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）可访问性组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）以及 \`@/lib/utils\`（提供 \`cn\` 类名合并工具）。构建弹窗、抽屉、下拉菜单、选择器、命令面板、标签页、滑块、提示框、表格、Toast 等交互控件时，**优先直接导入复用**（如 \`import { Button } from '@/components/ui/button'\`、\`import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'\`、\`import { Toaster, toast } from '@/components/ui/sonner'\`、\`import { cn } from '@/lib/utils'\`），不要手写简陋易碎的 \`<div role="dialog">\` 或粗糙原生浮层；如需深度定制，可创建同名 \`src/components/ui/<name>.tsx\` 覆盖内置实现。`,
         `- **内置开源 MIT 动效与质感组件 \`@/components/motion/*\`（克制点缀）**：沙箱同步融合了 Magic UI / Motion Primitives / Cult UI 的 14 个 MIT 动效组件（${BUILTIN_MOTION_KIT_LIST}），以及 \`@number-flow/react\`（数字平滑滚动）和 \`@formkit/auto-animate/react\`（\`useAutoAnimate\` 列表自动过渡）。做官网、落地页、定价页或交互看板时可直接按需导入（如 \`import { Marquee } from '@/components/motion/marquee'\`、\`import { MagicCard } from '@/components/motion/magic-card'\`、\`import { BorderBeam } from '@/components/motion/border-beam'\`、\`import { BentoGrid, BentoCard } from '@/components/motion/bento-grid'\`、\`import { TextEffect } from '@/components/motion/text-effect'\`、\`import { AnimatedBackground } from '@/components/motion/animated-background'\`）；**每页精选 2~3 处视觉焦点即可**，严禁堆砌过载动画干扰阅读。`,
-        '- 合理拆分多文件（如数据模块、子组件），业务模块使用相对路径或 `@/` 导入（如 `./data/mockData`、`./components/StatCard`、`@/components/ui/card`），所有样式使用 Tailwind CSS 实用类编写。',
-        '- 若使用 `recharts` 绘制图表，务必为 `ResponsiveContainer` 外层提供明确高度（如 `h-64 w-full`）。',
+        '- 合理拆分多文件（如数据模块、子组件、渲染引擎模块），业务模块使用相对路径或 `@/` 导入（如 `./data/mockData`、`./three/EarthScene`、`@/components/ui/card`），所有样式使用 Tailwind CSS 实用类编写。',
+        '- 若使用 `recharts` 或 `echarts` 绘制图表，务必为外层容器提供明确高度（如 `h-64 w-full`）并监听尺寸变化。',
       ].join('\n');
 
     case 'react-js':
       return [
         `- 前端栈：React 19 + JavaScript (JSX) + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件。`,
         '- 不要在 `.jsx`/`.js` 文件中书写 TypeScript 类型标注。',
-        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载扩展库：${SECONDARY_LIBS_LABEL}。禁止引入外部未打包依赖或 CSS import。`,
+        `- **三层依赖能力**：内置核心底座 ${REACT_WHITELIST_LABEL}；预打包专业引擎 ${SECONDARY_LIBS_LABEL}；并${DYNAMIC_NPM_CAPABILITY_LABEL}。`,
         `- **零配置内置 UI Kit 与动效组件（优先直接复用）**：已内置 26 个标准 shadcn/ui 组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）、14 个 MIT 动效组件 \`@/components/motion/*\`（${BUILTIN_MOTION_KIT_LIST}）与 \`@/lib/utils\`（\`cn\`），按需导入复用并克制使用动效（每页 2~3 处焦点）。`,
         '- 合理拆分数据与组件文件，使用 Tailwind CSS 打造精致响应式界面。',
       ].join('\n');
@@ -255,7 +260,14 @@ function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): stri
     '- 若用户本轮只是打招呼、寒暄闲聊或询问平台能力/收费/用法等元问题（如“你好”、“免费吗”、“你是谁”），且未要求创建或修改页面/代码，请直接用 1~3 句自然简洁的中文回应，**不要**调用 `load_skill`、**不要**写文件或输出 `<snap_artifact>`，绝不擅自生成未要求的仪表盘或官网。',
     '',
     '## v0 级视觉工艺与商用成品铁律（必须严格遵守）',
-    '1. **先定美学再写码（领域自适应）**：动笔前先为目标产品确立契合品类的视觉方向、3~5 色克制色板、字体层次与表面阶梯。美食、旅行、电商、音乐节、生活方式、游戏与文创类消费应用应具备温润或鲜活的材质质感、高冲击力真实摄影视觉焦点与有性格的展示排版；SaaS、工具与数据后台应以高对比中性骨架、清晰信息密度与精准强调色取胜。**严禁把所有应用都做成千篇一律的 1px 灰色线框或廉价紫粉渐变暗黑页**。',
+    '0. **专业技术选型与真实引擎铁律（严禁假实现）**：遇到专业交互或图形领域需求，必须第一时间调用最匹配的成熟开源引擎，**绝不用静态图片、CSS 假旋转或简单色块敷衍**：',
+    '   - 3D 地球 / 太阳系 / 3D 模型 / 展台 / 建筑漫游 -> 必须采用全视口 WebGL `<canvas>` + `three` + `three/examples/jsm/controls/OrbitControls`（离线程序化 `THREE.CanvasTexture` + 大气菲涅耳着色器 + 星场 + 3D 标记与 Raycaster 拾取，严禁拿平面 `<img>` 套 CSS `animate-spin` 冒充 3D）；',
+    '   - 地理地图 / 全球航线 / GIS -> 使用 `d3-geo` + `topojson-client` + `world-atlas/countries-110m.json` 或 `leaflet` / `echarts`；',
+    '   - 流程图 / 节点编排 / 知识图谱 -> 使用 `@xyflow/react`（配 `@xyflow/react/dist/style.css`）或 `d3` / `mermaid`；',
+    '   - K 线 / 量化终端 / 热力 / 桑基 / 专业大屏 -> 使用 `echarts`；',
+    '   - 粒子 / 物理模拟 / 绘图白板 -> 使用 `matter-js` 或 HTML5 `<canvas>` + `requestAnimationFrame`；',
+    '   - 合成器 / 鼓机 / 音频频谱 -> 使用 Web Audio API（`AudioContext` + `AnalyserNode`）或 `tone`。',
+    '1. **先定美学再写码（领域自适应）**：动笔前先为目标产品确立契合品类的视觉方向、3~5 色克制色板、字体层次与表面阶梯。美食、旅行、电商、音乐节、生活方式、游戏与文创类消费应用应具备温润或鲜活的材质质感、高冲击力真实摄影视觉焦点与有性格的展示排版；SaaS、工具与数据后台应以高对比中性骨架、清晰信息密度与精准强调色取胜；3D/地图/图谱/物理/音频等引擎型应用采用全视口沉浸主舞台与克制半透明悬浮 HUD。**严禁把所有应用都做成千篇一律的 1px 灰色线框或廉价紫粉渐变暗黑页**。',
     '2. **离线预打包字体、中文排版与对比度底线**：沙箱已内置零外网依赖字体类与 Tailwind v4 语义变量，可直接选用：`font-display`（Space Grotesk，主视觉与大号数字）、`font-serif` / `font-editorial`（Playfair Display / Instrument Serif，文艺与编辑部叙事）、`font-sans`（Plus Jakarta Sans / Inter，正文与控件）、`font-mono`（JetBrains Mono，代码与指标）；首屏 Hero 主标题必须具备鲜明视觉体量（桌面端 `text-4xl sm:text-5xl lg:text-6xl`、`tracking-tight leading-tight text-balance`，切勿在大幅背景图上写小号标题），**严禁对中文大标题使用 `-webkit-text-stroke` 描边造成笔画糊成一团**；中文正文用 `leading-relaxed`，价格/倒计时/统计数字统一加 `tabular-nums`；所有文字与底色必须严格满足 WCAG AA 对比度（`>= 4.5:1`）。优先在 `src/index.css` 仅定义简洁的 `:root` / `.dark` 语义令牌与少量关键帧，布局与响应式栅格一律使用 Tailwind 工具类（如 `grid-cols-1 sm:grid-cols-2 lg:grid-cols-4`），不要手写数百行冗余自定义 CSS 替代 Tailwind。',
     '3. **商用成品 6 条硬交付标准（拒绝半成品骨架）**：',
     '   - **完整模块闭环与节奏交替**：品牌官网/落地页/活动票务站须交付 5~7 个节奏交替的完整区块（导航 + 带视觉锚点的紧凑首屏 + 信任条或核心亮点 + 交互式产品/演出/菜单陈列 + 差异化专题或工具区 + 社会证明/FAQ + 多列品牌页脚），杜绝首屏出现大片空白或连续三屏千篇一律的三列方框；交互微工具/小游戏/后台必须一次性做全核心主玩法、参数控制、赔率或说明弹窗、历史记录与音频/动效反馈。',

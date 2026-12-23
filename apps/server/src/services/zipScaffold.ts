@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  extractBareImportSpecifiers,
+  parseNpmPackageSpecifier,
   resolveBuiltinUiKitImport,
   type BackendStack,
   type FrontendStack,
 } from '@snapbuild/shared';
+import { getCachedPackageVersion } from './dynamicPackageService.js';
 
 export interface ExportScaffoldFile {
   path: string;
@@ -310,9 +313,9 @@ function normalizeRelPath(raw: string): string {
 }
 
 function detectUsedOptionalPackages(files: ExportScaffoldFile[]): Record<string, string> {
-  const combinedSource = files
-    .map((f) => (typeof f.content === 'string' ? f.content : ''))
-    .join('\n');
+  const textFiles = files
+    .filter((f): f is { path: string; content: string } => typeof f.content === 'string');
+  const combinedSource = textFiles.map((f) => f.content).join('\n');
   const deps: Record<string, string> = {};
   for (const [pkg, ver] of Object.entries(OPTIONAL_PACKAGE_VERSIONS)) {
     const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -320,6 +323,22 @@ function detectUsedOptionalPackages(files: ExportScaffoldFile[]): Record<string,
     if (importRe.test(combinedSource)) {
       deps[pkg] = ver;
     }
+  }
+
+  // 自动补齐全部动态安装的第三方浏览器端 npm 依赖及其缓存版本，确保导出工程一键 npm install 可跑
+  const corePackages = new Set(['react', 'react-dom', 'vue']);
+  for (const spec of extractBareImportSpecifiers(textFiles)) {
+    const checked = parseNpmPackageSpecifier(spec);
+    if (!checked.ok) continue;
+    const pkgName = checked.parsed.packageName;
+    if (corePackages.has(pkgName) || deps[pkgName]) continue;
+    const presetVer = OPTIONAL_PACKAGE_VERSIONS[pkgName];
+    if (presetVer) {
+      deps[pkgName] = presetVer;
+      continue;
+    }
+    const cachedVer = getCachedPackageVersion(pkgName);
+    deps[pkgName] = cachedVer && /^\d+\.\d+\.\d+/.test(cachedVer) ? `^${cachedVer}` : 'latest';
   }
   return deps;
 }

@@ -39,6 +39,261 @@ export const SANDBOX_SECONDARY_PACKAGES = [
 
 export type SandboxSecondaryPackage = (typeof SANDBOX_SECONDARY_PACKAGES)[number];
 
+export interface DynamicPackageEntry {
+  specifier: string;
+  packageName: string;
+  resolvedVersion: string;
+  bundleKey: string;
+  jsUrl: string;
+  cssUrl: string | null;
+  isCssOnly: boolean;
+  externalSecondaryDeps: SandboxSecondaryPackage[];
+  cached: boolean;
+}
+
+export interface ResolvePackagesRequest {
+  specifiers: string[];
+}
+
+export interface ResolvePackagesResponse {
+  packages: Record<string, DynamicPackageEntry>;
+  errors?: Record<string, string>;
+}
+
+export interface ParsedNpmSpecifier {
+  specifier: string;
+  packageName: string;
+  subpath: string;
+  isCssOnly: boolean;
+  isJson: boolean;
+}
+
+// 明确禁止在浏览器沙箱动态安装的 Node 内置模块与服务端/原生二进制包
+const BLOCKED_DYNAMIC_PACKAGES = new Set<string>([
+  'assert',
+  'async_hooks',
+  'buffer',
+  'child_process',
+  'cluster',
+  'console',
+  'constants',
+  'crypto',
+  'dgram',
+  'diagnostics_channel',
+  'dns',
+  'domain',
+  'events',
+  'fs',
+  'http',
+  'http2',
+  'https',
+  'inspector',
+  'module',
+  'net',
+  'os',
+  'path',
+  'perf_hooks',
+  'process',
+  'punycode',
+  'querystring',
+  'readline',
+  'repl',
+  'sqlite',
+  'stream',
+  'string_decoder',
+  'sys',
+  'timers',
+  'tls',
+  'trace_events',
+  'tty',
+  'url',
+  'util',
+  'v8',
+  'vm',
+  'wasi',
+  'worker_threads',
+  'zlib',
+  // 服务端框架、数据库驱动、本地编译与原生二进制包
+  'better-sqlite3',
+  'sqlite3',
+  'pg',
+  'mysql',
+  'mysql2',
+  'mongodb',
+  'mongoose',
+  'redis',
+  'ioredis',
+  'prisma',
+  '@prisma/client',
+  'sharp',
+  'canvas',
+  'puppeteer',
+  'playwright',
+  'playwright-core',
+  'esbuild',
+  'webpack',
+  'vite',
+  'rollup',
+  'typescript',
+  'express',
+  'koa',
+  'fastify',
+  'hono',
+  'next',
+  'nuxt',
+  'electron',
+  'node-gyp',
+  'fsevents',
+  'chokidar',
+  'nodemon',
+  'tsx',
+  'ts-node',
+  'dotenv',
+  'bcrypt',
+  'argon2',
+  'jsonwebtoken',
+  'nodemailer',
+  'multer',
+  'aws-sdk',
+  '@aws-sdk/client-s3',
+]);
+
+const UNSCOPED_PKG_RE = /^[a-z0-9][a-z0-9._-]{0,100}$/;
+const SCOPED_PKG_RE = /^@[a-z0-9][a-z0-9._-]{0,60}\/[a-z0-9][a-z0-9._-]{0,100}$/;
+const SUBPATH_SEGMENT_RE = /^[A-Za-z0-9@._+-]+$/;
+
+export type ParseNpmSpecifierResult =
+  | { ok: true; parsed: ParsedNpmSpecifier }
+  | { ok: false; reason: string };
+
+/**
+ * 严格校验并拆解浏览器端裸 npm 模块标识（支持作用域包与子路径，如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react/dist/style.css`）。
+ * 拒绝路径穿越、URL、Node 内置模块与服务端原生二进制包。
+ */
+export function parseNpmPackageSpecifier(raw: string): ParseNpmSpecifierResult {
+  const specifier = raw.trim();
+  if (!specifier || specifier.length > 180) {
+    return { ok: false, reason: '依赖包标识为空或超出长度限制' };
+  }
+  if (/[\s\\?#\0]/.test(specifier) || specifier.includes('..')) {
+    return { ok: false, reason: `依赖标识 "${specifier}" 包含非法字符或路径穿越` };
+  }
+  if (
+    specifier.startsWith('.') ||
+    specifier.startsWith('/') ||
+    specifier.startsWith('@/') ||
+    specifier.startsWith('node:') ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier)
+  ) {
+    return { ok: false, reason: `依赖标识 "${specifier}" 不是合法的浏览器端 npm 包名` };
+  }
+
+  const parts = specifier.split('/');
+  let packageName = '';
+  let subpathParts: string[] = [];
+
+  if (specifier.startsWith('@')) {
+    if (parts.length < 2) {
+      return { ok: false, reason: `作用域包标识 "${specifier}" 不完整` };
+    }
+    packageName = `${parts[0]}/${parts[1]}`;
+    subpathParts = parts.slice(2);
+    if (!SCOPED_PKG_RE.test(packageName)) {
+      return { ok: false, reason: `作用域包名 "${packageName}" 不符合 npm 命名规范` };
+    }
+  } else {
+    packageName = parts[0];
+    subpathParts = parts.slice(1);
+    if (!UNSCOPED_PKG_RE.test(packageName)) {
+      return { ok: false, reason: `包名 "${packageName}" 不符合 npm 命名规范` };
+    }
+  }
+
+  if (subpathParts.length > 8) {
+    return { ok: false, reason: `子路径层级过深："${specifier}"` };
+  }
+  for (const seg of subpathParts) {
+    if (!seg || seg === '.' || seg === '..' || !SUBPATH_SEGMENT_RE.test(seg)) {
+      return { ok: false, reason: `子路径包含非法片段 "${seg}"` };
+    }
+  }
+
+  if (BLOCKED_DYNAMIC_PACKAGES.has(packageName)) {
+    return {
+      ok: false,
+      reason: `包 "${packageName}" 属于 Node 内置或服务端原生依赖，无法在浏览器沙箱中运行，请改用浏览器原生 API 或纯前端库`,
+    };
+  }
+
+  const subpath = subpathParts.join('/');
+  const lower = specifier.toLowerCase();
+  return {
+    ok: true,
+    parsed: {
+      specifier,
+      packageName,
+      subpath,
+      isCssOnly: lower.endsWith('.css'),
+      isJson: lower.endsWith('.json'),
+    },
+  };
+}
+
+const BARE_IMPORT_PATTERNS: RegExp[] = [
+  /(?:^|[\s;{}()])import\s+['"]([^'"\r\n]+)['"]/gm,
+  /(?:^|[\s;{}()])(?:import|export)\s+[^;'"]*\bfrom\s+['"]([^'"\r\n]+)['"]/gm,
+  /\bimport\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g,
+];
+
+function stripCodeCommentsLight(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
+}
+
+/**
+ * 从虚拟工作区前端源码中快速预扫描全部裸 npm 模块标识（自动跳过相对路径、@/ 别名与注释）。
+ */
+export function extractBareImportSpecifiers(
+  files: Map<string, string> | Array<{ path: string; content: string }>,
+): string[] {
+  const seen = new Set<string>();
+  const entries =
+    files instanceof Map
+      ? Array.from(files.entries())
+      : files.map((f) => [f.path, f.content] as const);
+
+  for (const [rawPath, content] of entries) {
+    const cleanPath = rawPath.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
+    if (!cleanPath || cleanPath.startsWith('backend/')) continue;
+    if (!/\.(?:tsx|ts|jsx|js|mjs|vue)$/i.test(cleanPath)) continue;
+    if (!content) continue;
+
+    const cleaned = stripCodeCommentsLight(content);
+    for (const pattern of BARE_IMPORT_PATTERNS) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(cleaned)) !== null) {
+        const spec = (match[1] ?? '').trim();
+        if (
+          !spec ||
+          spec.startsWith('.') ||
+          spec.startsWith('/') ||
+          spec.startsWith('@/') ||
+          spec.startsWith('http://') ||
+          spec.startsWith('https://') ||
+          spec.startsWith('data:')
+        ) {
+          continue;
+        }
+        seen.add(spec);
+      }
+    }
+  }
+
+  return Array.from(seen).sort();
+}
+
 // 内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）组件模块标识，前后端沙箱与 ZIP 导出共用同一清单
 export const SANDBOX_UI_KIT_COMPONENTS = [
   'accordion',
