@@ -158,6 +158,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
   const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
+  const skipStylePreview = useWorkspaceStore((s) => s.skipStylePreview);
+  const setSkipStylePreview = useWorkspaceStore((s) => s.setSkipStylePreview);
   const stopGeneration = useWorkspaceStore((s) => s.stopGeneration);
   const returnToLatestVersion = useWorkspaceStore((s) => s.returnToLatestVersion);
 
@@ -1425,6 +1427,28 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 }}
                 onSelect={selectStyleSkill}
               />
+
+              {/* 首版风格 Demo 预选开关（未手动锁定风格包时可见，方便用户随时重新开启或关闭） */}
+              {!selectedStyleSlug && versions.length === 0 && (
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => setSkipStylePreview(!skipStylePreview)}
+                  title={
+                    skipStylePreview
+                      ? '已关闭首版风格预选卡片（点击重新开启：新建时先出 3 套视觉方案挑选）'
+                      : '已开启首版风格预选卡片（新建时先出 3 套 Demo 卡片供挑选，点击可跳过）'
+                  }
+                  className={cn(
+                    'hidden sm:inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                    !skipStylePreview
+                      ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/70 text-[var(--accent-focus)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  <span>{skipStylePreview ? '风格预选:关' : '风格预选:开'}</span>
+                </button>
+              )}
 
               {/* 工程 Skill 快捷挂载按钮与浮层 */}
               <div ref={pickerRef} className="relative">

@@ -129,6 +129,14 @@ import {
   parseDesignInspirationBrief,
   preExecuteDesignMediaPlan,
 } from './generation/designInspiration.js';
+import {
+  buildSeedIndexCssFromStyleDirection,
+  buildStyleDirectionQuestionItem,
+  buildStyleDirectionsRequest,
+  formatStyleDirectionBriefForExecution,
+  parseStyleDirections,
+  resolveSelectedStyleDirection,
+} from './generation/styleDirections.js';
 import { executeFastFallbackPipeline } from './generation/fastFallback.js';
 import {
   ProgressTracker,
@@ -542,11 +550,30 @@ export function prepareContinueGeneration(
       questionAction === 'skip'
         ? []
         : normalizeSubmittedQuestionAnswers(pausedQuestions, req.questionAnswers);
-    const formattedAnswers = formatQuestionAnswersForLlm(pausedQuestions, {
-      status: questionAction === 'skip' ? 'skipped' : 'answered',
-      answers: normalizedAnswers,
-      ...(userHint ? { freeformReply: userHint } : {}),
-    });
+    const formattedAnswers =
+      checkpoint.pausedQuestion.styleDirections &&
+      checkpoint.pausedQuestion.styleDirections.length > 0
+        ? (() => {
+            const resolvedStyle = resolveSelectedStyleDirection(
+              checkpoint.pausedQuestion.styleDirections,
+              {
+                status: questionAction === 'skip' ? 'skipped' : 'answered',
+                answers: normalizedAnswers,
+                ...(userHint ? { freeformReply: userHint } : {}),
+              },
+            );
+            return formatStyleDirectionBriefForExecution({
+              card: resolvedStyle.selectedCard,
+              userNote: resolvedStyle.userNote,
+              wasCustomized: resolvedStyle.wasCustomized,
+              wasSkipped: resolvedStyle.wasSkipped,
+            });
+          })()
+        : formatQuestionAnswersForLlm(pausedQuestions, {
+            status: questionAction === 'skip' ? 'skipped' : 'answered',
+            answers: normalizedAnswers,
+            ...(userHint ? { freeformReply: userHint } : {}),
+          });
     continuePrompt = buildPausedQuestionContinuePrompt({
       checkpoint,
       isPlanMode: targetMode === 'plan',
@@ -1534,9 +1561,178 @@ export async function executeGenerationStream(
     const catalogSlugs = catalogSkills.map((s) => s.slug);
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
-    // ==================== 双阶段接力：思考简报预研阶段（Thinker Brief Stage） ====================
+    // ==================== 新会话首版风格预选 Demo 卡片（方案 A：单次结构化 JSON + 同源高保真预选） ====================
     let architectBrief: string | undefined;
-    if (shouldRunThinkerBrief && !abortController.signal.aborted) {
+    let styleDirectionCompleted = false;
+    let prePausedStyleQuestion: PausedQuestionPayload | null = null;
+
+    const hasExplicitStyleSkill = explicitSkills.some((s) => s.slug.startsWith('ui-style-'));
+    const shouldOfferStyleDirections =
+      !abortController.signal.aborted &&
+      (activeMode === 'agent' || activeMode === 'plan') &&
+      !request.skipStylePreview &&
+      baseVersion === null &&
+      workspaceSeedFiles.length === 0 &&
+      !approvedPlanText &&
+      !request.errorContext &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0 &&
+      !hasExplicitStyleSkill &&
+      attachmentImages.length === 0 &&
+      request.prompt.trim().length >= 6 &&
+      !isLikelyConversationalOnlyPrompt(request.prompt);
+
+    if (shouldOfferStyleDirections) {
+      const styleTarget = effectiveEnableDualAgent ? thinkingTarget : executionTarget;
+      const styleStart = Date.now();
+      const styleUsage: TokenUsage = {};
+      let hasStyleUsage = false;
+      let styleRaw = '';
+
+      await emit({
+        event: 'model_phase_switched',
+        data: {
+          runId,
+          phase: 'thinking',
+          providerId: styleTarget.providerId,
+          providerName: styleTarget.summary.providerName,
+          model: styleTarget.model,
+          reason: '正在生成 3 套定制视觉风格 Demo 卡片供挑选',
+        },
+      });
+
+      try {
+        const styleReq = buildStyleDirectionsRequest({
+          userPrompt: request.prompt,
+          frontendStack,
+          backendStack,
+        });
+        const styleStream = styleTarget.runtime.plugin.streamGenerate({
+          systemPrompt: styleReq.systemPrompt,
+          messages: styleReq.messages,
+          model: styleTarget.model,
+          config: styleTarget.runtime.config,
+          secrets: styleTarget.runtime.secrets,
+          signal: abortController.signal,
+          context: {
+            sessionId: session.id,
+            userPrompt: request.prompt,
+            frontendStack,
+            backendStack,
+            baseFiles: [],
+            history: [],
+          },
+        });
+
+        for await (const chunk of styleStream) {
+          if (abortController.signal.aborted) break;
+          if (chunk.type === 'text_delta' && chunk.text) {
+            styleRaw += chunk.text;
+          } else if (chunk.type === 'usage' && chunk.usage) {
+            if (addTokenUsage(styleUsage, chunk.usage)) {
+              hasStyleUsage = true;
+            }
+            if (addTokenUsage(mergedUsage, chunk.usage)) {
+              hasUsage = true;
+            }
+          }
+        }
+        await eventQueue;
+
+        const parsedStyleCards = !abortController.signal.aborted
+          ? parseStyleDirections(styleRaw)
+          : null;
+
+        if (parsedStyleCards && parsedStyleCards.length >= 2 && !abortController.signal.aborted) {
+          const styleQuestionItem = buildStyleDirectionQuestionItem(parsedStyleCards);
+          const styleWaitStart = Date.now();
+          let styleOutcome: Awaited<ReturnType<typeof questionCoordinator.requestQuestion>>;
+          try {
+            styleOutcome = await questionCoordinator.requestQuestion({
+              db,
+              sessionId: session.id,
+              runId,
+              stepIndex: 0,
+              callId: 'style_direction_preview',
+              title: '先挑一套视觉风格方向，或跳过按推荐直接构建',
+              questions: [styleQuestionItem],
+              styleDirections: parsedStyleCards,
+              timeoutSec: questionTimeoutSec,
+              timeoutAction: questionTimeoutAction,
+              signal: abortController.signal,
+              emit,
+            });
+          } finally {
+            pausedDurationMs += Math.max(0, Date.now() - styleWaitStart);
+          }
+
+          if (styleOutcome.status === 'timeout_paused') {
+            prePausedStyleQuestion = {
+              questionId: styleOutcome.questionId ?? crypto.randomUUID(),
+              title: '先挑一套视觉风格方向，或跳过按推荐直接构建',
+              questions: [styleQuestionItem],
+              styleDirections: parsedStyleCards,
+              createdAt: styleOutcome.createdAt,
+            };
+          } else if (styleOutcome.status !== 'aborted' && !abortController.signal.aborted) {
+            const resolvedStyle = resolveSelectedStyleDirection(parsedStyleCards, styleOutcome);
+            let seededCssPath: string | null = null;
+            if (!isPlanMode && (frontendStack === 'react-ts' || frontendStack === 'react-js')) {
+              const cssPath = backendStack !== 'none' ? 'frontend/src/index.css' : 'src/index.css';
+              workspace.writeFile(
+                cssPath,
+                buildSeedIndexCssFromStyleDirection(resolvedStyle.selectedCard),
+              );
+              seededCssPath = cssPath;
+            }
+            architectBrief = formatStyleDirectionBriefForExecution({
+              card: resolvedStyle.selectedCard,
+              userNote: resolvedStyle.userNote,
+              wasCustomized: resolvedStyle.wasCustomized,
+              wasSkipped: resolvedStyle.wasSkipped,
+              seededCssPath,
+            });
+            styleDirectionCompleted = true;
+
+            const styleDurationMs = Math.max(0, Date.now() - styleStart - styleOutcome.durationMs);
+            await emit({
+              event: 'model_phase_switched',
+              data: {
+                runId,
+                phase: 'execution',
+                fromPhase: 'thinking',
+                providerId: executionTarget.providerId,
+                providerName: executionTarget.summary.providerName,
+                model: executionTarget.model,
+                durationMs: styleDurationMs,
+                usage: hasStyleUsage ? styleUsage : null,
+                reason: `已选定「${resolvedStyle.selectedCard.name}」，开始按选定风格正式构建`,
+              },
+            });
+          }
+        }
+      } catch (styleErr) {
+        const isStyleAbort =
+          abortController.signal.aborted ||
+          (styleErr instanceof Error && styleErr.name === 'AbortError');
+        if (isStyleAbort) {
+          throw styleErr;
+        }
+        console.warn(
+          '[generation] 风格方向卡片预生成异常，自动降级进入常规构建流程:',
+          styleErr instanceof Error ? styleErr.message : styleErr,
+        );
+      }
+    }
+
+    // ==================== 双阶段接力：思考简报预研阶段（Thinker Brief Stage） ====================
+    if (
+      shouldRunThinkerBrief &&
+      !styleDirectionCompleted &&
+      !prePausedStyleQuestion &&
+      !abortController.signal.aborted
+    ) {
       const thinkingStart = Date.now();
       const thinkingUsage: TokenUsage = {};
       let hasThinkingUsage = false;
@@ -1898,11 +2094,13 @@ export async function executeGenerationStream(
       });
     }
     let isStuck = false;
-    let forcedStopReason: AgentStopReason | null = null;
+    let forcedStopReason: AgentStopReason | null = prePausedStyleQuestion
+      ? 'awaiting_question'
+      : null;
     let stuckHint: string | undefined;
     let lastStepStillWorking = false;
     let questionsAskedInRun = 0;
-    let pausedQuestionPayload: PausedQuestionPayload | null = null;
+    let pausedQuestionPayload: PausedQuestionPayload | null = prePausedStyleQuestion;
     let consultUsedInRun = 0;
     let consecutiveVerifyFailures = 0;
 
@@ -2203,7 +2401,7 @@ export async function executeGenerationStream(
     };
 
     for (let stepIndex = 1; stepIndex <= stageEndStep; stepIndex++) {
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted || forcedStopReason === 'awaiting_question') {
         break;
       }
 

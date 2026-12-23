@@ -28,6 +28,70 @@ export interface AskUserQuestionOption {
   recommended?: boolean;
 }
 
+export type StyleDirectionLayoutVariant =
+  | 'editorial_split'
+  | 'dark_bento'
+  | 'dashboard_sidebar'
+  | 'consumer_gallery'
+  | 'neo_brutalist'
+  | 'minimal_hero';
+
+export type StyleDirectionSurfaceStyle =
+  | 'flat_hairline'
+  | 'soft_shadow'
+  | 'glass_glow'
+  | 'hard_brutal';
+
+export interface StyleDirectionTokens {
+  background: string;
+  foreground: string;
+  card: string;
+  primary: string;
+  primaryForeground: string;
+  muted: string;
+  mutedForeground: string;
+  border: string;
+  accent?: string;
+  radius: string;
+}
+
+export interface StyleDirectionPreviewContent {
+  brandName: string;
+  navItems: string[];
+  badge: string;
+  headline: string;
+  subheadline: string;
+  ctaPrimary: string;
+  ctaSecondary?: string;
+  metrics?: Array<{ label: string; value: string }>;
+  cards: Array<{ title: string; subtitle: string; tag?: string }>;
+}
+
+export interface StyleDirectionCardOption {
+  id: string;
+  name: string;
+  tagline: string;
+  recommended?: boolean;
+  themeMode: 'light' | 'dark';
+  layoutVariant: StyleDirectionLayoutVariant;
+  surfaceStyle: StyleDirectionSurfaceStyle;
+  tokens: StyleDirectionTokens;
+  typography: {
+    display: 'serif' | 'display' | 'sans' | 'mono';
+    body: 'sans' | 'serif' | 'mono';
+  };
+  preview: StyleDirectionPreviewContent;
+  styleSkillSlug?: string;
+  motionPrimitives?: string[];
+}
+
+export interface StyleDirectionSelectionOverride {
+  optionId: string;
+  themeMode?: 'light' | 'dark';
+  primaryColor?: string;
+  note?: string;
+}
+
 export interface AskUserQuestionItem {
   id: string;
   header: string;
@@ -77,6 +141,8 @@ export interface PendingQuestionSnapshot {
   callId: string;
   title?: string;
   questions: AskUserQuestionItem[];
+  /** 当非空时表示风格方向预选卡片阶段，前端渲染 3 列高保真微缩 Demo 卡片并支持实时调色与跳过 */
+  styleDirections?: StyleDirectionCardOption[];
   expiresAt: number;
   timeoutAction: QuestionTimeoutAction;
 }
@@ -85,6 +151,7 @@ export interface PausedQuestionPayload {
   questionId: string;
   title?: string;
   questions: AskUserQuestionItem[];
+  styleDirections?: StyleDirectionCardOption[];
   createdAt: number;
 }
 

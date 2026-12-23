@@ -86,11 +86,13 @@ import {
   persistAutoHealedVersionIds,
   persistAutoHealEnabled,
   persistDismissedAnnouncement,
+  persistSkipStylePreview,
   pickInitialFilePath,
   readDismissedAnnouncement,
   readInitialAgentMode,
   readInitialAutoHealedVersionIds,
   readInitialAutoHealEnabled,
+  readInitialSkipStylePreview,
   readSessionIdFromUrl,
   sanitizeInspectAnchorsForApi,
   sanitizeMentionedFilesForApi,
@@ -672,6 +674,7 @@ export interface WorkspaceState {
   focusComposerSignal: number;
   consoleLogs: SandboxConsoleEntry[];
   autoHealEnabled: boolean;
+  skipStylePreview: boolean;
   autoHealedVersionIds: Record<string, boolean>;
   // 仅记录实时 SSE version_created 到达的 AI 版本客户端时间戳，避免客户端与服务端时钟偏移影响首渲自愈判断
   freshAiVersionAtById: Record<string, number>;
@@ -845,6 +848,7 @@ export interface WorkspaceState {
   }) => void;
   clearConsoleLogs: () => void;
   setAutoHealEnabled: (enabled: boolean) => void;
+  setSkipStylePreview: (skip: boolean) => void;
   markVersionAutoHealed: (versionId: string) => void;
 
   setDraftFile: (path: string, content: string) => void;
@@ -961,6 +965,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   focusComposerSignal: 0,
   consoleLogs: [],
   autoHealEnabled: readInitialAutoHealEnabled(),
+  skipStylePreview: readInitialSkipStylePreview(),
   autoHealedVersionIds: readInitialAutoHealedVersionIds(),
   freshAiVersionAtById: {},
 
@@ -2850,6 +2855,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ...(sanitizedAnchors ? { inspectAnchors: sanitizedAnchors } : {}),
           ...(sanitizedMentionedFiles ? { mentionedFiles: sanitizedMentionedFiles } : {}),
           ...(sanitizedApprovedPlanText ? { approvedPlanText: sanitizedApprovedPlanText } : {}),
+          ...(get().skipStylePreview ? { skipStylePreview: true } : {}),
           ...(effectiveRoutingOverride ? { routingOverride: effectiveRoutingOverride } : {}),
           errorContext: options?.errorContext,
         },
@@ -3968,6 +3974,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setAutoHealEnabled: (enabled) => {
     persistAutoHealEnabled(enabled);
     set({ autoHealEnabled: enabled });
+  },
+
+  setSkipStylePreview: (skip) => {
+    persistSkipStylePreview(skip);
+    set({ skipStylePreview: skip });
   },
 
   markVersionAutoHealed: (versionId) => {
