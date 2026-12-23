@@ -15,6 +15,7 @@ import {
   Mic,
   Plug,
   Plus,
+  Power,
   Puzzle,
   RefreshCw,
   Route,
@@ -430,6 +431,7 @@ export function AdminModelsPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [settingDefault, setSettingDefault] = useState(false);
+  const [togglingEnabledId, setTogglingEnabledId] = useState<string | null>(null);
 
   // 新建自定义平台模型状态
   const [creating, setCreating] = useState(false);
@@ -785,6 +787,10 @@ export function AdminModelsPanel({
 
   const handleQuickSetDefault = async (provider: ProviderSettingsItem) => {
     if (settingDefault) return;
+    if (provider.enabled === false) {
+      toast.warning(`「${provider.meta.name}」已停用，请先重新启用后再设为全站默认`);
+      return;
+    }
     if (!isProviderReady(provider)) {
       toast.warning(`请先填写「${provider.meta.name}」的必填密钥并保存`);
       return;
@@ -806,13 +812,51 @@ export function AdminModelsPanel({
     }
   };
 
-  const activeIsUnconfigured = !activeProvider || !isProviderReady(activeProvider);
+  const handleToggleEnabled = async (provider: ProviderSettingsItem) => {
+    if (togglingEnabledId) return;
+    const nextEnabled = provider.enabled === false;
+    setTogglingEnabledId(provider.meta.id);
+    try {
+      const res = await api.updateProviderConfig(provider.meta.id, { enabled: nextEnabled });
+      applyUpdate(res.provider, res.activeProviderId);
+      void refreshRoutingOnly();
+      void useWorkspaceStore.getState().refreshProviders();
+      if (nextEnabled) {
+        toast.success(`已启用「${res.provider.meta.name}」`);
+      } else {
+        toast.success(
+          `已停用「${res.provider.meta.name}」`,
+          'C 端将隐藏此模型，已保存的密钥与配置均已保留',
+        );
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error(
+        nextEnabled ? '启用模型渠道失败' : '停用模型渠道失败',
+        err instanceof Error ? err.message : undefined,
+      );
+    } finally {
+      setTogglingEnabledId(null);
+    }
+  };
 
+  const activeIsUnconfigured =
+    !activeProvider || activeProvider.enabled === false || !isProviderReady(activeProvider);
+
+  const selectedEnabled = selectedProvider ? selectedProvider.enabled !== false : true;
   const selectedIsActive = Boolean(
     selectedProvider &&
+      selectedEnabled &&
       (selectedProvider.meta.id === activeProviderId || selectedProvider.isActive),
   );
   const selectedReady = selectedProvider ? isProviderReady(selectedProvider) : false;
+  const enabledCount = useMemo(
+    () => providers.filter((p) => p.enabled !== false).length,
+    [providers],
+  );
   const activeModelName =
     activeProvider &&
     typeof activeProvider.config.model === 'string' &&
@@ -836,7 +880,7 @@ export function AdminModelsPanel({
   }, [routingDraft, savedRouting]);
 
   const roleCandidateProviders = useMemo(() => {
-    const ready = providers.filter((p) => isProviderReady(p));
+    const ready = providers.filter((p) => p.enabled !== false && isProviderReady(p));
     const extras = new Set(
       [routingDraft.thinking.providerId, routingDraft.execution.providerId].filter(
         (id): id is string => Boolean(id),
@@ -849,7 +893,7 @@ export function AdminModelsPanel({
 
   const visionCandidateProviders = useMemo(() => {
     const readyVision = providers.filter(
-      (p) => isProviderReady(p) && isProviderVisionCapable(p),
+      (p) => p.enabled !== false && isProviderReady(p) && isProviderVisionCapable(p),
     );
     const savedId = routingDraft.vision.providerId;
     if (savedId && !readyVision.some((p) => p.meta.id === savedId)) {
@@ -1471,12 +1515,13 @@ export function AdminModelsPanel({
                   {roleCandidateProviders.map((item) => {
                     const modelTag = getProviderModelName(item);
                     const ready = isProviderReady(item);
+                    const disabled = item.enabled === false;
                     const visionTag = isProviderVisionCapable(item) ? '[多模态]' : '[纯文本]';
                     return (
-                      <option key={item.meta.id} value={item.meta.id}>
+                      <option key={item.meta.id} value={item.meta.id} disabled={disabled}>
                         {item.meta.name}
                         {modelTag ? ` · ${modelTag}` : ''} {visionTag}
-                        {!ready ? '（未配置）' : ''}
+                        {disabled ? '（已停用，将自动回退）' : !ready ? '（未配置）' : ''}
                       </option>
                     );
                   })}
@@ -1558,12 +1603,13 @@ export function AdminModelsPanel({
                   {roleCandidateProviders.map((item) => {
                     const modelTag = getProviderModelName(item);
                     const ready = isProviderReady(item);
+                    const disabled = item.enabled === false;
                     const visionTag = isProviderVisionCapable(item) ? '[多模态]' : '[纯文本]';
                     return (
-                      <option key={item.meta.id} value={item.meta.id}>
+                      <option key={item.meta.id} value={item.meta.id} disabled={disabled}>
                         {item.meta.name}
                         {modelTag ? ` · ${modelTag}` : ''} {visionTag}
-                        {!ready ? '（未配置）' : ''}
+                        {disabled ? '（已停用，将自动回退）' : !ready ? '（未配置）' : ''}
                       </option>
                     );
                   })}
@@ -1635,12 +1681,19 @@ export function AdminModelsPanel({
                   {visionCandidateProviders.map((item) => {
                     const modelTag = getProviderModelName(item);
                     const ready = isProviderReady(item);
+                    const disabled = item.enabled === false;
                     const visionCapable = isProviderVisionCapable(item);
                     return (
-                      <option key={item.meta.id} value={item.meta.id}>
+                      <option key={item.meta.id} value={item.meta.id} disabled={disabled}>
                         {item.meta.name}
                         {modelTag ? ` · ${modelTag}` : ''}
-                        {!ready ? '（未配置）' : !visionCapable ? '（已标记纯文本）' : ''}
+                        {disabled
+                          ? '（已停用）'
+                          : !ready
+                            ? '（未配置）'
+                            : !visionCapable
+                              ? '（已标记纯文本）'
+                              : ''}
                       </option>
                     );
                   })}
@@ -1828,7 +1881,7 @@ export function AdminModelsPanel({
                 平台对话模型与 API 渠道
               </h3>
               <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                共 {providers.length} 个渠道
+                共 {providers.length} 个渠道 · {enabledCount} 个已启用
               </span>
             </div>
             <p className="text-[11.5px] text-[var(--text-muted)]">
@@ -1879,7 +1932,8 @@ export function AdminModelsPanel({
 
               {providers.map((item) => {
                 const isSelected = !creating && selectedProvider?.meta.id === item.meta.id;
-                const isActive = item.meta.id === activeProviderId || item.isActive;
+                const isEnabled = item.enabled !== false;
+                const isActive = isEnabled && (item.meta.id === activeProviderId || item.isActive);
                 const ready = isProviderReady(item);
                 const supportsVision = isProviderVisionCapable(item);
                 const modelLabel =
@@ -1901,21 +1955,29 @@ export function AdminModelsPanel({
                       isSelected
                         ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs'
                         : 'border-transparent hover:bg-[var(--bg-hover)]/75',
+                      !isEnabled && 'opacity-70',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                      <span
+                        className={cn(
+                          'truncate text-[13px] font-medium',
+                          isEnabled ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)] line-through',
+                        )}
+                      >
                         {item.meta.name}
                       </span>
                       <span
-                        title={isActive ? '当前全站默认' : ready ? '已就绪' : '未配置'}
+                        title={!isEnabled ? '已停用' : isActive ? '当前全站默认' : ready ? '已就绪' : '未配置'}
                         className={cn(
                           'h-2 w-2 shrink-0 rounded-full',
-                          isActive
-                            ? 'bg-[var(--status-success)]'
-                            : ready
-                              ? 'bg-[var(--accent-focus)]'
-                              : 'bg-[var(--status-warning)]',
+                          !isEnabled
+                            ? 'bg-[var(--border-strong)]'
+                            : isActive
+                              ? 'bg-[var(--status-success)]'
+                              : ready
+                                ? 'bg-[var(--accent-focus)]'
+                                : 'bg-[var(--status-warning)]',
                         )}
                       />
                     </div>
@@ -1925,6 +1987,11 @@ export function AdminModelsPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1">
+                      {!isEnabled && (
+                        <span className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                          已停用
+                        </span>
+                      )}
                       {renderVisionCapabilityBadge(supportsVision, true)}
                       {isActive && (
                         <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
@@ -1946,15 +2013,16 @@ export function AdminModelsPanel({
                           视觉
                         </span>
                       )}
-                      {ready ? (
-                        <span className="rounded border border-[var(--status-success)]/25 bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
-                          已就绪
-                        </span>
-                      ) : (
-                        <span className="rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warning)]">
-                          未配置
-                        </span>
-                      )}
+                      {isEnabled &&
+                        (ready ? (
+                          <span className="rounded border border-[var(--status-success)]/25 bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-success)]">
+                            已就绪
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warning)]">
+                            未配置
+                          </span>
+                        ))}
                       {item.meta.isCustom ? (
                         <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
                           <Layers className="h-2.5 w-2.5" />
@@ -2137,7 +2205,12 @@ export function AdminModelsPanel({
                             视觉
                           </span>
                         )}
-                        {!selectedReady && (
+                        {!selectedEnabled && (
+                          <span className="rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                            已停用
+                          </span>
+                        )}
+                        {!selectedReady && selectedEnabled && (
                           <span className="rounded-full border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warning)]">
                             未配置密钥
                           </span>
@@ -2168,7 +2241,31 @@ export function AdminModelsPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      {!selectedIsActive && selectedReady && (
+                      <button
+                        type="button"
+                        disabled={togglingEnabledId === selectedProvider.meta.id}
+                        onClick={() => void handleToggleEnabled(selectedProvider)}
+                        title={
+                          selectedEnabled
+                            ? '停用后 C 端不再展示此模型，并自动退出默认与调度；密钥和配置完整保留'
+                            : '重新启用该模型渠道，恢复在 C 端与角色指派中可用'
+                        }
+                        className={cn(
+                          'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium disabled:opacity-50 transition-colors cursor-pointer',
+                          selectedEnabled
+                            ? 'border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--status-warning)]/45 hover:bg-[var(--status-warning-soft)] hover:text-[var(--status-warning)]'
+                            : 'border-[var(--status-success)]/40 bg-[var(--status-success-soft)] text-[var(--status-success)] hover:opacity-90',
+                        )}
+                      >
+                        {togglingEnabledId === selectedProvider.meta.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Power className="h-3.5 w-3.5" />
+                        )}
+                        <span>{selectedEnabled ? '停用渠道' : '重新启用'}</span>
+                      </button>
+
+                      {selectedEnabled && !selectedIsActive && selectedReady && (
                         <button
                           type="button"
                           disabled={settingDefault}
@@ -2218,6 +2315,16 @@ export function AdminModelsPanel({
                         ))}
                     </div>
                   </div>
+
+                  {/* 已停用提醒横幅 */}
+                  {!selectedEnabled && (
+                    <div className="flex items-start gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)]/75 px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)]">
+                      <Power className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      <span>
+                        该模型渠道已停用：C 端模型选择器已隐藏此模型，运行调度会自动跳过并回退默认渠道。已保存的密钥与参数均已保留，随时可点击右上角「重新启用」。
+                      </span>
+                    </div>
+                  )}
 
                   {/* 自定义模型专属：可随时修改名称、备注与切换协议格式（OpenAI / Anthropic A格式 / Gemini） */}
                   {selectedProvider.meta.isCustom && (
@@ -2283,7 +2390,7 @@ export function AdminModelsPanel({
                         ? '设为全站默认提供方'
                         : '保存并设为全站默认'
                     }
-                    hideSecondarySave={selectedIsActive}
+                    hideSecondarySave={selectedIsActive || !selectedEnabled}
                     footerLeftSlot={
                       <span className="text-[11.5px] text-[var(--text-muted)]">
                         密钥均通过本地密钥保险库加密持久化，不向非管理员客户端明文下发。

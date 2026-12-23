@@ -361,6 +361,7 @@ export interface ResolvedProviderRuntime {
   secrets: Record<string, string>;
   model: string;
   isConfigured: boolean;
+  enabled: boolean;
 }
 
 class ProviderPluginRegistry {
@@ -489,11 +490,14 @@ class ProviderPluginRegistry {
   private ensureDefaultActiveProvider(): void {
     const db = this.requireDb();
     const rows = listProviderConfigRows(db);
-    const hasValidActive = rows.some((row) => row.isActive && this.plugins.has(row.providerId));
+    const hasValidActive = rows.some(
+      (row) => row.isActive && row.enabled && this.plugins.has(row.providerId),
+    );
     if (hasValidActive) {
       return;
     }
     for (const row of rows) {
+      if (!row.enabled) continue;
       const plugin = this.plugins.get(row.providerId);
       if (!plugin) continue;
       const resolved = this.buildResolvedState(plugin, row);
@@ -502,6 +506,7 @@ class ProviderPluginRegistry {
           providerId: row.providerId,
           configJson: row.configJson,
           encryptedSecrets: row.encryptedSecrets,
+          enabled: true,
           setActive: true,
           ...(row.isCustom
             ? {
@@ -544,6 +549,15 @@ class ProviderPluginRegistry {
     return this.customIds.has(providerId);
   }
 
+  isProviderEnabled(providerId: string): boolean {
+    if (!this.plugins.has(providerId)) {
+      return false;
+    }
+    const db = this.requireDb();
+    const row = getProviderConfigRow(db, providerId);
+    return row ? row.enabled : true;
+  }
+
   /**
    * 动态热注册第三方或市场 Provider 插件（禁止覆盖内置插件）。
    */
@@ -582,7 +596,9 @@ class ProviderPluginRegistry {
   getActiveProviderId(): string {
     const db = this.requireDb();
     const rows = listProviderConfigRows(db);
-    const active = rows.find((row) => row.isActive && this.plugins.has(row.providerId));
+    const active = rows.find(
+      (row) => row.isActive && row.enabled && this.plugins.has(row.providerId),
+    );
     return active ? active.providerId : '';
   }
 
@@ -696,6 +712,7 @@ class ProviderPluginRegistry {
       }
     }
 
+    const enabled = row ? row.enabled : true;
     return {
       meta: {
         ...plugin.meta,
@@ -705,7 +722,8 @@ class ProviderPluginRegistry {
             ? { apiFormat: BUILTIN_FORMAT_MAP[plugin.meta.id] }
             : {}),
       },
-      isActive: activeProviderId === providerId,
+      enabled,
+      isActive: enabled && activeProviderId === providerId,
       isConfigured: resolved.isConfigured,
       supportsVision: resolveProviderSupportsVision(plugin, resolved.config),
       config: resolved.config,
@@ -751,6 +769,7 @@ class ProviderPluginRegistry {
       secrets: resolved.secrets,
       model,
       isConfigured: resolved.isConfigured,
+      enabled: row ? row.enabled : true,
     };
   }
 
@@ -829,10 +848,15 @@ class ProviderPluginRegistry {
       }
     }
 
+    if (req.setActive && req.enabled === false) {
+      throw new AppError(400, 'CANNOT_ACTIVATE_DISABLED_PROVIDER', '停用状态的模型渠道不能设为全站默认');
+    }
+
     upsertProviderConfigAtomic(db, {
       providerId,
       configJson: JSON.stringify(nextConfig),
       encryptedSecrets: encryptSecrets(nextSecrets),
+      enabled: req.enabled ?? true,
       setActive: req.setActive,
       isCustom: true,
       apiFormat,
@@ -936,10 +960,17 @@ class ProviderPluginRegistry {
       }
     }
 
+    const existingEnabled = existingRow ? existingRow.enabled : true;
+    const nextEnabled = req.enabled !== undefined ? req.enabled : existingEnabled;
+    if (req.setActive && !nextEnabled) {
+      throw new AppError(400, 'CANNOT_ACTIVATE_DISABLED_PROVIDER', '已停用的模型渠道不能设为全站默认，请先启用');
+    }
+
     upsertProviderConfigAtomic(db, {
       providerId,
       configJson: JSON.stringify(nextConfig),
       encryptedSecrets: encryptSecrets(nextSecrets),
+      enabled: nextEnabled,
       setActive: req.setActive,
       ...(isCustom
         ? {
@@ -954,6 +985,11 @@ class ProviderPluginRegistry {
     if (isCustom) {
       this.plugins.set(providerId, plugin);
       this.customIds.add(providerId);
+    }
+
+    // 停用原默认渠道时自动切换到其他已启用且已配置的渠道，或启用后若站点无默认渠道则自动兜底激活
+    if (req.enabled === false || (req.enabled === true && !this.getActiveProviderId())) {
+      this.ensureDefaultActiveProvider();
     }
 
     const activeProviderId = this.getActiveProviderId();

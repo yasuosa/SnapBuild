@@ -77,6 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_created
 
 CREATE TABLE IF NOT EXISTS provider_configs (
   provider_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL DEFAULT 1,
   is_active INTEGER NOT NULL DEFAULT 0,
   config_json TEXT NOT NULL DEFAULT '{}',
   encrypted_secrets TEXT NOT NULL DEFAULT '',
@@ -973,6 +974,18 @@ function runMigrations(db: DatabaseSync): void {
       }
       db.prepare(
         `INSERT INTO schema_migrations (version, name, applied_at) VALUES (11, '011_v091_custom_platform_providers', ?)`,
+      ).run(Date.now());
+    });
+  }
+
+  if (!applied.has(12)) {
+    withTransaction(db, () => {
+      const providerCols = getTableColumns(db, 'provider_configs');
+      if (!providerCols.has('enabled')) {
+        db.exec('ALTER TABLE provider_configs ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;');
+      }
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (12, '012_v021_provider_enabled', ?)`,
       ).run(Date.now());
     });
   }

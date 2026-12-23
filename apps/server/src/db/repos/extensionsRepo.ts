@@ -451,6 +451,7 @@ export function upsertProviderConfigAtomic(
     providerId: string;
     configJson: string;
     encryptedSecrets: string;
+    enabled?: boolean;
     setActive?: boolean;
     isCustom?: boolean;
     apiFormat?: ProviderApiFormat | null;
@@ -461,7 +462,20 @@ export function upsertProviderConfigAtomic(
   return withTransaction(db, () => {
     const now = Date.now();
     const existing = getProviderConfigRow(db, input.providerId);
-    const shouldBeActive = input.setActive ? 1 : existing?.isActive ? 1 : 0;
+    const shouldBeEnabled =
+      input.setActive
+        ? 1
+        : input.enabled !== undefined
+          ? input.enabled
+            ? 1
+            : 0
+          : existing
+            ? existing.enabled
+              ? 1
+              : 0
+            : 1;
+    const shouldBeActive =
+      shouldBeEnabled === 0 ? 0 : input.setActive ? 1 : existing?.isActive ? 1 : 0;
     const isCustom =
       input.isCustom !== undefined ? (input.isCustom ? 1 : 0) : existing?.isCustom ? 1 : 0;
     const apiFormat =
@@ -477,11 +491,12 @@ export function upsertProviderConfigAtomic(
 
     db.prepare(
       `INSERT INTO provider_configs (
-         provider_id, is_active, config_json, encrypted_secrets,
+         provider_id, enabled, is_active, config_json, encrypted_secrets,
          is_custom, api_format, display_name, description, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(provider_id) DO UPDATE SET
+         enabled = excluded.enabled,
          is_active = excluded.is_active,
          config_json = excluded.config_json,
          encrypted_secrets = excluded.encrypted_secrets,
@@ -492,6 +507,7 @@ export function upsertProviderConfigAtomic(
          updated_at = excluded.updated_at`,
     ).run(
       input.providerId,
+      shouldBeEnabled,
       shouldBeActive,
       input.configJson,
       input.encryptedSecrets,

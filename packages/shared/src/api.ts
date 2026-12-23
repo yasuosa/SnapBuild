@@ -229,6 +229,7 @@ export interface CreateCustomProviderRequest {
   apiFormat: ProviderApiFormat;
   config?: Record<string, string | number | boolean>;
   secrets?: Record<string, string>;
+  enabled?: boolean;
   setActive?: boolean;
 }
 
@@ -239,6 +240,7 @@ export interface UpdateProviderConfigRequest {
   config?: Record<string, string | number | boolean>;
   secrets?: Record<string, string>;
   clearSecrets?: string[];
+  enabled?: boolean;
   setActive?: boolean;
 }
 

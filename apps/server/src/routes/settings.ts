@@ -39,6 +39,7 @@ const createCustomProviderSchema = z.object({
   apiFormat: apiFormatSchema,
   config: z.record(configValueSchema).optional(),
   secrets: z.record(z.string()).optional(),
+  enabled: z.boolean().optional(),
   setActive: z.boolean().optional(),
 });
 
@@ -49,6 +50,7 @@ const updateProviderSchema = z.object({
   config: z.record(configValueSchema).optional(),
   secrets: z.record(z.string()).optional(),
   clearSecrets: z.array(z.string()).optional(),
+  enabled: z.boolean().optional(),
   setActive: z.boolean().optional(),
 });
 
@@ -143,9 +145,10 @@ export function createSettingsRoutes(): Hono {
     const isAdmin = isAdminRequest(c);
     const allowUserByok = siteConfigService.getConfig(db).allowUserByok;
     const rawProviders = providerRegistry.getProviderSettingsList();
+    // 管理员在后台看到全部渠道（含已停用）便于启停管理；普通用户仅看到已启用的模型渠道
     const providers = isAdmin
       ? rawProviders
-      : rawProviders.map(sanitizeProviderItemForNonAdmin);
+      : rawProviders.filter((p) => p.enabled).map(sanitizeProviderItemForNonAdmin);
 
     const body: ProviderSettingsListResponse = {
       providers,
@@ -252,6 +255,7 @@ export function createSettingsRoutes(): Hono {
     recordAdminConfigAudit(c, 'admin.provider.update', 'provider', providerId, {
       ...(input.name ? { name: input.name } : {}),
       ...(input.apiFormat ? { apiFormat: input.apiFormat } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
       setActive: Boolean(input.setActive),
       updatedConfigKeys: Object.keys(input.config ?? {}),
       updatedSecretKeys,

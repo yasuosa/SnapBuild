@@ -41,7 +41,8 @@ function getEligibleByokPlugins(): LLMProviderPlugin[] {
   const plugins: LLMProviderPlugin[] = [];
   for (const id of providerRegistry.getLoadedPluginIds()) {
     const plugin = providerRegistry.getPlugin(id);
-    if (plugin && plugin.meta.requiresApiKey) {
+    // 个人 BYOK 仅展示标准协议与外部插件，不泄露管理员在后台创建的自定义平台渠道名
+    if (plugin && plugin.meta.requiresApiKey && !plugin.meta.isCustom) {
       plugins.push(plugin);
     }
   }
@@ -547,13 +548,18 @@ export function resolveRuntimeProviderForOwner(
           secrets: chosen.secrets,
           model,
           isConfigured: true,
+          enabled: true,
         },
         isByok: true,
       };
     }
   }
 
-  const effectiveProviderId = requestedProviderId || providerRegistry.getActiveProviderId();
+  const canUseRequested =
+    requestedProviderId && providerRegistry.isProviderEnabled(requestedProviderId);
+  const effectiveProviderId = canUseRequested
+    ? requestedProviderId
+    : providerRegistry.getActiveProviderId();
   const runtime = providerRegistry.getResolvedRuntimeConfig(effectiveProviderId);
   return {
     providerId: effectiveProviderId,

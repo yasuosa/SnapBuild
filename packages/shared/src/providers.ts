@@ -36,6 +36,8 @@ export interface ProviderPluginMeta {
 
 export interface ProviderSettingsItem {
   meta: ProviderPluginMeta;
+  /** 管理员是否启用该模型渠道；停用后不再向 C 端暴露，且自动退出全站默认与路由调度 */
+  enabled: boolean;
   isActive: boolean;
   isConfigured: boolean;
   /** 该渠道当前是否声明支持多模态（视觉图片理解） */
