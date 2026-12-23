@@ -549,7 +549,7 @@ function SharePreviewDrawer({
                 {srcdoc && (
                   <div
                     className={cn(
-                      'relative overflow-hidden bg-white transition-all',
+                      'relative overflow-hidden bg-white dark:bg-[#09090b] transition-all',
                       viewport === 'desktop' && 'h-full w-full',
                       viewport === 'tablet' &&
                         'h-full max-h-[900px] w-[768px] max-w-full rounded-xl border border-[var(--border-default)] shadow-xl',
@@ -563,7 +563,7 @@ function SharePreviewDrawer({
                       title={share?.title || '管理员审阅沙箱'}
                       sandbox="allow-scripts allow-forms allow-modals"
                       srcDoc={srcdoc}
-                      className="h-full w-full border-0 bg-white"
+                      className="h-full w-full border-0 bg-transparent"
                     />
                   </div>
                 )}

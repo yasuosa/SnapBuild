@@ -13,6 +13,7 @@ data/
 apps/web/public/sandbox/vendor.js
 apps/web/public/sandbox/esbuild.wasm
 apps/web/public/sandbox/tailwindcss-browser.js
+apps/web/public/sandbox/fonts/
 *.log
 .DS_Store
 Thumbs.db

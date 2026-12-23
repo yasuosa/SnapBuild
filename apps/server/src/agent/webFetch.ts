@@ -535,17 +535,57 @@ export interface ExtractedPage {
   themeColor?: string;
   headings: string[];
   colors: string[];
+  fonts?: string[];
+  cssVariables?: Array<{ name: string; value: string }>;
+  layoutSections?: string[];
+  isLikelySpaShell?: boolean;
   text: string;
   truncated: boolean;
 }
 
-function extractColors(html: string): string[] {
-  const counts = new Map<string, number>();
+const GENERIC_FONT_FAMILIES = new Set([
+  'sans-serif',
+  'serif',
+  'monospace',
+  'system-ui',
+  'ui-sans-serif',
+  'ui-serif',
+  'ui-monospace',
+  'ui-rounded',
+  'cursive',
+  'fantasy',
+  'emoji',
+  'math',
+  'fangsong',
+  '-apple-system',
+  'blinkmacsystemfont',
+  'inherit',
+  'initial',
+  'unset',
+  'revert',
+]);
+
+const DESIGN_TOKEN_NAME_RE =
+  /(?:color|bg|background|surface|card|text|ink|fg|foreground|font|radius|accent|brand|primary|secondary|muted|border|shadow|theme|hero|heading|body|canvas|panel|line|ring)/i;
+
+function collectStyleChunks(html: string): string[] {
   const styleChunks: string[] = [];
   for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) styleChunks.push(m[1] ?? '');
   for (const m of html.matchAll(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
     styleChunks.push(m[1] ?? m[2] ?? '');
   }
+  return styleChunks;
+}
+
+function rgbChannelToHex(raw: string): string | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 255) return null;
+  return Math.round(n).toString(16).padStart(2, '0');
+}
+
+function extractColors(html: string): string[] {
+  const hexCounts = new Map<string, number>();
+  const styleChunks = collectStyleChunks(html);
   for (const m of html.matchAll(/<meta\b[^>]*name\s*=\s*["']?theme-color["']?[^>]*>/gi)) {
     styleChunks.push(m[0]);
   }
@@ -554,13 +594,184 @@ function extractColors(html: string): string[] {
       let hex = m[1]!.toLowerCase();
       if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
       const key = `#${hex}`;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+      hexCounts.set(key, (hexCounts.get(key) ?? 0) + 1);
     }
   }
-  return [...counts.entries()]
+  const rankedHex = [...hexCounts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 12)
     .map(([hex]) => hex);
+
+  if (rankedHex.length >= 12) {
+    return rankedHex;
+  }
+
+  // 当页面主要使用 rgb()/rgba() 声明颜色时，补充归一化后的十六进制色值（排在已有 hex 之后不破坏排序）
+  const rgbCounts = new Map<string, number>();
+  const seen = new Set(rankedHex);
+  for (const chunk of styleChunks) {
+    for (const m of chunk.matchAll(
+      /rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})(?:\s*[,/]\s*([0-9.]+%?))?\s*\)/gi,
+    )) {
+      const alphaRaw = m[4];
+      if (alphaRaw !== undefined) {
+        const alpha = alphaRaw.endsWith('%') ? parseFloat(alphaRaw) / 100 : parseFloat(alphaRaw);
+        if (Number.isFinite(alpha) && alpha <= 0.05) continue;
+      }
+      const r = rgbChannelToHex(m[1]!);
+      const g = rgbChannelToHex(m[2]!);
+      const b = rgbChannelToHex(m[3]!);
+      if (!r || !g || !b) continue;
+      const key = `#${r}${g}${b}`;
+      if (!seen.has(key)) {
+        rgbCounts.set(key, (rgbCounts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  const extraRgb = [...rgbCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12 - rankedHex.length)
+    .map(([hex]) => hex);
+
+  return [...rankedHex, ...extraRgb];
+}
+
+function extractCssVariables(html: string): Array<{ name: string; value: string }> {
+  const vars: Array<{ name: string; value: string }> = [];
+  const seen = new Set<string>();
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    const css = m[1] ?? '';
+    for (const vm of css.matchAll(/(--[a-zA-Z0-9_-]{2,48})\s*:\s*([^;}{]{1,120})/g)) {
+      const name = vm[1]!.trim();
+      const value = vm[2]!.replace(/\s+/g, ' ').trim();
+      if (!name || !value || seen.has(name)) continue;
+      const looksDesignValue =
+        DESIGN_TOKEN_NAME_RE.test(name) ||
+        /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(|oklch\(/i.test(value);
+      if (!looksDesignValue) continue;
+      seen.add(name);
+      vars.push({ name, value });
+      if (vars.length >= 24) return vars;
+    }
+  }
+  return vars;
+}
+
+function extractFonts(html: string): string[] {
+  const fonts: string[] = [];
+  const seen = new Set<string>();
+  const addFont = (raw: string) => {
+    const cleaned = decodeHtmlEntities(raw)
+      .replace(/^["'\s]+|["'\s]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length > 48 || cleaned.startsWith('var(')) return;
+    const key = cleaned.toLowerCase();
+    if (GENERIC_FONT_FAMILIES.has(key) || seen.has(key)) return;
+    seen.add(key);
+    fonts.push(cleaned);
+  };
+
+  // 1. 解析 Google Fonts 样式表链接中的 family=... 参数
+  for (const m of html.matchAll(/<link\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi)) {
+    const href = m[1] ?? m[2] ?? '';
+    if (!/fonts\.googleapis\.com\/css/i.test(href)) continue;
+    for (const fm of href.matchAll(/(?:[?&]|&amp;)family=([^&"']+)/gi)) {
+      const rawFam = fm[1] ?? '';
+      const decoded = (() => {
+        try {
+          return decodeURIComponent(rawFam.replace(/\+/g, ' '));
+        } catch {
+          return rawFam.replace(/\+/g, ' ');
+        }
+      })();
+      for (const part of decoded.split('|')) {
+        const famName = part.split(':')[0] ?? '';
+        addFont(famName);
+        if (fonts.length >= 8) return fonts;
+      }
+    }
+  }
+
+  // 2. 解析 <style> 与内联样式中的 font-family 声明
+  for (const chunk of collectStyleChunks(html)) {
+    for (const m of chunk.matchAll(/font-family\s*:\s*([^;}{]{1,180})/gi)) {
+      const list = (m[1] ?? '').split(',');
+      for (const item of list) {
+        addFont(item);
+        if (fonts.length >= 8) return fonts;
+      }
+    }
+  }
+
+  return fonts;
+}
+
+function extractLayoutSections(strippedBodyHtml: string): string[] {
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  const pushSection = (label: string) => {
+    const clean = label.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    sections.push(clean);
+  };
+
+  for (const m of strippedBodyHtml.matchAll(/<nav\b[^>]*>([\s\S]*?)<\/nav\s*>/gi)) {
+    const inner = m[1] ?? '';
+    const items: string[] = [];
+    for (const lm of inner.matchAll(/<(?:a|button)\b[^>]*>([\s\S]*?)<\/(?:a|button)\s*>/gi)) {
+      const t = cleanInlineText(lm[1] ?? '').slice(0, 24);
+      if (t && !items.includes(t)) items.push(t);
+      if (items.length >= 8) break;
+    }
+    if (items.length > 0) {
+      pushSection(`Nav: ${items.join(' / ')}`);
+      break;
+    }
+  }
+
+  if (/<header\b/i.test(strippedBodyHtml)) {
+    const hm = /<header\b[^>]*>([\s\S]*?)<\/header\s*>/i.exec(strippedBodyHtml);
+    const hText = hm ? cleanInlineText(hm[1] ?? '').slice(0, 60) : '';
+    pushSection(hText ? `Header: ${hText}` : 'Header');
+  }
+
+  for (const m of strippedBodyHtml.matchAll(/<section\b([^>]*)>([\s\S]*?)<\/section\s*>/gi)) {
+    if (sections.length >= 10) break;
+    const attrs = m[1] ?? '';
+    const body = m[2] ?? '';
+    const aria = getAttr(attrs, 'aria-label');
+    const id = getAttr(attrs, 'id');
+    const headingMatch = /<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]\s*>/i.exec(body);
+    const heading = headingMatch ? cleanInlineText(headingMatch[1] ?? '').slice(0, 60) : '';
+    const label = heading || (aria ? cleanInlineText(aria).slice(0, 60) : '') || (id ? `#${id}` : '');
+    if (label) {
+      pushSection(`Section: ${label}`);
+    }
+  }
+
+  if (/<aside\b/i.test(strippedBodyHtml)) {
+    pushSection('Aside (Sidebar)');
+  }
+  if (/<footer\b/i.test(strippedBodyHtml)) {
+    pushSection('Footer');
+  }
+
+  return sections.slice(0, 12);
+}
+
+function detectLikelySpaShell(withoutCommentsHtml: string, visibleTextLength: number): boolean {
+  if (visibleTextLength >= 120) {
+    return false;
+  }
+  const hasMountRoot =
+    /<(?:div|main)\b[^>]*\bid\s*=\s*["'](?:root|app|__next|__nuxt|svelte|mount)["']/i.test(
+      withoutCommentsHtml,
+    );
+  const hasModuleScript = /<script\b[^>]*\btype\s*=\s*["']module["']/i.test(withoutCommentsHtml);
+  const externalScripts = withoutCommentsHtml.match(/<script\b[^>]*\bsrc\s*=/gi)?.length ?? 0;
+  return hasMountRoot || hasModuleScript || externalScripts >= 2;
 }
 
 export function clampMaxChars(value: unknown): number {
@@ -631,12 +842,21 @@ export function extractHtmlContent(
     truncated = true;
   }
 
+  const fonts = extractFonts(withoutComments);
+  const cssVariables = extractCssVariables(withoutComments);
+  const layoutSections = extractLayoutSections(stripped);
+  const isLikelySpaShell = detectLikelySpaShell(withoutComments, text0.length);
+
   return {
     ...(title ? { title } : {}),
     ...(description ? { description } : {}),
     ...(themeColor ? { themeColor: themeColor.slice(0, 60) } : {}),
     headings,
     colors: extractColors(withoutComments),
+    ...(fonts.length > 0 ? { fonts } : {}),
+    ...(cssVariables.length > 0 ? { cssVariables } : {}),
+    ...(layoutSections.length > 0 ? { layoutSections } : {}),
+    ...(isLikelySpaShell ? { isLikelySpaShell: true } : {}),
     text,
     truncated,
   };
@@ -789,9 +1009,29 @@ export function formatFetchUrlOutput(result: FetchUrlResult): string {
     if (p.colors.length > 0) {
       lines.push(`Colors (页面样式中出现较多的十六进制颜色): ${p.colors.join(', ')}`);
     }
+    if (p.fonts && p.fonts.length > 0) {
+      lines.push(`Fonts (页面声明字体): ${p.fonts.join(', ')}`);
+    }
+    if (p.cssVariables && p.cssVariables.length > 0) {
+      lines.push(
+        '',
+        'CSS Design Tokens (部分自定义样式变量):',
+        ...p.cssVariables.slice(0, 16).map((v) => `- ${v.name}: ${v.value}`),
+      );
+    }
+    if (p.layoutSections && p.layoutSections.length > 0) {
+      lines.push('', 'Layout Structure:', ...p.layoutSections.map((s) => `- ${s}`));
+    }
     if (p.headings.length > 0) {
       lines.push('', 'Headings:');
       for (const h of p.headings) lines.push(`- ${h}`);
+    }
+    if (p.isLikelySpaShell || !p.text) {
+      const visibleCount = p.text ? p.text.replace(/\n…\[正文已截断[^\]]*\]$/, '').length : 0;
+      lines.push(
+        '',
+        `【重要警告：疑似前端 JavaScript 渲染的单页应用（SPA 空壳）】本次静态抓取仅提取到 ${visibleCount} 字可见内容，未能获取浏览器执行 JS 后的真实页面布局与正文。严禁假装已经看过该网站的页面设计！请向用户如实说明情况，仅基于已获取的标题/描述/配色线索推进，或请用户上传页面截图。`,
+      );
     }
     lines.push(
       '',

@@ -59,6 +59,7 @@ import {
   getSessionContextSummary,
   getVersion,
   getVersionFiles,
+  listGenerationRuns,
   listMessages,
   serializeCheckpointBounded,
   toCheckpointSummary,
@@ -111,7 +112,11 @@ import {
   releaseReservedRunQuota,
 } from './quotaService.js';
 import { siteConfigService } from './siteConfigService.js';
-import { MAX_EXPLICIT_SKILLS, resolveSkillsForGeneration } from './skillService.js';
+import {
+  MAX_EXPLICIT_SKILLS,
+  readSkillBundleFile,
+  resolveSkillsForGeneration,
+} from './skillService.js';
 import { verifyBuild } from './verifyBuild.js';
 import { executeFastFallbackPipeline } from './generation/fastFallback.js';
 import {
@@ -150,9 +155,12 @@ import {
   foldMiddleToolOutputsInPlace,
   formatConsultGuidanceMessage,
   injectArchitectBriefIntoAgentMessages,
+  injectInheritedStyleSpecIntoAgentMessages,
   injectVisionReportIntoAgentMessages,
+  isLikelyConversationalOnlyPrompt,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
+  mergeInheritedPlanSkills,
   resolveEntryFile,
   sanitizeInspectAnchors,
   sanitizeMentionedFiles,
@@ -769,15 +777,126 @@ export async function executeGenerationStream(
       session.latestVersionNumber === 0 &&
       (!session.title || session.title === '未命名项目' || session.title === '新项目');
 
+    // Plan -> Agent 视觉与风格连续性：当按已批准计划构建（或首版刚做完 Plan 紧接构建）时，
+    // 自动继承 Plan 阶段选定的 ui-style-* 风格包与已查阅的 references/*.md 风格规范（用户显式选定的风格包始终优先）。
+    let effectiveSkillSlugs = skillSlugs;
+    let inheritedStyleSpecPayload: {
+      visualDirection?: string;
+      styleSkills?: string[];
+      specExcerpts?: Array<{ refPath: string; content: string }>;
+    } | null = null;
+
+    if (requestedMode !== 'plan') {
+      const latestCompletedPlan = findLatestSessionPlan(historyRows);
+      const shouldInheritFromPlan =
+        Boolean(approvedPlanText) ||
+        (latestCompletedPlan !== null && session.latestVersionNumber === 0);
+
+      if (shouldInheritFromPlan) {
+        const recentRuns = listGenerationRuns(db, session.id, 10, true);
+        const latestPlanRun = recentRuns.find(
+          (r) => r.mode === 'plan' && r.status === 'completed',
+        );
+        const mergedPlanSkills = mergeInheritedPlanSkills({
+          requestedSlugs: skillSlugs,
+          planStyleSkills: latestCompletedPlan?.styleSkills,
+          planRunActiveSkills: latestPlanRun?.activeSkills,
+          maxTotal: MAX_EXPLICIT_SKILLS,
+        });
+        effectiveSkillSlugs = mergedPlanSkills.mergedSlugs;
+
+        const userSelectedStylePacks = new Set(
+          skillSlugs.filter((s) => s.startsWith('ui-style-')),
+        );
+        const activeStylePackSet = new Set(
+          effectiveSkillSlugs.filter((s) => s.startsWith('ui-style-')),
+        );
+
+        const planReadSpecPaths: string[] = [];
+        for (const step of latestPlanRun?.steps ?? []) {
+          if (step.toolName !== 'read_skill_resource' || step.isError) continue;
+          const sSlug =
+            typeof step.argsPreview.slug === 'string'
+              ? step.argsPreview.slug.trim().toLowerCase()
+              : '';
+          const sPath =
+            typeof step.argsPreview.path === 'string' ? step.argsPreview.path.trim() : '';
+          if (sSlug && sPath) {
+            planReadSpecPaths.push(`${sSlug}/${sPath}`);
+          }
+        }
+
+        const candidateSpecPaths = Array.from(
+          new Set([...(latestCompletedPlan?.styleSpecPaths ?? []), ...planReadSpecPaths]),
+        ).slice(0, 4);
+
+        const specExcerpts: Array<{ refPath: string; content: string }> = [];
+        for (const fullRef of candidateSpecPaths) {
+          const slashIdx = fullRef.indexOf('/');
+          if (slashIdx <= 0) continue;
+          const refSlug = fullRef.slice(0, slashIdx).trim().toLowerCase();
+          const refRelPath = fullRef.slice(slashIdx + 1).trim();
+          if (!refSlug || !refRelPath) continue;
+          // 若用户本轮显式切换了另一套 ui-style-*，跳过旧风格包的参考文档避免视觉冲突
+          if (
+            refSlug.startsWith('ui-style-') &&
+            userSelectedStylePacks.size > 0 &&
+            !userSelectedStylePacks.has(refSlug)
+          ) {
+            continue;
+          }
+          if (
+            refSlug.startsWith('ui-style-') &&
+            activeStylePackSet.size > 0 &&
+            !activeStylePackSet.has(refSlug)
+          ) {
+            continue;
+          }
+          try {
+            const bundleFile = readSkillBundleFile(db, { slug: refSlug }, refRelPath, ownerId);
+            if (bundleFile.content.trim()) {
+              specExcerpts.push({
+                refPath: `${refSlug}/${bundleFile.path}`,
+                content: bundleFile.content,
+              });
+            }
+          } catch {
+            // 忽略已停用或路径变更的参考文档
+          }
+        }
+
+        const visualDirection =
+          userSelectedStylePacks.size === 0 ? latestCompletedPlan?.visualDirection : undefined;
+        if (
+          visualDirection ||
+          mergedPlanSkills.inheritedStyleSlugs.length > 0 ||
+          specExcerpts.length > 0
+        ) {
+          inheritedStyleSpecPayload = {
+            ...(visualDirection ? { visualDirection } : {}),
+            ...(mergedPlanSkills.inheritedStyleSlugs.length > 0
+              ? { styleSkills: mergedPlanSkills.inheritedStyleSlugs }
+              : {}),
+            ...(specExcerpts.length > 0 ? { specExcerpts } : {}),
+          };
+        }
+      }
+    }
+
     const { explicitSkills, catalogSkills } = resolveSkillsForGeneration(
       db,
       frontendStack,
       backendStack,
-      skillSlugs,
+      effectiveSkillSlugs,
       ownerId,
     );
+    const loadedStyleSkills = new Set<string>();
+    const readSkillResourcePaths = new Set<string>();
     for (const s of explicitSkills) {
       usedSkills.add(s.slug);
+      if (s.slug.startsWith('ui-style-')) {
+        loadedStyleSkills.add(s.slug);
+      }
     }
 
     // 长对话滚动摘要：超过 10 条历史消息或上下文估算超 75% 时自动执行增量压缩
@@ -928,10 +1047,18 @@ export async function executeGenerationStream(
       (baseVersion.frontendStack !== frontendStack || baseVersion.backendStack !== backendStack);
 
     const isPlanMode = activeMode === 'plan';
+    const isPureConversationalTurn =
+      isLikelyConversationalOnlyPrompt(request.prompt) &&
+      !attachmentsPayload &&
+      inspectAnchors.length === 0 &&
+      mentionedFiles.length === 0 &&
+      !approvedPlanText &&
+      !request.errorContext;
     const shouldRunThinkerBrief =
       activeMode === 'agent' &&
       effectiveEnableDualAgent &&
       !approvedPlanText &&
+      !isPureConversationalTurn &&
       !isContinuation &&
       !parentRunId &&
       initialContinuationDepth === 0 &&
@@ -1636,13 +1763,17 @@ export async function executeGenerationStream(
         stripImages: shouldStripMainLoopImages,
       },
     );
-    const agentMessages: LLMAgentMessage[] = injectArchitectBriefIntoAgentMessages(
+    const messagesWithArchitectBrief: LLMAgentMessage[] = injectArchitectBriefIntoAgentMessages(
       messagesWithVision,
       architectBrief,
       {
         providerName: thinkingTarget.summary.providerName,
         model: thinkingTarget.model,
       },
+    );
+    const agentMessages: LLMAgentMessage[] = injectInheritedStyleSpecIntoAgentMessages(
+      messagesWithArchitectBrief,
+      isPlanMode ? null : inheritedStyleSpecPayload,
     );
 
     let shouldFallbackToFast = false;
@@ -1660,6 +1791,33 @@ export async function executeGenerationStream(
     const previousSessionPlan: AgentPlanSummary | null = isPlanMode
       ? findLatestSessionPlan(historyRows.filter((m) => m.id !== assistantMessage.id))
       : null;
+    const enrichPlanWithStyleContext = (rawPlan: AgentPlanSummary): AgentPlanSummary => {
+      const mergedStyleSkills = Array.from(
+        new Set([
+          ...(rawPlan.styleSkills ?? []),
+          ...Array.from(loadedStyleSkills),
+          ...(rawPlan.styleSkills?.length || loadedStyleSkills.size > 0
+            ? []
+            : (previousSessionPlan?.styleSkills ?? [])),
+        ]),
+      ).slice(0, 6);
+      const mergedStyleSpecPaths = Array.from(
+        new Set([
+          ...(rawPlan.styleSpecPaths ?? []),
+          ...Array.from(readSkillResourcePaths),
+          ...(rawPlan.styleSpecPaths?.length || readSkillResourcePaths.size > 0
+            ? []
+            : (previousSessionPlan?.styleSpecPaths ?? [])),
+        ]),
+      ).slice(0, 6);
+      const visualDirection = rawPlan.visualDirection || previousSessionPlan?.visualDirection;
+      return {
+        ...rawPlan,
+        ...(visualDirection ? { visualDirection } : {}),
+        ...(mergedStyleSkills.length > 0 ? { styleSkills: mergedStyleSkills } : {}),
+        ...(mergedStyleSpecPaths.length > 0 ? { styleSpecPaths: mergedStyleSpecPaths } : {}),
+      };
+    };
     let planToolCallingUnsupported = false;
     let planLastStepStoppedWithoutTools = false;
     if (isPlanMode && previousSessionPlan) {
@@ -1784,6 +1942,7 @@ export async function executeGenerationStream(
             frontendStack,
             backendStack,
             entryFile: lastVerifyEntryFile,
+            qualityMode: 'warn_only',
           });
           hasRunVerifySinceLastEdit = true;
           consecutiveVerifyFailures = verifyRes.ok ? 0 : consecutiveVerifyFailures + 1;
@@ -2343,6 +2502,7 @@ export async function executeGenerationStream(
               frontendStack,
               backendStack,
               entryFile: lastVerifyEntryFile,
+              qualityMode: 'warn_only',
             });
             hasRunVerifySinceLastEdit = true;
             progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
@@ -2407,6 +2567,7 @@ export async function executeGenerationStream(
             frontendStack,
             backendStack,
             entryFile: lastVerifyEntryFile,
+            qualityMode: 'warn_only',
           });
           hasRunVerifySinceLastEdit = true;
           consecutiveVerifyFailures = verifyRes.ok ? 0 : consecutiveVerifyFailures + 1;
@@ -2551,6 +2712,7 @@ export async function executeGenerationStream(
                 ownerId,
                 allowUserSkillScripts,
                 availableSkillSlugs: catalogSlugs,
+                loadedStyleSkills,
                 attachments: attachmentTextFiles,
                 imageAttachments: sessionImageAssets,
                 signal: abortController.signal,
@@ -2563,7 +2725,16 @@ export async function executeGenerationStream(
           if (!abortController.signal.aborted) {
             for (const { call, idx, toolSource, argsPreview, toolRes } of readonlyResults) {
               if (toolRes.loadedSkillSlug) {
+                if (!usedSkills.has(toolRes.loadedSkillSlug)) {
+                  stepLoadedNewSkill = true;
+                }
                 usedSkills.add(toolRes.loadedSkillSlug);
+                if (toolRes.loadedSkillSlug.startsWith('ui-style-')) {
+                  loadedStyleSkills.add(toolRes.loadedSkillSlug);
+                }
+              }
+              if (toolRes.loadedSkillResourcePath) {
+                readSkillResourcePaths.add(toolRes.loadedSkillResourcePath);
               }
               await emit({
                 event: 'tool_result',
@@ -2840,6 +3011,7 @@ export async function executeGenerationStream(
                   ownerId,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
+                  loadedStyleSkills,
                   attachments: attachmentTextFiles,
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
@@ -2855,7 +3027,16 @@ export async function executeGenerationStream(
 
             for (const { call, toolSource, argsPreview, toolRes } of batchResults) {
               if (toolRes.loadedSkillSlug) {
+                if (!usedSkills.has(toolRes.loadedSkillSlug)) {
+                  stepLoadedNewSkill = true;
+                }
                 usedSkills.add(toolRes.loadedSkillSlug);
+                if (toolRes.loadedSkillSlug.startsWith('ui-style-')) {
+                  loadedStyleSkills.add(toolRes.loadedSkillSlug);
+                }
+              }
+              if (toolRes.loadedSkillResourcePath) {
+                readSkillResourcePaths.add(toolRes.loadedSkillResourcePath);
               }
 
               await emit({
@@ -3178,6 +3359,7 @@ export async function executeGenerationStream(
                   ownerId,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
+                  loadedStyleSkills,
                   attachments: attachmentTextFiles,
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
@@ -3196,6 +3378,12 @@ export async function executeGenerationStream(
                 stepLoadedNewSkill = true;
               }
               usedSkills.add(toolRes.loadedSkillSlug);
+              if (toolRes.loadedSkillSlug.startsWith('ui-style-')) {
+                loadedStyleSkills.add(toolRes.loadedSkillSlug);
+              }
+            }
+            if (toolRes.loadedSkillResourcePath) {
+              readSkillResourcePaths.add(toolRes.loadedSkillResourcePath);
             }
 
             if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
@@ -3210,12 +3398,13 @@ export async function executeGenerationStream(
             }
 
             if (toolRes.submittedPlan) {
-              submittedPlan = toolRes.submittedPlan;
+              const enrichedPlan = enrichPlanWithStyleContext(toolRes.submittedPlan);
+              submittedPlan = enrichedPlan;
               await emit({
                 event: 'plan_ready',
                 data: {
                   runId,
-                  plan: toolRes.submittedPlan,
+                  plan: enrichedPlan,
                 },
               });
             }
@@ -3826,6 +4015,7 @@ export async function executeGenerationStream(
             ownerId,
             allowUserSkillScripts,
             availableSkillSlugs: catalogSlugs,
+            loadedStyleSkills,
             attachments: attachmentTextFiles,
             imageAttachments: sessionImageAssets,
             signal: abortController.signal,
@@ -3842,10 +4032,11 @@ export async function executeGenerationStream(
           };
         }
         if (toolRes.submittedPlan) {
-          submittedPlan = toolRes.submittedPlan;
+          const enrichedPlan = enrichPlanWithStyleContext(toolRes.submittedPlan);
+          submittedPlan = enrichedPlan;
           await emit({
             event: 'plan_ready',
-            data: { runId, plan: toolRes.submittedPlan },
+            data: { runId, plan: enrichedPlan },
           });
         }
         await emit({
@@ -4017,6 +4208,10 @@ export async function executeGenerationStream(
           workspaceSeedFiles,
           defaultEntry,
           previousSessionPlan,
+          {
+            styleSkills: Array.from(loadedStyleSkills),
+            styleSpecPaths: Array.from(readSkillResourcePaths),
+          },
         );
       if (!submittedPlan) {
         await emit({
@@ -4124,6 +4319,7 @@ export async function executeGenerationStream(
         frontendStack,
         backendStack,
         entryFile: lastVerifyEntryFile,
+        qualityMode: 'warn_only',
       });
       hasRunVerifySinceLastEdit = true;
       progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);

@@ -12,6 +12,7 @@ import {
   ListChecks,
   Loader2,
   MessageSquarePlus,
+  Palette,
   Play,
   RotateCcw,
   Square,
@@ -24,11 +25,17 @@ import type {
   AgentStopReason,
   GenerationStep,
   Message,
+  SkillItem,
   Version,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { computeLineStats, type FileDiffSummary } from '../../lib/fileDiff';
 import { MarkdownText } from '../../lib/markdown';
+import {
+  getStyleSkillLabel,
+  getStyleSkillVisualMeta,
+  isStyleSkillSlug,
+} from '../../lib/styleSkills';
 import { formatClockTime } from '../../lib/time';
 import {
   useStreamStore,
@@ -74,12 +81,28 @@ function parseCompactedSystemMessage(content: string): { headline: string; body:
 
 interface ExecutionPlanCardProps {
   plan: AgentPlanSummary;
+  carriedStyleSlug?: string | null;
+  carriedStyleSkill?: SkillItem;
   disabled: boolean;
   onExecute: () => void;
   onAdjust: () => void;
 }
 
-function ExecutionPlanCard({ plan, disabled, onExecute, onAdjust }: ExecutionPlanCardProps) {
+function ExecutionPlanCard({
+  plan,
+  carriedStyleSlug,
+  carriedStyleSkill,
+  disabled,
+  onExecute,
+  onAdjust,
+}: ExecutionPlanCardProps) {
+  const carriedStyleMeta = carriedStyleSlug
+    ? getStyleSkillVisualMeta(carriedStyleSkill ?? carriedStyleSlug)
+    : null;
+  const carriedStyleLabel = carriedStyleSlug
+    ? getStyleSkillLabel(carriedStyleSlug, carriedStyleSkill)
+    : null;
+
   return (
     <div className="mt-2.5 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)]">
       {/* 卡片头部 */}
@@ -104,6 +127,36 @@ function ExecutionPlanCard({ plan, disabled, onExecute, onAdjust }: ExecutionPla
       <div className="space-y-3 p-3 text-[12px]">
         {plan.goal && (
           <p className="leading-relaxed text-[var(--text-secondary)]">{plan.goal}</p>
+        )}
+
+        {(plan.visualDirection || carriedStyleLabel) && (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-2.5 py-2 text-[11.5px]">
+            {carriedStyleLabel && carriedStyleMeta && (
+              <span
+                title={`点击「按计划开始构建」将自动沿用视觉风格 /${carriedStyleSlug}`}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/50 px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+              >
+                <span className="inline-flex items-center -space-x-1" aria-hidden="true">
+                  {carriedStyleMeta.swatches.map((hex, idx) => (
+                    <span
+                      key={`${hex}-${idx}`}
+                      style={{ backgroundColor: hex }}
+                      className="h-2.5 w-2.5 rounded-full border border-black/15 ring-1 ring-[var(--bg-surface)]"
+                    />
+                  ))}
+                </span>
+                <span>风格 · {carriedStyleLabel}</span>
+              </span>
+            )}
+            {plan.visualDirection && (
+              <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-[var(--text-secondary)]">
+                {!carriedStyleLabel && (
+                  <Palette className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
+                )}
+                <span className="break-words leading-snug">{plan.visualDirection}</span>
+              </span>
+            )}
+          </div>
         )}
 
         {plan.files.length > 0 && (
@@ -695,6 +748,19 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     () => storedPlan ?? extractPlanFromMessageContent(effectiveContent),
     [storedPlan, effectiveContent],
   );
+  const planCarriedStyleSlug = useMemo(() => {
+    const fromPlan = planSummary?.styleSkills?.find(isStyleSkillSlug);
+    if (fromPlan) return fromPlan;
+    const activeList = isCurrentStreaming ? liveActiveSkills : (savedRun?.activeSkills ?? []);
+    return activeList.find(isStyleSkillSlug) ?? null;
+  }, [planSummary, isCurrentStreaming, liveActiveSkills, savedRun?.activeSkills]);
+  const planCarriedStyleSkill = useMemo(
+    () =>
+      planCarriedStyleSlug
+        ? skillsCatalog.find((s) => s.slug === planCarriedStyleSlug)
+        : undefined,
+    [planCarriedStyleSlug, skillsCatalog],
+  );
   const displayContent = useMemo(
     () => stripPlanCommentFromContent(effectiveContent),
     [effectiveContent],
@@ -1209,8 +1275,15 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         {planSummary && (
           <ExecutionPlanCard
             plan={planSummary}
+            carriedStyleSlug={planCarriedStyleSlug}
+            carriedStyleSkill={planCarriedStyleSkill}
             disabled={isGenerating}
-            onExecute={() => void executeApprovedPlan(planSummary)}
+            onExecute={() =>
+              void executeApprovedPlan(planSummary, {
+                sourceMessageId: message.id,
+                sourceActiveSkills: savedRun?.activeSkills,
+              })
+            }
             onAdjust={() => requestFocusComposer()}
           />
         )}

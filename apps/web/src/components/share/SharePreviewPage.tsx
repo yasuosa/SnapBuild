@@ -912,7 +912,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
           {srcdoc ? (
             <div
               className={cn(
-                'relative overflow-hidden bg-white transition-all duration-200',
+                'relative overflow-hidden bg-white dark:bg-[#09090b] transition-all duration-200',
                 viewport === 'desktop' && 'h-full w-full',
                 viewport === 'tablet' &&
                   'h-full w-full sm:max-h-[1024px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
@@ -926,7 +926,7 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
                 title={share?.title || 'SnapBuild 公开作品预览'}
                 sandbox="allow-scripts allow-forms allow-modals"
                 srcDoc={srcdoc}
-                className="h-full w-full border-0 bg-white"
+                className="h-full w-full border-0 bg-transparent"
               />
             </div>
           ) : !sandboxError ? (

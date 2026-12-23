@@ -8,7 +8,18 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const sandboxDir = path.join(rootDir, 'apps', 'web', 'public', 'sandbox');
 
-const requiredFiles = ['vendor.js', 'esbuild.wasm', 'tailwindcss-browser.js'];
+const requiredFiles = [
+  'vendor.js',
+  'esbuild.wasm',
+  'tailwindcss-browser.js',
+  'fonts/plus-jakarta-sans.woff2',
+  'fonts/space-grotesk.woff2',
+  'fonts/instrument-serif.woff2',
+  'fonts/instrument-serif-italic.woff2',
+  'fonts/playfair-display.woff2',
+  'fonts/playfair-display-italic.woff2',
+  'fonts/jetbrains-mono.woff2',
+];
 const missing = requiredFiles.some((file) => !fs.existsSync(path.join(sandboxDir, file)));
 
 if (missing) {

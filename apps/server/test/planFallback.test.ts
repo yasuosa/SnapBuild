@@ -6,6 +6,7 @@ import {
   buildPlanSubmitRecoveryNudge,
   buildPreviousPlanContextMessage,
   findLatestSessionPlan,
+  mergeInheritedPlanSkills,
   serializePlanComment,
 } from '../src/services/generation/promptHelpers.ts';
 
@@ -96,4 +97,52 @@ test('recovery nudge and previous plan context mention submit_plan and latest re
   assert.match(ctx, /src\/components\/Gallery\.tsx/);
   assert.match(ctx, /不要重复加载/);
   assert.match(ctx, /submit_plan/);
+});
+
+test('plan serialization, recovery, and fallback preserve visualDirection, styleSkills, and styleSpecPaths', () => {
+  const styledPlan: AgentPlanSummary = {
+    ...previousPlan,
+    visualDirection: '暖米色纸感底色 + 焦糖橙强调 + Playfair Display 衬线标题',
+    styleSkills: ['ui-style-editorial'],
+    styleSpecPaths: ['ui-style-editorial/references/warm-magazine.md'],
+  };
+  const roundTripped = findLatestSessionPlan([
+    { role: 'assistant', status: 'completed', content: `方案如下\n\n${serializePlanComment(styledPlan)}` },
+  ]);
+  assert.equal(roundTripped?.visualDirection, styledPlan.visualDirection);
+  assert.deepEqual(roundTripped?.styleSkills, ['ui-style-editorial']);
+  assert.deepEqual(roundTripped?.styleSpecPaths, ['ui-style-editorial/references/warm-magazine.md']);
+
+  const ctx = buildPreviousPlanContextMessage(styledPlan);
+  assert.match(ctx, /视觉方向：暖米色纸感底色/);
+  assert.match(ctx, /ui-style-editorial\/references\/warm-magazine\.md/);
+
+  const fallback = buildFallbackPlanFromText('加个联系表单', '', [], 'src/App.tsx', styledPlan, {
+    styleSpecPaths: ['ui-style-editorial/references/warm-magazine.md'],
+  });
+  assert.equal(fallback.visualDirection, styledPlan.visualDirection);
+  assert.deepEqual(fallback.styleSkills, ['ui-style-editorial']);
+  assert.deepEqual(fallback.styleSpecPaths, ['ui-style-editorial/references/warm-magazine.md']);
+});
+
+test('mergeInheritedPlanSkills inherits Plan ui-style-* without mixing conflicting style packs', () => {
+  // 1. User passed no skills -> inherits Plan's ui-style-* and companion skill
+  const inherited = mergeInheritedPlanSkills({
+    requestedSlugs: [],
+    planStyleSkills: ['ui-style-editorial'],
+    planRunActiveSkills: ['ui-style-editorial', 'a11y-responsive-polish'],
+    maxTotal: 3,
+  });
+  assert.deepEqual(inherited.mergedSlugs, ['ui-style-editorial', 'a11y-responsive-polish']);
+  assert.deepEqual(inherited.inheritedStyleSlugs, ['ui-style-editorial']);
+
+  // 2. User explicitly picked a DIFFERENT ui-style-* -> user choice wins, zero mixing
+  const overridden = mergeInheritedPlanSkills({
+    requestedSlugs: ['ui-style-cyber'],
+    planStyleSkills: ['ui-style-editorial'],
+    planRunActiveSkills: ['ui-style-editorial', 'dashboard-recharts'],
+    maxTotal: 3,
+  });
+  assert.deepEqual(overridden.mergedSlugs, ['ui-style-cyber', 'dashboard-recharts']);
+  assert.deepEqual(overridden.inheritedStyleSlugs, []);
 });

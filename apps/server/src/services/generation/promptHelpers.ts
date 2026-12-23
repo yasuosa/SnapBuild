@@ -26,6 +26,10 @@ import type {
   LLMToolDefinition,
 } from '../../llm/plugin.js';
 import { ProviderRequestError } from '../../llm/providers/streamHelpers.js';
+import {
+  DYNAMIC_EXPLICIT_SKILLS_HEADING,
+  PROMPT_CACHE_BOUNDARY_MARKER,
+} from '../../llm/prompts.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
 
 export const MAX_TOOL_CALLS_PER_STEP = 8;
@@ -41,6 +45,28 @@ export const ARCHITECT_BRIEF_MAX_CHARS = 3500;
 export const VISION_BRIDGE_MAX_CHARS = 4000;
 export const STUCK_CONSULT_MAX_CHARS = 2400;
 export const STUCK_CONSULT_MAX_PER_RUN = 1;
+export const INHERITED_STYLE_SPEC_MAX_CHARS = 6000;
+
+const BUILD_OR_EDIT_INTENT_RE =
+  /(?:做|建|写|生成|开发|设计|创建|修改|改|加|删|修复|重构|优化|实现|页面|网站|应用|系统|看板|组件|按钮|接口|代码|官网|游戏|商城|表单|登录|卡片|图表|配色|风格|样式|build|create|make|fix|add|edit|page|app|site|ui|dashboard|react|vue|html|css|https?:\/\/)/i;
+
+const CONVERSATIONAL_ONLY_PROMPT_RE =
+  /^(?:你好[呀啊吗嘛哦~～]?|您好[呀啊]?|嗨+|哈喽|喂+|在吗|在不在|早安|早上好|下午好|晚上好|谢谢|多谢|感谢|拜拜|再见|hello|hi|hey|yo|ping|test|测试一下|测试|(?:这|这个|你|它|这里|平台|工具|网站|snapbuild)?(?:是)?(?:免费|收费|要钱|付费)(?:的)?(?:吗|么)?|(?:怎么|如何)(?:收费|付费|计费|用|使用)(?:呢|呀|吗)?|(?:你是谁|你叫什么|你能做什么|你可以做什么|有什么功能|介绍一下你自己|帮我介绍一下)(?:呀|呢|吗)?)[!！?？。.，,、~～\s]*$/i;
+
+/**
+ * 窄口径识别纯寒暄/平台能力或收费咨询（无代码构建/修改诉求），
+ * 用于跳过思考简报与 Fast 强制代码重试，避免对“你好 / 免费?”擅自生成整套应用。
+ */
+export function isLikelyConversationalOnlyPrompt(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed || trimmed.length > 32) {
+    return false;
+  }
+  if (BUILD_OR_EDIT_INTENT_RE.test(trimmed)) {
+    return false;
+  }
+  return CONVERSATIONAL_ONLY_PROMPT_RE.test(trimmed);
+}
 
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
 export const READ_ONLY_TOOLS = new Set([
@@ -237,12 +263,37 @@ export function extractPlanFromMessageContent(content: string): AgentPlanSummary
   try {
     const parsed = JSON.parse(lastRaw) as Partial<AgentPlanSummary>;
     if (parsed && typeof parsed.title === 'string' && typeof parsed.goal === 'string') {
+      const visualDirection =
+        typeof parsed.visualDirection === 'string' && parsed.visualDirection.trim()
+          ? parsed.visualDirection.trim().slice(0, 400)
+          : undefined;
+      const styleSkills = Array.isArray(parsed.styleSkills)
+        ? Array.from(
+            new Set(
+              parsed.styleSkills
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .map((s) => s.trim().toLowerCase().slice(0, 64)),
+            ),
+          ).slice(0, 6)
+        : [];
+      const styleSpecPaths = Array.isArray(parsed.styleSpecPaths)
+        ? Array.from(
+            new Set(
+              parsed.styleSpecPaths
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .map((s) => s.trim().slice(0, 180)),
+            ),
+          ).slice(0, 6)
+        : [];
       return {
         title: parsed.title,
         goal: parsed.goal,
         files: Array.isArray(parsed.files) ? parsed.files : [],
         steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         ...(Array.isArray(parsed.risks) && parsed.risks.length > 0 ? { risks: parsed.risks } : {}),
+        ...(visualDirection ? { visualDirection } : {}),
+        ...(styleSkills.length > 0 ? { styleSkills } : {}),
+        ...(styleSpecPaths.length > 0 ? { styleSpecPaths } : {}),
       };
     }
   } catch {
@@ -275,11 +326,22 @@ export function formatPreviousPlanForPrompt(plan: AgentPlanSummary): string {
   const lines: string[] = [
     `标题：${plan.title}`,
     `目标：${plan.goal.slice(0, 600)}`,
+  ];
+  if (plan.visualDirection && plan.visualDirection.trim()) {
+    lines.push(`视觉方向：${plan.visualDirection.trim().slice(0, 360)}`);
+  }
+  if (plan.styleSkills && plan.styleSkills.length > 0) {
+    lines.push(`选定风格技能：${plan.styleSkills.join(', ')}`);
+  }
+  if (plan.styleSpecPaths && plan.styleSpecPaths.length > 0) {
+    lines.push(`已参考风格规范：${plan.styleSpecPaths.join(', ')}`);
+  }
+  lines.push(
     '涉及文件：',
     ...plan.files.slice(0, 25).map((f) => `- [${f.action}] ${f.path}：${f.description}`),
     '实施步骤：',
     ...plan.steps.slice(0, 12).map((s, i) => `${i + 1}. ${s}`),
-  ];
+  );
   if (plan.risks && plan.risks.length > 0) {
     lines.push('风险提示：', ...plan.risks.slice(0, 6).map((r) => `- ${r}`));
   }
@@ -318,11 +380,22 @@ export function buildFallbackPlanFromText(
   baseFiles: Array<{ path: string }>,
   defaultEntry: string,
   previousPlan?: AgentPlanSummary | null,
+  runtimeStyleMeta?: {
+    styleSkills?: string[];
+    styleSpecPaths?: string[];
+  },
 ): AgentPlanSummary {
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+
+  const mergedStyleSkills = Array.from(
+    new Set([...(previousPlan?.styleSkills ?? []), ...(runtimeStyleMeta?.styleSkills ?? [])]),
+  ).slice(0, 6);
+  const mergedStyleSpecPaths = Array.from(
+    new Set([...(previousPlan?.styleSpecPaths ?? []), ...(runtimeStyleMeta?.styleSpecPaths ?? [])]),
+  ).slice(0, 6);
 
   // 同一会话已有上一版计划：保留其标题、文件清单与步骤，仅标注本轮补充要求，避免退化成默认的单文件 3 步模板
   if (previousPlan && (previousPlan.files.length > 0 || previousPlan.steps.length > 0)) {
@@ -353,6 +426,9 @@ export function buildFallbackPlanFromText(
       ...(previousPlan.risks && previousPlan.risks.length > 0
         ? { risks: [...previousPlan.risks] }
         : {}),
+      ...(previousPlan.visualDirection ? { visualDirection: previousPlan.visualDirection } : {}),
+      ...(mergedStyleSkills.length > 0 ? { styleSkills: mergedStyleSkills } : {}),
+      ...(mergedStyleSpecPaths.length > 0 ? { styleSpecPaths: mergedStyleSpecPaths } : {}),
     };
   }
 
@@ -387,6 +463,8 @@ export function buildFallbackPlanFromText(
       bulletSteps.length > 0
         ? bulletSteps
         : ['梳理页面结构与核心数据模型', '拆分并实现前端组件与交互状态', '执行服务端编译预检并交付预览'],
+    ...(mergedStyleSkills.length > 0 ? { styleSkills: mergedStyleSkills } : {}),
+    ...(mergedStyleSpecPaths.length > 0 ? { styleSpecPaths: mergedStyleSpecPaths } : {}),
   };
 }
 
@@ -548,11 +626,12 @@ export function addTokenUsage(target: TokenUsage, incoming: TokenUsage | null): 
   return updated;
 }
 
-const DYNAMIC_EXPLICIT_SKILLS_NEEDLE = '\n\n## 已显式挂载的领域技能（本轮必须遵守）';
+const CACHE_BOUNDARY_NEEDLE = `\n\n${PROMPT_CACHE_BOUNDARY_MARKER}`;
+const DYNAMIC_EXPLICIT_SKILLS_NEEDLE = `\n\n${DYNAMIC_EXPLICIT_SKILLS_HEADING}`;
 
 /**
  * 为启用了 ask_user_question 的规划/构建轮次注入简明克制的反问规范，
- * 并插在动态显式技能段落之前以保留 Prompt Cache 静态前缀稳定性。
+ * 并插在缓存边界与动态显式技能段落之前以保留 Prompt Cache 静态前缀稳定性。
  */
 export function appendAskUserQuestionGuidance(
   systemPrompt: string,
@@ -570,6 +649,10 @@ export function appendAskUserQuestionGuidance(
     modeRule,
   ].join('\n');
 
+  const boundaryIdx = systemPrompt.indexOf(CACHE_BOUNDARY_NEEDLE);
+  if (boundaryIdx > 0) {
+    return `${systemPrompt.slice(0, boundaryIdx)}\n\n${section}${systemPrompt.slice(boundaryIdx)}`;
+  }
   const dynamicIdx = systemPrompt.indexOf(DYNAMIC_EXPLICIT_SKILLS_NEEDLE);
   if (dynamicIdx > 0) {
     return `${systemPrompt.slice(0, dynamicIdx)}\n\n${section}${systemPrompt.slice(dynamicIdx)}`;
@@ -760,8 +843,8 @@ export function buildThinkerBriefRequest(params: {
     '3. 请按以下 4 个小节精炼输出：',
     '   - **一、核心产品目标与主流程**：界定需求范围、关键用户路径与交互亮点。',
     '   - **二、文件拆分与模块契约**：列出需新增/修改/删除的文件路径、核心组件/数据接口与职责边界。',
-    '   - **三、状态管理与交互细节**：明确核心数据结构、筛选/表单/边界状态处理及逼真中文初始数据要点。',
-    '   - **四、视觉层次与编译避坑**：指出配色排版重点、图片素材路径（若有 `/__snap_asset__/...`）以及需要提前规避的依赖白名单或类型隐患。',
+    '   - **三、状态管理与交互细节**：明确核心数据结构、筛选/表单/边界状态处理及接地气中文初始数据要点（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓）。',
+    '   - **四、视觉美学方向、媒体策略与编译避坑**：明确贴合品类的主/次/强调色板（消费类应用拒绝默认冷灰 1px 线框）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`）、表面阶梯层次、图片或定制多层 SVG 插画方案（严禁 Emoji 充当大图/头像，若有 `/__snap_asset__/...` 须直接使用）、全栈沙箱 `IS_OFFLINE_SANDBOX` 免 CSP 报错守卫，以及需要规避的依赖白名单或类型隐患。',
   ].join('\n');
 
   const sections: string[] = [];
@@ -953,6 +1036,136 @@ export function injectArchitectBriefIntoAgentMessages(
     }
   }
   return out;
+}
+
+/**
+ * 将规划阶段已选定的视觉方向与参考风格规范（references/*.md 摘录）注入执行阶段首条用户消息中，
+ * 确保 Plan -> Agent 无缝继承视觉体系，同时保持系统提示词静态前缀 100% 不变以保护 Prompt Cache。
+ */
+export function injectInheritedStyleSpecIntoAgentMessages(
+  messages: LLMAgentMessage[],
+  payload: {
+    visualDirection?: string;
+    styleSkills?: string[];
+    specExcerpts?: Array<{ refPath: string; content: string }>;
+  } | null,
+): LLMAgentMessage[] {
+  if (!payload || messages.length === 0) {
+    return messages;
+  }
+
+  const lines: string[] = [];
+  if (payload.visualDirection && payload.visualDirection.trim()) {
+    lines.push(`- 既定视觉方向：${payload.visualDirection.trim()}`);
+  }
+  if (payload.styleSkills && payload.styleSkills.length > 0) {
+    lines.push(`- 已继承风格技能：${payload.styleSkills.map((s) => `\`${s}\``).join('、')}`);
+  }
+
+  const excerpts = payload.specExcerpts ?? [];
+  let remaining = INHERITED_STYLE_SPEC_MAX_CHARS;
+  for (const item of excerpts) {
+    if (remaining <= 160) break;
+    const header = `\n--- INHERITED STYLE SPEC: ${item.refPath} ---\n`;
+    const budget = Math.max(0, remaining - header.length - 32);
+    const trimmed = item.content.trim();
+    if (!trimmed || budget <= 80) continue;
+    const body =
+      trimmed.length > budget ? `${trimmed.slice(0, budget).trimEnd()}\n...(已截断)` : trimmed;
+    lines.push(`${header}${body}`);
+    remaining -= header.length + body.length;
+  }
+
+  if (lines.length === 0) {
+    return messages;
+  }
+
+  const block = [
+    '【已继承的规划阶段视觉与风格规范（请严格遵循，勿切换成其他风格或退回普通线框）】',
+    ...lines,
+  ].join('\n');
+
+  const out = [...messages];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const msg = out[i];
+    if (msg.role === 'user') {
+      const marker = '【本轮用户需求】';
+      const idx = msg.content.lastIndexOf(marker);
+      const nextContent =
+        idx !== -1
+          ? `${msg.content.slice(0, idx)}${block}\n\n${msg.content.slice(idx)}`
+          : `${msg.content}\n\n${block}`;
+      out[i] = { ...msg, content: nextContent };
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * 合并本轮用户显式选择的技能与最近一次规划（Plan）阶段选定的风格技能：
+ * - 用户显式选中的 `ui-style-*` 永远优先，绝不与规划阶段的另一套 `ui-style-*` 混搭；
+ * - 若用户未显式指定风格包，自动继承规划阶段选定的 `ui-style-*` 风格包（最多 1 个）。
+ */
+export function mergeInheritedPlanSkills(params: {
+  requestedSlugs: string[];
+  planStyleSkills?: string[];
+  planRunActiveSkills?: string[];
+  maxTotal?: number;
+}): {
+  mergedSlugs: string[];
+  inheritedStyleSlugs: string[];
+} {
+  const maxTotal = Math.max(1, params.maxTotal ?? 3);
+  const normalize = (list?: string[]) =>
+    Array.from(
+      new Set(
+        (list ?? [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+
+  const requested = normalize(params.requestedSlugs);
+  const userHasExplicitStyle = requested.some((s) => s.startsWith('ui-style-'));
+  const merged: string[] = [...requested];
+  const seen = new Set(merged);
+  const inheritedStyleSlugs: string[] = [];
+
+  // 优先取计划卡显式声明的 styleSkills，再回退到 Plan Run 实际加载的 activeSkills
+  const planCandidates = normalize([
+    ...(params.planStyleSkills ?? []),
+    ...(params.planRunActiveSkills ?? []),
+  ]);
+
+  if (!userHasExplicitStyle) {
+    const chosenStyle = planCandidates.find((s) => s.startsWith('ui-style-'));
+    if (chosenStyle && !seen.has(chosenStyle)) {
+      if (merged.length < maxTotal) {
+        merged.push(chosenStyle);
+        seen.add(chosenStyle);
+        inheritedStyleSlugs.push(chosenStyle);
+      } else if (merged.length > 0) {
+        // 即使已有 3 个非风格技能，也保留计划阶段确定的 ui-style-* 风格连续性
+        merged[merged.length - 1] = chosenStyle;
+        seen.add(chosenStyle);
+        inheritedStyleSlugs.push(chosenStyle);
+      }
+    }
+  }
+
+  for (const slug of planCandidates) {
+    if (merged.length >= maxTotal) break;
+    if (seen.has(slug)) continue;
+    if (slug.startsWith('ui-style-')) continue;
+    merged.push(slug);
+    seen.add(slug);
+  }
+
+  return {
+    mergedSlugs: merged.slice(0, maxTotal),
+    inheritedStyleSlugs,
+  };
 }
 
 /**

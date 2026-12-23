@@ -27,7 +27,12 @@ import { buildLLMMessages, buildSystemPrompt } from '../../llm/prompts.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
 import { AppError } from '../../utils/httpError.js';
 import { ProtocolStreamParser } from '../protocolParser.js';
-import { addTokenUsage, buildAutoSessionTitle, resolveEntryFile } from './promptHelpers.js';
+import {
+  addTokenUsage,
+  buildAutoSessionTitle,
+  isLikelyConversationalOnlyPrompt,
+  resolveEntryFile,
+} from './promptHelpers.js';
 
 export interface FastFallbackParams {
   db: DatabaseSync;
@@ -220,8 +225,20 @@ export async function executeFastFallbackPipeline(params: FastFallbackParams): P
   let parsed = firstParser.finish();
   await flushEventQueue();
 
-  // 自动纠偏兜底：若模型仅回复了口头修改说明却输出 0 个代码文件，无缝续追 1 次要求立刻按 XML 协议输出代码
-  if (parsed.fileOps.length === 0 && !abortController.signal.aborted) {
+  // 自动纠偏兜底：若模型仅回复了口头修改说明却输出 0 个代码文件，无缝续追 1 次要求立刻按 XML 协议输出代码；
+  // 纯寒暄/平台咨询且已有自然语言回复时放行，不强行要求写代码。
+  const isPureConversationalTurn =
+    isLikelyConversationalOnlyPrompt(request.prompt) &&
+    !attachmentsPayload &&
+    inspectAnchors.length === 0 &&
+    mentionedFiles.length === 0 &&
+    !approvedPlanText &&
+    !request.errorContext;
+  if (
+    parsed.fileOps.length === 0 &&
+    !abortController.signal.aborted &&
+    !(isPureConversationalTurn && parsed.explanationText.trim().length > 0)
+  ) {
     const firstExplanation = parsed.explanationText;
     const followUpMessages: LLMGenerateRequest['messages'] = [
       ...llmMessages,

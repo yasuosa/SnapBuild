@@ -16,7 +16,11 @@ import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
 import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
-import { compileSandboxHtml } from './sandboxCompiler';
+import {
+  compileSandboxHtml,
+  type SandboxBrokenImageInfo,
+  type SandboxVisualHealthReport,
+} from './sandboxCompiler';
 import { LiveGenerationStage } from './LiveGenerationStage';
 import { PreviewErrorOverlay } from './PreviewErrorOverlay';
 import { SandboxConsoleDrawer } from './SandboxConsoleDrawer';
@@ -87,6 +91,7 @@ export function SandboxPreviewStage() {
   const sandboxRestartKey = useWorkspaceStore((s) => s.sandboxRestartKey);
   const setPreviewStatus = useWorkspaceStore((s) => s.setPreviewStatus);
   const setPreviewError = useWorkspaceStore((s) => s.setPreviewError);
+  const setVisualHealth = useWorkspaceStore((s) => s.setVisualHealth);
   const restartSandbox = useWorkspaceStore((s) => s.restartSandbox);
   const fixPreviewError = useWorkspaceStore((s) => s.fixPreviewError);
   const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
@@ -296,6 +301,7 @@ export function SandboxPreviewStage() {
               | 'ready'
               | 'runtime_error'
               | 'console'
+              | 'visual_health'
               | 'inspect_select'
               | 'inspect_escape'
               | 'inspect_toggle_shortcut';
@@ -309,6 +315,77 @@ export function SandboxPreviewStage() {
 
       if (data.type === 'ready') {
         setPreviewStatus('ready');
+        return;
+      }
+
+      if (data.type === 'visual_health') {
+        const p = data.payload ?? {};
+        const rawBroken = Array.isArray(p.brokenImages) ? p.brokenImages : [];
+        const brokenImages: SandboxBrokenImageInfo[] = rawBroken
+          .map((item) => {
+            if (!item || typeof item !== 'object') return null;
+            const rec = item as Record<string, unknown>;
+            return {
+              src: typeof rec.src === 'string' ? rec.src.slice(0, 140) : '',
+              alt: typeof rec.alt === 'string' ? rec.alt.slice(0, 40) : '',
+            };
+          })
+          .filter((item): item is SandboxBrokenImageInfo => Boolean(item && item.src));
+        const loadedFontFamilies = Array.isArray(p.loadedFontFamilies)
+          ? p.loadedFontFamilies.filter((f): f is string => typeof f === 'string').slice(0, 10)
+          : [];
+        const cspViolations = Array.isArray(p.cspViolations)
+          ? p.cspViolations.filter((v): v is string => typeof v === 'string').slice(0, 5)
+          : [];
+
+        const report: SandboxVisualHealthReport = {
+          rootHeight: typeof p.rootHeight === 'number' ? p.rootHeight : 0,
+          isEmptyRoot: Boolean(p.isEmptyRoot),
+          horizontalOverflowPx:
+            typeof p.horizontalOverflowPx === 'number' ? p.horizontalOverflowPx : 0,
+          hasHorizontalOverflow: Boolean(p.hasHorizontalOverflow),
+          brokenImages,
+          loadedFontsCount: typeof p.loadedFontsCount === 'number' ? p.loadedFontsCount : 0,
+          loadedFontFamilies,
+          cspViolationCount: typeof p.cspViolationCount === 'number' ? p.cspViolationCount : 0,
+          cspViolations,
+          largeEmojiNodesCount:
+            typeof p.largeEmojiNodesCount === 'number' ? p.largeEmojiNodesCount : 0,
+          viewportWidth: typeof p.viewportWidth === 'number' ? p.viewportWidth : 0,
+          viewportHeight: typeof p.viewportHeight === 'number' ? p.viewportHeight : 0,
+          timestamp: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
+        };
+        setVisualHealth(report);
+
+        const issues: string[] = [];
+        if (report.isEmptyRoot) {
+          issues.push('页面根节点 #root 渲染高度为 0（疑似白屏）');
+        }
+        if (report.hasHorizontalOverflow) {
+          issues.push(`页面存在水平溢出 (+${report.horizontalOverflowPx}px)`);
+        }
+        if (report.brokenImages.length > 0) {
+          issues.push(
+            `${report.brokenImages.length} 张图片加载失败（${report.brokenImages[0].src}）`,
+          );
+        }
+        if (report.cspViolationCount > 0) {
+          issues.push(
+            `拦截 ${report.cspViolationCount} 次 CSP 外链请求（${report.cspViolations[0] || 'policy'}）`,
+          );
+        }
+        if (report.largeEmojiNodesCount > 0) {
+          issues.push(
+            `检测到 ${report.largeEmojiNodesCount} 处大号 Emoji（>=28px），建议替换为 Lucide 图标或精致 SVG`,
+          );
+        }
+        if (issues.length > 0) {
+          appendConsoleLog({
+            level: 'warn',
+            args: [`[视觉健康巡检] ${issues.join('；')}`],
+            timestamp: report.timestamp,
+          });
+        }
         return;
       }
 
@@ -475,6 +552,7 @@ export function SandboxPreviewStage() {
     setInspectMode,
     setPreviewError,
     setPreviewStatus,
+    setVisualHealth,
     viewingVersionId,
   ]);
 
@@ -483,6 +561,7 @@ export function SandboxPreviewStage() {
     if (!currentSession || !viewingVersionId) {
       setSrcdoc('');
       setPreviewStatus('idle');
+      setVisualHealth(null);
       renderStartedAtRef.current = null;
       return;
     }
@@ -517,6 +596,7 @@ export function SandboxPreviewStage() {
       activeTokenRef.current = nextToken;
       renderStartedAtRef.current = null;
       clearConsoleLogs();
+      setVisualHealth(null);
       setPreviewStatus('compiling');
       setPreviewError(null);
 
@@ -528,6 +608,7 @@ export function SandboxPreviewStage() {
         renderToken: nextToken,
         theme,
         enableInspect: true,
+        enableTelemetry: true,
       })
         .then((result) => {
           if (cancelled) return;
@@ -578,6 +659,7 @@ export function SandboxPreviewStage() {
     sandboxRestartKey,
     setPreviewError,
     setPreviewStatus,
+    setVisualHealth,
     theme,
     unsavedFileCount,
     viewingFiles,
@@ -766,7 +848,7 @@ export function SandboxPreviewStage() {
             ) : (
               <div
                 className={cn(
-                  'relative overflow-hidden bg-white transition-all duration-200',
+                  'relative overflow-hidden bg-white dark:bg-[#09090b] transition-all duration-200',
                   viewport === 'desktop' && 'h-full w-full',
                   viewport === 'tablet' &&
                     'h-full w-full sm:max-h-[1024px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
@@ -780,7 +862,7 @@ export function SandboxPreviewStage() {
                   title="SnapBuild 隔离沙箱预览"
                   sandbox="allow-scripts allow-forms allow-modals"
                   srcDoc={srcdoc}
-                  className="h-full w-full border-0 bg-white"
+                  className="h-full w-full border-0 bg-transparent"
                 />
               </div>
             )}

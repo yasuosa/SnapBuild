@@ -49,6 +49,8 @@ import {
   type SkippedAttachmentItem,
 } from '../lib/attachmentFiles';
 import type { FileDiffSummary } from '../lib/fileDiff';
+import { isStyleSkillSlug } from '../lib/styleSkills';
+import type { SandboxVisualHealthReport } from '../components/preview/sandboxCompiler';
 import { createRunStreamProcessor, type RunStreamMeta } from './runStreamProcessor';
 import { isAuthBlockingError, savePendingAction, useAuthStore } from './useAuthStore';
 import {
@@ -557,6 +559,7 @@ export interface SendPromptOptions {
   mentionedFiles?: string[];
   approvedPlanText?: string;
   modeOverride?: AgentMode;
+  skillSlugsOverride?: string[];
   routingOverride?: SessionModelRoutingOverride;
   confirmOverwriteDrafts?: boolean;
   errorContext?: {
@@ -657,6 +660,7 @@ export interface WorkspaceState {
   // 沙箱预览状态
   previewStatus: PreviewStatus;
   previewError: PreviewErrorState | null;
+  visualHealth: SandboxVisualHealthReport | null;
   sandboxRestartKey: number;
 
   // M4.2: 视觉点选、沙箱控制台与首渲自愈
@@ -725,6 +729,7 @@ export interface WorkspaceState {
   setAgentMode: (mode: AgentMode) => void;
   setSkillsModalOpen: (open: boolean) => void;
   toggleSkillSlug: (slug: string) => void;
+  selectStyleSkill: (slug: string | null) => void;
   addSkillSlug: (slug: string) => boolean;
   removeSkillSlug: (slug: string) => void;
   setSelectedSkillSlugs: (slugs: string[]) => void;
@@ -763,6 +768,7 @@ export interface WorkspaceState {
   setSelectedFilePath: (path: string | null) => void;
   setPreviewStatus: (status: PreviewStatus) => void;
   setPreviewError: (error: PreviewErrorState | null) => void;
+  setVisualHealth: (report: SandboxVisualHealthReport | null) => void;
   restartSandbox: () => void;
   openRestoreModal: (versionId: string) => void;
   closeRestoreModal: () => void;
@@ -778,6 +784,7 @@ export interface WorkspaceState {
     inspectAnchors?: VisualInspectAnchor[];
     mentionedFiles?: string[];
     approvedPlanText?: string;
+    skillSlugsOverride?: string[];
   }) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   updateCurrentSessionStack: (
@@ -847,7 +854,13 @@ export interface WorkspaceState {
   ) => Promise<boolean>;
 
   compactCurrentSession: () => Promise<void>;
-  executeApprovedPlan: (plan: AgentPlanSummary) => Promise<void>;
+  executeApprovedPlan: (
+    plan: AgentPlanSummary,
+    options?: {
+      sourceMessageId?: string;
+      sourceActiveSkills?: string[];
+    },
+  ) => Promise<void>;
 }
 
 let sessionLoadSeq = 0;
@@ -931,6 +944,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   previewStatus: 'idle',
   previewError: null,
+  visualHealth: null,
   sandboxRestartKey: 0,
 
   inspectMode: false,
@@ -1032,6 +1046,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       isFullscreenPreview: false,
       previewStatus: 'idle',
       previewError: null,
+      visualHealth: null,
       reasoningByMessage: {},
       fileChangesByMessage: {},
       inspectMode: false,
@@ -1600,6 +1615,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set({ selectedSkillSlugs: selectedSkillSlugs.filter((s) => s !== slug) });
       return;
     }
+    if (isStyleSkillSlug(slug)) {
+      get().selectStyleSkill(slug);
+      return;
+    }
     if (selectedSkillSlugs.length >= MAX_SELECTED_SKILLS) {
       toast.warning(`单次最多挂载 ${MAX_SELECTED_SKILLS} 个 Skill`);
       return;
@@ -1607,9 +1626,36 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ selectedSkillSlugs: [...selectedSkillSlugs, slug] });
   },
 
+  selectStyleSkill: (slug) => {
+    const { selectedSkillSlugs } = get();
+    const nonStyle = selectedSkillSlugs.filter((s) => !isStyleSkillSlug(s));
+    if (!slug) {
+      set({ selectedSkillSlugs: nonStyle });
+      return;
+    }
+    if (nonStyle.length >= MAX_SELECTED_SKILLS) {
+      toast.warning(
+        `单次最多挂载 ${MAX_SELECTED_SKILLS} 个 Skill（含 1 个视觉风格），请先取消 1 个工程 Skill`,
+      );
+      return;
+    }
+    set({ selectedSkillSlugs: [slug, ...nonStyle] });
+  },
+
   addSkillSlug: (slug) => {
     const { selectedSkillSlugs } = get();
     if (selectedSkillSlugs.includes(slug)) return true;
+    if (isStyleSkillSlug(slug)) {
+      const nonStyle = selectedSkillSlugs.filter((s) => !isStyleSkillSlug(s));
+      if (nonStyle.length >= MAX_SELECTED_SKILLS) {
+        toast.warning(
+          `单次最多挂载 ${MAX_SELECTED_SKILLS} 个 Skill（含 1 个视觉风格），请先取消 1 个工程 Skill`,
+        );
+        return false;
+      }
+      set({ selectedSkillSlugs: [slug, ...nonStyle] });
+      return true;
+    }
     if (selectedSkillSlugs.length >= MAX_SELECTED_SKILLS) {
       toast.warning(`单次最多挂载 ${MAX_SELECTED_SKILLS} 个 Skill`);
       return false;
@@ -1625,11 +1671,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setSelectedSkillSlugs: (slugs) => {
-    const unique = Array.from(new Set(slugs.filter((s) => s.trim().length > 0))).slice(
-      0,
-      MAX_SELECTED_SKILLS,
-    );
-    set({ selectedSkillSlugs: unique });
+    const out: string[] = [];
+    const seen = new Set<string>();
+    let hasStyle = false;
+    for (const raw of slugs) {
+      const clean = raw.trim();
+      if (!clean || seen.has(clean)) continue;
+      if (isStyleSkillSlug(clean)) {
+        if (hasStyle) continue;
+        hasStyle = true;
+      }
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= MAX_SELECTED_SKILLS) break;
+    }
+    set({ selectedSkillSlugs: out });
   },
 
   clearSelectedSkills: () => set({ selectedSkillSlugs: [] }),
@@ -1868,9 +1924,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setSelectedFilePath: (path) => set({ selectedFilePath: path }),
   setPreviewStatus: (status) => set({ previewStatus: status }),
   setPreviewError: (error) => set({ previewError: error }),
+  setVisualHealth: (report) => set({ visualHealth: report }),
   restartSandbox: () =>
     set((state) => ({
       previewError: null,
+      visualHealth: null,
       sandboxRestartKey: state.sandboxRestartKey + 1,
     })),
   openRestoreModal: (versionId) => set({ restoreTargetVersionId: versionId }),
@@ -1910,6 +1968,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       inspectAnchors: [],
       hoveredInspectAnchor: null,
       consoleLogs: [],
+      visualHealth: null,
       freshAiVersionAtById: {},
       draftFiles: {},
       draftDeletedPaths: [],
@@ -1931,6 +1990,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({
       sessionLoading: true,
       previewError: null,
+      visualHealth: null,
       isFullscreenPreview: false,
       restoreTargetVersionId: null,
       sharePopoverOpen: false,
@@ -2281,6 +2341,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     inspectAnchors,
     mentionedFiles,
     approvedPlanText,
+    skillSlugsOverride,
   }) => {
     const trimmed = prompt.trim();
     const hasDraftAttachments = !ignoreDraftAttachments && get().draftAttachments.length > 0;
@@ -2334,6 +2395,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         rightTab: 'preview',
         mobilePane: 'chat',
         previewError: null,
+        visualHealth: null,
         previewStatus: 'idle',
         draftFrontendStack: frontendStack,
         draftBackendStack: backendStack,
@@ -2366,6 +2428,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ...(inspectAnchors ? { inspectAnchors } : {}),
         ...(mentionedFiles ? { mentionedFiles } : {}),
         ...(approvedPlanText ? { approvedPlanText } : {}),
+        ...(skillSlugsOverride ? { skillSlugsOverride } : {}),
       });
     } catch (err) {
       if (isAuthBlockingError(err)) {
@@ -2494,6 +2557,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             draftFiles: {},
             draftDeletedPaths: [],
             consoleLogs: [],
+            visualHealth: null,
             inspectAnchors: [],
             hoveredInspectAnchor: null,
           }
@@ -2570,6 +2634,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           sessions: nextSessions,
           restoreTargetVersionId: null,
           previewError: null,
+          visualHealth: null,
           draftFiles: {},
           draftDeletedPaths: [],
           consoleLogs: [],
@@ -2618,8 +2683,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : (get().viewingVersionId ?? get().activeVersionId);
 
     const requestMode: AgentMode = options?.modeOverride ?? get().agentMode;
-    const pinnedSkills = [...get().selectedSkillSlugs];
-    const shouldClearTurnSkills = get().skillPinScope === 'turn' && pinnedSkills.length > 0;
+    const storeSelectedSkills = [...get().selectedSkillSlugs];
+    const pinnedSkills =
+      options?.skillSlugsOverride !== undefined
+        ? Array.from(
+            new Set(options.skillSlugsOverride.map((s) => s.trim()).filter(Boolean)),
+          ).slice(0, MAX_SELECTED_SKILLS)
+        : storeSelectedSkills;
+    const shouldClearTurnSkills =
+      get().skillPinScope === 'turn' && storeSelectedSkills.length > 0;
     const hasExplicitMcpFilter =
       get().mcpSelectionCustomized || get().selectedMcpSlugs.length > 0;
     const enabledMcpSlugs = hasExplicitMcpFilter ? [...get().selectedMcpSlugs] : undefined;
@@ -4333,8 +4405,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  executeApprovedPlan: async (plan) => {
-    const { currentSession, isGenerating, draftFiles, draftDeletedPaths } = get();
+  executeApprovedPlan: async (plan, options) => {
+    const {
+      currentSession,
+      isGenerating,
+      draftFiles,
+      draftDeletedPaths,
+      selectedSkillSlugs,
+      skills,
+      runsByMessageId,
+      messages,
+    } = get();
     if (!currentSession || isGenerating) return;
     const hasUnsavedDrafts = hasUnsavedCodeDraftState(draftFiles, draftDeletedPaths);
     if (hasUnsavedDrafts) {
@@ -4346,6 +4427,56 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         return;
       }
     }
+
+    // Plan -> Build 风格与技能连续性：Plan 轮结束后 turn-scoped selectedSkillSlugs 已清空，
+    // 这里从 Plan 声明的 styleSkills 与源 Plan Run 的 activeSkills 自动承接（用户手动新选风格优先）。
+    let runActiveSkills: string[] = [];
+    if (options?.sourceActiveSkills && options.sourceActiveSkills.length > 0) {
+      runActiveSkills = [...options.sourceActiveSkills];
+    } else if (options?.sourceMessageId && runsByMessageId[options.sourceMessageId]?.activeSkills) {
+      runActiveSkills = [...runsByMessageId[options.sourceMessageId].activeSkills];
+    } else {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i];
+        const run = runsByMessageId[msg.id];
+        if (run?.mode === 'plan' && run.activeSkills.length > 0) {
+          runActiveSkills = [...run.activeSkills];
+          break;
+        }
+      }
+    }
+
+    const enabledSlugSet =
+      skills.length > 0
+        ? new Set(skills.filter((s) => s.enabled).map((s) => s.slug))
+        : null;
+    const isUsableSkill = (slug: string): boolean => {
+      const clean = slug.trim();
+      if (!clean) return false;
+      return enabledSlugSet ? enabledSlugSet.has(clean) : true;
+    };
+
+    const currentStyle = selectedSkillSlugs.find((s) => isStyleSkillSlug(s) && isUsableSkill(s));
+    const currentEngineering = selectedSkillSlugs.filter(
+      (s) => !isStyleSkillSlug(s) && isUsableSkill(s),
+    );
+    const planDeclaredStyles = (plan.styleSkills ?? []).filter(isUsableSkill);
+    const carriedStyle =
+      currentStyle ??
+      planDeclaredStyles.find(isStyleSkillSlug) ??
+      runActiveSkills.find((s) => isStyleSkillSlug(s) && isUsableSkill(s));
+
+    const mergedSkills: string[] = [];
+    if (carriedStyle) {
+      mergedSkills.push(carriedStyle);
+    }
+    for (const slug of [...currentEngineering, ...runActiveSkills]) {
+      if (mergedSkills.length >= MAX_SELECTED_SKILLS) break;
+      if (isStyleSkillSlug(slug)) continue;
+      if (!isUsableSkill(slug) || mergedSkills.includes(slug)) continue;
+      mergedSkills.push(slug);
+    }
+
     const approvedPlanText = formatApprovedPlanText(plan);
     get().setAgentMode('agent');
     await get().sendPrompt(
@@ -4354,6 +4485,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         modeOverride: 'agent',
         approvedPlanText,
         ignoreDraftAttachments: true,
+        ...(mergedSkills.length > 0 ? { skillSlugsOverride: mergedSkills } : {}),
         ...(hasUnsavedDrafts ? { confirmOverwriteDrafts: true } : {}),
       },
     );

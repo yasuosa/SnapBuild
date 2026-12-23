@@ -20,11 +20,14 @@ const IGNORED_EXTENSIONS = new Set([
   '.yml',
 ]);
 
+export type VerifyQualityMode = 'agent' | 'warn_only' | 'off';
+
 export interface VerifyBuildInput {
   files: Map<string, string> | Array<{ path: string; content: string }>;
   frontendStack: FrontendStack;
   backendStack: BackendStack;
   entryFile?: string | null;
+  qualityMode?: VerifyQualityMode;
 }
 
 export interface VerifyBuildResult {
@@ -33,6 +36,315 @@ export interface VerifyBuildResult {
   warnings: string[];
   entryFile: string;
   durationMs: number;
+}
+
+const NEUTRAL_UI_SYMBOLS = new Set([
+  '✓',
+  '✔',
+  '✕',
+  '✖',
+  '✗',
+  '⚠',
+  '⚡',
+  '★',
+  '☆',
+  '♥',
+  '❤',
+  '•',
+  '·',
+  '→',
+  '←',
+  '↑',
+  '↓',
+  '▲',
+  '▼',
+  '▶',
+  '◀',
+  '●',
+  '○',
+  '■',
+  '□',
+  '◆',
+  '◇',
+  '©',
+  '®',
+  '™',
+  'ℹ',
+  '⚙',
+  '✦',
+  '✧',
+  '✳',
+  '✴',
+]);
+
+const SANDBOX_ORIGIN_GUARD_RE =
+  /(?:location\.origin\s*===?\s*['"]null['"]|location\.protocol\s*===?\s*['"]about:['"]|__SNAP_SANDBOX__|window\.origin\s*===?\s*['"]null['"])/i;
+
+const LOOPBACK_URL_RE = /(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?\b/i;
+const NETWORK_CALL_RE = /\b(?:fetch|EventSource|WebSocket)\s*\(/;
+
+function stripBlobLiteralsForLineMetrics(source: string): string {
+  return source
+    .replace(/data:[a-z0-9.+-]+\/[a-z0-9.+-]+[^"'`\s)]*/gi, 'data:BLOB')
+    .replace(/\bd\s*=\s*(?:"[^"]{40,}"|'[^']{40,}'|\{`[^`]{40,}`\})/g, 'd="SVG_PATH"')
+    .replace(/\bpoints\s*=\s*(?:"[^"]{40,}"|'[^']{40,}')/g, 'points="SVG_POINTS"');
+}
+
+function stripJsComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
+}
+
+function extractPictorialEmojis(text: string): string[] {
+  const matches = text.match(/\p{Extended_Pictographic}/gu);
+  if (!matches) return [];
+  return matches.filter((ch) => !NEUTRAL_UI_SYMBOLS.has(ch));
+}
+
+function hasCodeCompressionSignal(cleaned: string, filePath: string): boolean {
+  const lines = cleaned.split(/\r?\n/);
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.css')) {
+    return lines.some((line) => (line.match(/\{[^}]+\}/g)?.length ?? 0) >= 4);
+  }
+  for (const line of lines) {
+    if (line.length < 180) continue;
+    if (
+      /;\s*(?:const|let|var|return|function|export|import|if|for|while|switch)\b/.test(line) ||
+      /(?:<\/[A-Za-z][^>]*>\s*<[A-Za-z][^>]*>){2,}/.test(line) ||
+      (line.length > 360 && /<[A-Za-z][^>]*>.*<\/[A-Za-z][^>]*>/.test(line))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 零磁盘、确定性静态质量门禁（<5ms），捕获单行压缩源码、未做沙箱判断的本地 fetch、
+ * Emoji 充当大图/头像、Recharts 无高度塌陷以及过度框套框/缺少根背景问题。
+ */
+export function runStaticQualityChecks(
+  fileMap: Map<string, string>,
+  resolvedEntry: string,
+  backendStack: BackendStack,
+  qualityMode: VerifyQualityMode = 'warn_only',
+): {
+  qualityErrors: string[];
+  qualityWarnings: string[];
+} {
+  if (qualityMode === 'off') {
+    return { qualityErrors: [], qualityWarnings: [] };
+  }
+
+  const qualityErrors: string[] = [];
+  const qualityWarnings: string[] = [];
+  const pushBlockingOrWarn = (msg: string, blockInAgent: boolean) => {
+    if (qualityMode === 'agent' && blockInAgent) {
+      qualityErrors.push(msg);
+    } else {
+      qualityWarnings.push(msg);
+    }
+  };
+
+  // 用于 emoji-as-media 跨文件聚合
+  const distinctPictorialEmojis = new Set<string>();
+  const largeDisplayEmojiHits: string[] = [];
+  const mediaFieldEmojiHits: string[] = [];
+
+  // 用于硬边框密度 & 根背景检测
+  let totalBoxBorders = 0;
+  let totalContainers = 0;
+  let hasAnyExplicitBackground = false;
+
+  for (const [filePath, content] of fileMap.entries()) {
+    const lower = filePath.toLowerCase();
+    const isCodeFile = /\.(?:tsx|ts|jsx|js|mjs|vue|html)$/i.test(lower);
+    const isCssFile = lower.endsWith('.css');
+    const isMarkupFile = /\.(?:tsx|jsx|vue|html)$/i.test(lower);
+
+    // 1. 单行压缩 / 畸形密排文件守卫
+    if ((isCodeFile || isCssFile) && !/\.min\.(?:js|css)$/i.test(lower)) {
+      const cleaned = stripBlobLiteralsForLineMetrics(content);
+      const byteLen = Buffer.byteLength(cleaned, 'utf8');
+      if (byteLen > 2000) {
+        const nonEmptyLines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        const lineCount = Math.max(1, nonEmptyLines.length);
+        const avgChars = Math.round(cleaned.length / lineCount);
+        const compressedLongLines = nonEmptyLines.filter(
+          (line) =>
+            line.length > 500 &&
+            (/(?:;\s*(?:const|let|var|return|function|export|import|if|for)\b|<\/[A-Za-z][^>]*>\s*<[A-Za-z])/.test(
+              line,
+            ) ||
+              (isCssFile && (line.match(/\{[^}]+\}/g)?.length ?? 0) >= 4)),
+        );
+        const isMinified =
+          (avgChars > 160 && hasCodeCompressionSignal(cleaned, filePath)) ||
+          compressedLongLines.length >= 2 ||
+          (compressedLongLines.length >= 1 && lineCount <= 30);
+
+        if (isMinified) {
+          pushBlockingOrWarn(
+            `[QUALITY:MINIFIED] ${filePath} 疑似被压缩成超长单行（${byteLen} 字节 / ${lineCount} 行，均行 ${avgChars} 字符）。请重新格式化为清晰的多行缩进代码，并按职责拆分独立组件或数据模块。`,
+            true,
+          );
+        }
+      }
+    }
+
+    // 2. 全栈离线沙箱 CSP 违规 fetch 守卫
+    if (isCodeFile) {
+      const uncommented = stripJsComments(content);
+      if (
+        LOOPBACK_URL_RE.test(uncommented) &&
+        NETWORK_CALL_RE.test(uncommented) &&
+        !SANDBOX_ORIGIN_GUARD_RE.test(uncommented)
+      ) {
+        const lines = content.split(/\r?\n/);
+        const hitLineIdx = lines.findIndex(
+          (l) => LOOPBACK_URL_RE.test(l) || NETWORK_CALL_RE.test(l),
+        );
+        const lineHint = hitLineIdx >= 0 ? `:${hitLineIdx + 1}` : '';
+        pushBlockingOrWarn(
+          `[QUALITY:CSP_FETCH] ${filePath}${lineHint} 直接向 localhost/127.0.0.1 发起网络请求但缺少离线沙箱检测，将在预览沙箱触发 CSP connect-src 'none' 报错。请在调用 fetch 前先判断 const IS_OFFLINE_SANDBOX = typeof window !== 'undefined' && (window.location.origin === 'null' || window.location.protocol === 'about:' || Boolean((window as unknown as Record<string, unknown>).__SNAP_SANDBOX__)); 并在沙箱内直接返回内存 Mock 数据。`,
+          backendStack !== 'none',
+        );
+      }
+    }
+
+    // 3. Emoji 充当大图/产品图/头像守卫
+    if (isCodeFile) {
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? '';
+        const emojis = extractPictorialEmojis(line);
+        if (emojis.length === 0) continue;
+        for (const e of emojis) {
+          distinctPictorialEmojis.add(e);
+        }
+
+        const prevLine = i > 0 ? (lines[i - 1] ?? '') : '';
+        const largeTextRe = /\btext-(?:[3-9]xl|\[(?:3[2-9]|[4-9]\d|\d{3})px\])\b/;
+        if (
+          largeTextRe.test(line) ||
+          (largeTextRe.test(prevLine) && /^\s*(?:<span[^>]*>)?\p{Extended_Pictographic}/u.test(line))
+        ) {
+          if (largeDisplayEmojiHits.length < 4) {
+            largeDisplayEmojiHits.push(`${filePath}:${i + 1}(${emojis[0]})`);
+          }
+        }
+
+        if (
+          /\b(?:image|img|photo|avatar|cover|thumbnail|thumb|poster|banner|picture|emojiIcon)\s*[:=]\s*['"`][^'"`\n]*\p{Extended_Pictographic}/iu.test(
+            line,
+          )
+        ) {
+          if (mediaFieldEmojiHits.length < 6) {
+            mediaFieldEmojiHits.push(`${filePath}:${i + 1}(${emojis[0]})`);
+          }
+        }
+      }
+    }
+
+    // 4. Recharts ResponsiveContainer 无明确父高度塌陷守卫
+    if (isCodeFile && /\bResponsiveContainer\b/.test(content)) {
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? '';
+        const rcIdx = line.indexOf('<ResponsiveContainer');
+        if (rcIdx === -1) continue;
+
+        // 读取可能跨行的 <ResponsiveContainer ...> 开始标签
+        let tagSlice = line.slice(rcIdx);
+        for (let k = 1; k <= 3 && !tagSlice.includes('>') && i + k < lines.length; k++) {
+          tagSlice += ' ' + (lines[i + k] ?? '');
+        }
+        const closeAngle = tagSlice.indexOf('>');
+        const openTag = closeAngle !== -1 ? tagSlice.slice(0, closeAngle + 1) : tagSlice;
+
+        const hasNumericHeightProp =
+          /\bheight\s*=\s*(?:\{\s*\d+(?:\.\d+)?\s*\}|["']\d+(?:px)?["'])/.test(openTag);
+        if (hasNumericHeightProp) continue;
+
+        // 检查直接父容器（向上回溯至最近一层非自闭合外层容器，避免被祖父级 min-h-screen 误判放行）
+        let parentContext = '';
+        for (let back = 1; back <= 4 && i - back >= 0; back++) {
+          const prev = lines[i - back] ?? '';
+          parentContext = `${prev}\n${parentContext}`;
+          if (/<(?:div|section|article|main|aside|figure|card)\b/i.test(prev)) {
+            break;
+          }
+        }
+        const hasExplicitParentHeight =
+          /(?<![-\w])(?:h-(?:\d+(?:\.\d+)?|\[[^\]]+\]|screen|dvh|svh)|min-h-(?:\d+|\[[^\]]+\])|aspect-(?:\w+|\[[^\]]+\]))(?![-\w])/.test(
+            parentContext,
+          ) || /\bheight\s*:\s*(?:\d+|['"]\d+(?:\.\d+)?(?:px|rem|em|vh)['"])/.test(parentContext);
+
+        if (!hasExplicitParentHeight) {
+          qualityWarnings.push(
+            `[QUALITY:RECHARTS_HEIGHT] ${filePath}:${i + 1} 使用 <ResponsiveContainer> 但未检测到明确高度，预览时图表高度可能塌陷为 0。请为直接父容器设置固定高度（如 className="h-72 w-full min-w-0"）或传入数值高度（如 height={280}）。`,
+          );
+        }
+      }
+    }
+
+    // 5a. 根背景存在性检测（扫描入口与所有 CSS）
+    if (filePath === resolvedEntry || isCssFile) {
+      if (
+        /\bbg-(?:background|card|surface|canvas|zinc|slate|gray|neutral|stone|white|black|amber|orange|rose|emerald|teal|indigo|violet|blue|sky|cyan|red|yellow|lime|green|purple|pink|fuchsia|gradient|\[)/i.test(
+          content,
+        ) ||
+        /\bbackground(?:-color)?\s*:/i.test(content)
+      ) {
+        hasAnyExplicitBackground = true;
+      }
+    }
+
+    // 5b. 过度盒状硬边框密度提示（仅统计完整盒边框 token，排除单边 border-b/t/l/r 与颜色 token）
+    if (isMarkupFile) {
+      const containerMatches = content.match(/<(?:div|section|article|aside|li|main|header|footer)\b/gi);
+      totalContainers += containerMatches ? containerMatches.length : 0;
+
+      for (const m of content.matchAll(/\b(?:className|class)\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g)) {
+        const cls = m[1] ?? m[2] ?? m[3] ?? '';
+        const tokens = cls.split(/\s+/);
+        for (const rawTok of tokens) {
+          const baseTok = rawTok.includes(':') ? rawTok.slice(rawTok.lastIndexOf(':') + 1) : rawTok;
+          if (baseTok === 'border' || baseTok === 'border-2' || baseTok === 'border-4') {
+            totalBoxBorders += 1;
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    largeDisplayEmojiHits.length >= 1 ||
+    mediaFieldEmojiHits.length >= 3 ||
+    distinctPictorialEmojis.size >= 6
+  ) {
+    const samples = Array.from(distinctPictorialEmojis).slice(0, 6).join(' ');
+    const locs = [...largeDisplayEmojiHits, ...mediaFieldEmojiHits].slice(0, 4).join('、');
+    qualityWarnings.push(
+      `[QUALITY:EMOJI_MEDIA] 检测到使用裸 Emoji（${samples}）充当视觉展示或配图${locs ? `（${locs}）` : ''}。建议改用用户上传图片、定制多层 SVG 插画组件、/placeholder.svg 或 lucide-react 图标以提升专业质感。`,
+    );
+  }
+
+  if (resolvedEntry && !hasAnyExplicitBackground) {
+    qualityWarnings.push(
+      `[QUALITY:ROOT_BG] 入口文件 ${resolvedEntry} 及样式表未检测到显式页面底色，建议为根容器补充明确背景（如 bg-background 或主题底色）防止默认白底穿帮。`,
+    );
+  }
+
+  if (totalBoxBorders >= 18 && totalContainers > 0 && totalBoxBorders / totalContainers > 0.35) {
+    qualityWarnings.push(
+      `[QUALITY:BORDER_DENSITY] 页面包含较多全盒状硬边框（${totalBoxBorders} 处边框 / ${totalContainers} 个容器），建议改用背景表面阶梯、留白与柔和阴影表达层次，减少框套框线框感。`,
+    );
+  }
+
+  return { qualityErrors, qualityWarnings };
 }
 
 function normalizePath(rawPath: string): string {
@@ -227,6 +539,8 @@ function formatEsbuildMessage(msg: esbuild.Message): string {
 async function verifyHtmlStack(
   fileMap: Map<string, string>,
   entryPath: string,
+  backendStack: BackendStack,
+  qualityMode: VerifyQualityMode,
   startTime: number,
 ): Promise<VerifyBuildResult> {
   const errors: string[] = [];
@@ -331,6 +645,15 @@ async function verifyHtmlStack(
     }
   }
 
+  const { qualityErrors, qualityWarnings } = runStaticQualityChecks(
+    fileMap,
+    entryPath,
+    backendStack,
+    qualityMode,
+  );
+  errors.push(...qualityErrors);
+  warnings.push(...qualityWarnings);
+
   return {
     ok: errors.length === 0,
     errors,
@@ -375,8 +698,10 @@ export async function verifyBuild(input: VerifyBuildInput): Promise<VerifyBuildR
     };
   }
 
+  const qualityMode: VerifyQualityMode = input.qualityMode ?? 'warn_only';
+
   if (input.frontendStack === 'html') {
-    return verifyHtmlStack(fileMap, resolvedEntry, startTime);
+    return verifyHtmlStack(fileMap, resolvedEntry, input.backendStack, qualityMode, startTime);
   }
 
   const frontendRoot = detectFrontendRoot(fileMap, resolvedEntry, input.backendStack);
@@ -539,6 +864,24 @@ if (App && typeof document !== 'undefined') {
 
     for (const w of result.warnings) {
       warnings.push(formatEsbuildMessage(w));
+    }
+
+    const { qualityErrors, qualityWarnings } = runStaticQualityChecks(
+      fileMap,
+      resolvedEntry,
+      input.backendStack,
+      qualityMode,
+    );
+    warnings.push(...qualityWarnings);
+
+    if (qualityErrors.length > 0) {
+      return {
+        ok: false,
+        errors: qualityErrors,
+        warnings,
+        entryFile: resolvedEntry,
+        durationMs: Date.now() - startTime,
+      };
     }
 
     return {

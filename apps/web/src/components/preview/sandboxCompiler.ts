@@ -8,6 +8,11 @@ import {
 } from '@snapbuild/shared';
 import { getEsbuild } from './esbuildClient';
 import { injectLoopGuard } from './loopGuard';
+import {
+  buildSandboxBaseStyleCss,
+  buildSandboxFontFacesCss,
+  buildSandboxTailwindConfigCss,
+} from './sandboxFonts';
 
 export { SANDBOX_VENDOR_PACKAGES };
 
@@ -18,6 +23,27 @@ export interface SandboxVirtualFile {
   content: string;
 }
 
+export interface SandboxBrokenImageInfo {
+  src: string;
+  alt: string;
+}
+
+export interface SandboxVisualHealthReport {
+  rootHeight: number;
+  isEmptyRoot: boolean;
+  horizontalOverflowPx: number;
+  hasHorizontalOverflow: boolean;
+  brokenImages: SandboxBrokenImageInfo[];
+  loadedFontsCount: number;
+  loadedFontFamilies: string[];
+  cspViolationCount: number;
+  cspViolations: string[];
+  largeEmojiNodesCount: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  timestamp: number;
+}
+
 export interface SandboxCompileInput {
   frontendStack: FrontendStack;
   backendStack: BackendStack;
@@ -26,6 +52,7 @@ export interface SandboxCompileInput {
   renderToken: string;
   theme?: 'dark' | 'light';
   enableInspect?: boolean;
+  enableTelemetry?: boolean;
 }
 
 export interface SandboxCompileResult {
@@ -82,6 +109,293 @@ function rewriteVirtualAssetUrls(source: string, origin: string): string {
   return source.replace(VIRTUAL_ASSET_URL_RE, `${safeOrigin}/api/public/assets/$1/$2`);
 }
 
+const PLACEHOLDER_SVG_URL_RE = /(['"(=\s]|^)(\/placeholder\.svg(?:\?[^"'\s)<>\\]*)?)/gi;
+
+const PLACEHOLDER_TONES: Record<
+  string,
+  { bg1: string; bg2: string; stroke: string; accent: string; fg: string; muted: string }
+> = {
+  dark: {
+    bg1: '#141418',
+    bg2: '#0b0b0f',
+    stroke: '#27272e',
+    accent: '#52525b',
+    fg: '#e4e4e7',
+    muted: '#71717a',
+  },
+  light: {
+    bg1: '#f5f5f4',
+    bg2: '#e7e5e4',
+    stroke: '#d6d3d1',
+    accent: '#a8a29e',
+    fg: '#292524',
+    muted: '#78716c',
+  },
+  warm: {
+    bg1: '#f7efe5',
+    bg2: '#ebd9c6',
+    stroke: '#d8bea3',
+    accent: '#c25934',
+    fg: '#2c1e16',
+    muted: '#7c5d47',
+  },
+  editorial: {
+    bg1: '#f3f1ec',
+    bg2: '#e6e2d8',
+    stroke: '#ccc5b7',
+    accent: '#8c7a6b',
+    fg: '#1c1917',
+    muted: '#78716c',
+  },
+  sage: {
+    bg1: '#edf2ea',
+    bg2: '#dce6d7',
+    stroke: '#bfd0b7',
+    accent: '#3f624d',
+    fg: '#1f2e24',
+    muted: '#5c7263',
+  },
+  ocean: {
+    bg1: '#0f172a',
+    bg2: '#0c2340',
+    stroke: '#1e3a5f',
+    accent: '#38bdf8',
+    fg: '#e0f2fe',
+    muted: '#7dd3fc',
+  },
+  amber: {
+    bg1: '#1f160c',
+    bg2: '#130e08',
+    stroke: '#3f2e18',
+    accent: '#f59e0b',
+    fg: '#fef3c7',
+    muted: '#d97706',
+  },
+  rose: {
+    bg1: '#fdf2f4',
+    bg2: '#fce4e8',
+    stroke: '#f5c2cc',
+    accent: '#e11d48',
+    fg: '#3b101d',
+    muted: '#9f4a60',
+  },
+  neon: {
+    bg1: '#0b0a16',
+    bg2: '#140f2d',
+    stroke: '#2b225a',
+    accent: '#22d3ee',
+    fg: '#ecfeff',
+    muted: '#818cf8',
+  },
+  mono: {
+    bg1: '#18181b',
+    bg2: '#09090b',
+    stroke: '#2e2e34',
+    accent: '#a1a1aa',
+    fg: '#fafafa',
+    muted: '#71717a',
+  },
+};
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildOfflinePlaceholderSvgDataUri(rawUrl: string, theme: 'dark' | 'light'): string {
+  const qIndex = rawUrl.indexOf('?');
+  const rawQuery = qIndex >= 0 ? rawUrl.slice(qIndex + 1).replace(/&amp;/gi, '&') : '';
+  const params = new URLSearchParams(rawQuery);
+
+  const rawW = Number(params.get('width') ?? params.get('w') ?? 640);
+  const rawH = Number(params.get('height') ?? params.get('h') ?? 400);
+  const width = Number.isFinite(rawW) ? Math.max(80, Math.min(1600, Math.round(rawW))) : 640;
+  const height = Number.isFinite(rawH) ? Math.max(80, Math.min(1200, Math.round(rawH))) : 400;
+
+  const rawLabel = (
+    params.get('label') ??
+    params.get('text') ??
+    params.get('title') ??
+    params.get('query') ??
+    ''
+  )
+    .trim()
+    .slice(0, 36);
+  const label = rawLabel || `${width} × ${height}`;
+  const rawTone = (params.get('tone') ?? params.get('bg') ?? '').trim().toLowerCase();
+
+  let palette = PLACEHOLDER_TONES[rawTone] ?? (theme === 'dark' ? PLACEHOLDER_TONES.dark : PLACEHOLDER_TONES.light);
+  const hexMatch = /^#?([0-9a-f]{6})$/i.exec(rawTone);
+  if (hexMatch) {
+    const hex = `#${hexMatch[1]}`;
+    const r = parseInt(hexMatch[1].slice(0, 2), 16);
+    const g = parseInt(hexMatch[1].slice(2, 4), 16);
+    const b = parseInt(hexMatch[1].slice(4, 6), 16);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    palette = {
+      bg1: hex,
+      bg2: hex,
+      stroke: lum < 0.5 ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.14)',
+      accent: lum < 0.5 ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.35)',
+      fg: lum < 0.5 ? '#f4f4f5' : '#18181b',
+      muted: lum < 0.5 ? 'rgba(244,244,245,0.65)' : 'rgba(24,24,27,0.55)',
+    };
+  }
+
+  const cx = Math.round(width / 2);
+  const cy = Math.round(height / 2);
+  const minSide = Math.min(width, height);
+  const badgeR = Math.max(18, Math.min(44, Math.round(minSide * 0.12)));
+  const titleSize = Math.max(12, Math.min(22, Math.round(minSide * 0.045)));
+  const subSize = Math.max(10, Math.min(13, Math.round(titleSize * 0.68)));
+  const gridStep = Math.max(24, Math.min(48, Math.round(minSide * 0.09)));
+
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+    `<defs>`,
+    `<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette.bg1}"/><stop offset="100%" stop-color="${palette.bg2}"/></linearGradient>`,
+    `<pattern id="p" width="${gridStep}" height="${gridStep}" patternUnits="userSpaceOnUse"><path d="M ${gridStep} 0 L 0 0 0 ${gridStep}" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.45"/></pattern>`,
+    `</defs>`,
+    `<rect width="100%" height="100%" fill="url(#g)"/>`,
+    `<rect width="100%" height="100%" fill="url(#p)"/>`,
+    `<rect x="12" y="12" width="${Math.max(1, width - 24)}" height="${Math.max(1, height - 24)}" rx="10" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.7"/>`,
+    `<circle cx="${cx - Math.round(badgeR * 0.45)}" cy="${cy - Math.round(badgeR * 0.85)}" r="${badgeR}" fill="none" stroke="${palette.accent}" stroke-width="1.5" opacity="0.55"/>`,
+    `<circle cx="${cx + Math.round(badgeR * 0.45)}" cy="${cy - Math.round(badgeR * 0.85)}" r="${Math.round(badgeR * 0.72)}" fill="${palette.accent}" opacity="0.16"/>`,
+    `<text x="${cx}" y="${cy + Math.round(badgeR * 0.55)}" text-anchor="middle" fill="${palette.fg}" font-family="Plus Jakarta Sans,Inter,-apple-system,sans-serif" font-size="${titleSize}" font-weight="600" letter-spacing="-0.01em">${escapeXmlText(label)}</text>`,
+    rawLabel
+      ? `<text x="${cx}" y="${cy + Math.round(badgeR * 0.55) + subSize + 8}" text-anchor="middle" fill="${palette.muted}" font-family="JetBrains Mono,ui-monospace,monospace" font-size="${subSize}">${width} × ${height}</text>`
+      : '',
+    `</svg>`,
+  ].join('');
+
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * 将代码/HTML/CSS 中的离线占位图路径 /placeholder.svg?... 确定性重写为内置 SVG Data URI，
+ * 避免离线隔离沙箱内出现图片 404 或破图。
+ */
+function rewritePlaceholderSvgUrls(source: string, theme: 'dark' | 'light'): string {
+  if (!source.includes('/placeholder.svg')) {
+    return source;
+  }
+  return source.replace(PLACEHOLDER_SVG_URL_RE, (_full, prefix: string, rawUrl: string) => {
+    return `${prefix}${buildOfflinePlaceholderSvgDataUri(rawUrl, theme)}`;
+  });
+}
+
+function rewriteSandboxAssetUrls(
+  source: string,
+  origin: string,
+  theme: 'dark' | 'light',
+): string {
+  return rewritePlaceholderSvgUrls(rewriteVirtualAssetUrls(source, origin), theme);
+}
+
+const BARE_RESET_SEGMENT_RE =
+  /^(?:\*|\*(?:::?(?:before|after|placeholder|selection|marker))|::?(?:selection|-webkit-scrollbar(?:-[a-z-]+)?)|#root|(?:html|body|main|section|article|aside|header|footer|nav|h[1-6]|p|a|span|div|ul|ol|li|dl|dt|dd|button|input|textarea|select|label|form|fieldset|legend|img|svg|picture|video|canvas|iframe|table|thead|tbody|tfoot|tr|th|td|figure|figcaption|blockquote|pre|code|hr|small|strong|em|sub|sup)(?:::[a-z-]+|:[a-z-]+(?:\([^)]*\))?)*)$/i;
+
+function isBareElementOrResetSelector(selectorPart: string): boolean {
+  const clean = selectorPart.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+  if (!clean) return false;
+  // 含类选择器、属性选择器或 :root 时保留原始层级，确保用户覆写 :root / .dark 变量与组件类生效
+  if (/[.\[]/.test(clean) || /:root\b/i.test(clean)) {
+    return false;
+  }
+  const tokens = clean.split(/[\s>+~]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  return tokens.every((tok) => BARE_RESET_SEGMENT_RE.test(tok));
+}
+
+function shouldWrapSelectorInBaseLayer(selectorPrelude: string): boolean {
+  const parts = selectorPrelude
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  return parts.every((part) => isBareElementOrResetSelector(part));
+}
+
+/**
+ * 轻量级注释与引号感知的顶层 CSS 块扫描器，将未分层的全局 reset（如 `* { margin: 0; }`, `body { ... }`）
+ * 包裹进 `@layer base` 以防止覆盖 Tailwind v4 `@layer utilities`，同时完整保留 `@keyframes`、`@font-face`、
+ * `@property`、`@layer`、`:root`/`.dark` 变量与自定义组件类。
+ */
+function splitTopLevelCssStatements(css: string): string[] {
+  const statements: string[] = [];
+  const len = css.length;
+  let i = 0;
+  let start = 0;
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+
+  while (i < len) {
+    const ch = css[i];
+    const next = css[i + 1];
+
+    if (quote) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      const endComment = css.indexOf('*/', i + 2);
+      i = endComment === -1 ? len : endComment + 2;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '{') {
+      depth++;
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      i++;
+      if (depth === 0) {
+        const stmt = css.slice(start, i).trim();
+        if (stmt) statements.push(stmt);
+        start = i;
+      }
+      continue;
+    }
+
+    if (ch === ';' && depth === 0) {
+      i++;
+      const stmt = css.slice(start, i).trim();
+      if (stmt) statements.push(stmt);
+      start = i;
+      continue;
+    }
+
+    i++;
+  }
+
+  const tail = css.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+const TAILWIND_DIRECTIVE_RE = /@(?:apply|theme|utility|variant|custom-variant)\b/i;
+
 function sanitizeUserCss(css: string): { plainCss: string; tailwindCss: string } {
   // 剔除需要外网或本地包解析的 @import 与旧版 @tailwind 指令，防止 @tailwindcss/browser 报错
   const cleaned = css
@@ -93,10 +407,43 @@ function sanitizeUserCss(css: string): { plainCss: string; tailwindCss: string }
     return { plainCss: '', tailwindCss: '' };
   }
 
-  if (/@apply\b|@theme\b|@utility\b|@variant\b/.test(cleaned)) {
-    return { plainCss: '', tailwindCss: cleaned };
+  const statements = splitTopLevelCssStatements(cleaned);
+  const plainParts: string[] = [];
+  const baseLayerRules: string[] = [];
+  const tailwindParts: string[] = [];
+
+  for (const stmt of statements) {
+    if (TAILWIND_DIRECTIVE_RE.test(stmt)) {
+      tailwindParts.push(stmt);
+      continue;
+    }
+
+    // 保留 @keyframes / @font-face / @property / @layer / @media / @supports / @container 原样
+    if (stmt.startsWith('@')) {
+      plainParts.push(stmt);
+      continue;
+    }
+
+    const braceIdx = stmt.indexOf('{');
+    if (braceIdx > 0) {
+      const prelude = stmt.slice(0, braceIdx).trim();
+      if (shouldWrapSelectorInBaseLayer(prelude)) {
+        baseLayerRules.push(stmt);
+        continue;
+      }
+    }
+
+    plainParts.push(stmt);
   }
-  return { plainCss: cleaned, tailwindCss: '' };
+
+  if (baseLayerRules.length > 0) {
+    plainParts.unshift(`@layer base {\n${baseLayerRules.join('\n')}\n}`);
+  }
+
+  return {
+    plainCss: plainParts.join('\n\n').trim(),
+    tailwindCss: tailwindParts.join('\n\n').trim(),
+  };
 }
 
 function buildCspContent(origin: string, allowEval: boolean): string {
@@ -107,7 +454,7 @@ function buildCspContent(origin: string, allowEval: boolean): string {
   return [
     `default-src 'none'`,
     `script-src ${scriptSrc}`,
-    `style-src 'unsafe-inline'`,
+    `style-src 'unsafe-inline' ${origin}/sandbox/`,
     `img-src * data: blob:`,
     `font-src data: ${origin}/sandbox/`,
     `connect-src 'none'`,
@@ -297,8 +644,149 @@ function buildBridgeScript(
   renderToken: string,
   hostOrigin: string,
   enableInspect: boolean,
+  enableTelemetry: boolean,
 ): string {
   const safeOrigin = hostOrigin && hostOrigin !== 'null' ? hostOrigin : '*';
+  const telemetryBlock = enableTelemetry
+    ? `
+  var cspViolations = [];
+  var erroredImageSrcs = {};
+  var healthSent = false;
+
+  document.addEventListener('securitypolicyviolation', function(ev) {
+    try {
+      if (cspViolations.length >= 20) return;
+      var dir = ev.effectiveDirective || ev.violatedDirective || 'csp';
+      var blocked = (ev.blockedURI || 'inline').slice(0, 120);
+      cspViolations.push(dir + ': ' + blocked);
+    } catch (_) {}
+  });
+
+  window.addEventListener('error', function(ev) {
+    try {
+      var target = ev && ev.target;
+      if (target && target.tagName && String(target.tagName).toLowerCase() === 'img') {
+        var rawSrc = (target.getAttribute && target.getAttribute('src')) || target.currentSrc || '';
+        if (rawSrc) erroredImageSrcs[rawSrc.slice(0, 160)] = true;
+      }
+    } catch (_) {}
+  }, true);
+
+  function countLargeEmojiNodes() {
+    var count = 0;
+    try {
+      var hostRoot = document.getElementById('root') || document.body;
+      if (!hostRoot) return 0;
+      var emojiRe = new RegExp('\\\\p{Extended_Pictographic}', 'gu');
+      var stripModifiersRe = /[\\uFE0E\\uFE0F\\u200D\\s]/g;
+      var skinToneRe = new RegExp('[\\\\u{1F3FB}-\\\\u{1F3FF}]', 'gu');
+      var nodes = hostRoot.querySelectorAll('*');
+      var limit = Math.min(nodes.length, 1500);
+      for (var i = 0; i < limit; i++) {
+        var el = nodes[i];
+        if (!el || el.children.length > 0) continue;
+        var tag = (el.tagName || '').toLowerCase();
+        if (tag === 'script' || tag === 'style' || tag === 'svg' || tag === 'noscript' || tag === 'path') continue;
+        if (el.closest && el.closest('[data-snap-inspect-ui]')) continue;
+        var text = (el.textContent || '').trim();
+        if (!text || text.length > 16) continue;
+        var compact = text.replace(stripModifiersRe, '').replace(skinToneRe, '');
+        if (!compact) continue;
+        var matches = compact.match(emojiRe);
+        if (!matches || matches.length < 1 || matches.length > 3) continue;
+        if (compact.replace(emojiRe, '').length > 0) continue;
+        var cs = window.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        if (parseFloat(cs.opacity || '1') <= 0) continue;
+        var fontSize = parseFloat(cs.fontSize || '0');
+        if (fontSize < 28) continue;
+        var rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          count++;
+        }
+      }
+    } catch (_) {}
+    return count;
+  }
+
+  function runVisualHealthCheck() {
+    if (healthSent) return;
+    healthSent = true;
+    try {
+      var rootEl = document.getElementById('root');
+      var measureEl = rootEl || document.body;
+      var rect = measureEl ? measureEl.getBoundingClientRect() : { height: 0 };
+      var rootHeight = Math.round(rect.height || 0);
+      var isEmptyRoot = rootEl
+        ? (rootHeight <= 0 || rootEl.childElementCount === 0)
+        : (rootHeight <= 0);
+
+      var docEl = document.documentElement;
+      var scrollW = docEl ? docEl.scrollWidth : 0;
+      var clientW = docEl ? docEl.clientWidth : window.innerWidth;
+      var horizontalOverflowPx = Math.max(0, Math.round(scrollW - clientW));
+      var hasHorizontalOverflow = horizontalOverflowPx > 4;
+
+      var brokenImages = [];
+      var seenBroken = {};
+      var imgs = document.querySelectorAll('img');
+      for (var i = 0; i < imgs.length && brokenImages.length < 5; i++) {
+        var img = imgs[i];
+        var srcAttr = (img.getAttribute('src') || img.currentSrc || '').slice(0, 140);
+        var failed = (img.complete && img.naturalWidth === 0) || Boolean(srcAttr && erroredImageSrcs[srcAttr.slice(0, 160)]);
+        if (failed) {
+          var key = srcAttr || ('img-' + i);
+          if (!seenBroken[key]) {
+            seenBroken[key] = true;
+            brokenImages.push({
+              src: srcAttr || '(empty src)',
+              alt: (img.getAttribute('alt') || '').slice(0, 40)
+            });
+          }
+        }
+      }
+
+      var loadedFontsCount = 0;
+      var loadedFontFamilies = [];
+      var seenFamilies = {};
+      if (document.fonts && typeof document.fonts.forEach === 'function') {
+        document.fonts.forEach(function(face) {
+          if (face && face.status === 'loaded') {
+            loadedFontsCount++;
+            var fam = String(face.family || '').replace(/^["']|["']$/g, '').trim();
+            if (fam && !seenFamilies[fam] && loadedFontFamilies.length < 10) {
+              seenFamilies[fam] = true;
+              loadedFontFamilies.push(fam);
+            }
+          }
+        });
+      }
+
+      post('visual_health', {
+        rootHeight: rootHeight,
+        isEmptyRoot: isEmptyRoot,
+        horizontalOverflowPx: horizontalOverflowPx,
+        hasHorizontalOverflow: hasHorizontalOverflow,
+        brokenImages: brokenImages,
+        loadedFontsCount: loadedFontsCount,
+        loadedFontFamilies: loadedFontFamilies,
+        cspViolationCount: cspViolations.length,
+        cspViolations: cspViolations.slice(0, 5),
+        largeEmojiNodesCount: countLargeEmojiNodes(),
+        viewportWidth: window.innerWidth || clientW || 0,
+        viewportHeight: window.innerHeight || 0,
+        timestamp: Date.now()
+      });
+    } catch (_) {}
+  }
+
+  function scheduleVisualHealthCheck() {
+    window.setTimeout(runVisualHealthCheck, 650);
+  }
+`
+    : `
+  function scheduleVisualHealthCheck() {}
+`;
   const inspectBlock = enableInspect
     ? `
   var inspectEnabled = false;
@@ -635,6 +1123,7 @@ function buildBridgeScript(
 
   return `
 (function() {
+  window.__SNAP_SANDBOX__ = true;
   var TOKEN = ${JSON.stringify(renderToken)};
   var TARGET_ORIGIN = ${JSON.stringify(safeOrigin)};
   var consoleCount = 0;
@@ -658,9 +1147,10 @@ function buildBridgeScript(
       stack: err.stack ? String(err.stack) : ''
     };
   }
-
+${telemetryBlock}
   window.__SNAP_REPORT_READY__ = function() {
     post('ready', { timestamp: Date.now() });
+    scheduleVisualHealthCheck();
   };
 
   window.__SNAP_REPORT_ERROR__ = function(err) {
@@ -815,21 +1305,51 @@ function compileHtmlStack(
   renderToken: string,
   theme: 'dark' | 'light',
   enableInspect: boolean,
+  enableTelemetry: boolean,
 ): SandboxCompileResult {
   const warnings: string[] = [];
   const rawHtml = fileMap.get(entryPath) ?? '';
   const entryDir = dirname(entryPath);
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, false);
-  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect);
+  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect, enableTelemetry);
+  const fontFacesCss = buildSandboxFontFacesCss(origin);
+  const baseStyleCss = buildSandboxBaseStyleCss(theme);
+  const tailwindConfigCss = buildSandboxTailwindConfigCss();
 
   // 先在原始源码上按真实行号注入定位标记，避免后续内联脚本/头标签导致行号偏移
   let html = enableInspect ? injectHtmlSourceLocs(rawHtml, entryPath, 1) : rawHtml;
 
-  // 移除可能触发 CSP 报错的外网 CDN 脚本（如 cdn.tailwindcss.com）
+  // 移除可能触发 CSP 报错的外网 CDN 脚本与 Google Fonts 外链（由离线字体别名与内置 Tailwind 承接）
   html = html.replace(
     /<script[^>]+src=["']https?:\/\/cdn\.tailwindcss\.com[^"']*["'][^>]*>\s*<\/script>/gi,
     '',
+  );
+  html = html.replace(
+    /<link\b[^>]+href=["']https?:\/\/fonts\.(?:googleapis|gstatic)\.com[^"']*["'][^>]*>/gi,
+    '',
+  );
+
+  // 清洗内联 <style> 中的未分层全局 reset，防止覆盖 Tailwind v4 @layer utilities
+  html = html.replace(
+    /<style\b([^>]*)>([\s\S]*?)<\/style>/gi,
+    (full, attrs: string, body: string) => {
+      if (/type\s*=\s*["']text\/tailwindcss["']/i.test(attrs)) {
+        const cleaned = body
+          .replace(/@import\s+(?:url\([^)]*\)|["'][^"']+["'])[^;]*;?/gi, '')
+          .replace(/@tailwind\s+(?:base|components|utilities)\s*;?/gi, '')
+          .trim();
+        return cleaned ? `<style type="text/tailwindcss">${escapeInlineStyle(cleaned)}</style>` : '';
+      }
+      if (!body.trim()) return full;
+      const { plainCss, tailwindCss } = sanitizeUserCss(body);
+      const tags: string[] = [];
+      if (plainCss) tags.push(`<style${attrs}>${escapeInlineStyle(plainCss)}</style>`);
+      if (tailwindCss) {
+        tags.push(`<style type="text/tailwindcss">${escapeInlineStyle(tailwindCss)}</style>`);
+      }
+      return tags.join('\n');
+    },
   );
 
   // 内联相对路径样式表 <link rel="stylesheet" href="...">
@@ -899,9 +1419,30 @@ function compileHtmlStack(
     },
   );
 
-  // 若用户存在未显式引用的同目录 styles.css / style.css，自动兜底注入
+  // 若 <html> 存在但未显式指定 dark / light 类，则补充宿主当前主题类
+  html = html.replace(/<html(\b[^>]*)>/i, (full, attrs: string) => {
+    const classMatch = /\bclass\s*=\s*(["'])([^"']*)\1/i.exec(attrs);
+    if (classMatch) {
+      const classes = classMatch[2].split(/\s+/).filter(Boolean);
+      if (classes.includes('dark') || classes.includes('light')) {
+        return full;
+      }
+      const nextAttrs = attrs.replace(
+        /\bclass\s*=\s*(["'])([^"']*)\1/i,
+        `class=${classMatch[1]}${classMatch[2]} ${theme}${classMatch[1]}`,
+      );
+      return `<html${nextAttrs}>`;
+    }
+    return `<html${attrs} class="${theme}">`;
+  });
+
+  // 按严格级联顺序注入：@layer 声明 -> 离线字体 -> @layer base 语义底座 -> Tailwind v4 配置 -> 桥接与运行时
   const headInject = [
     `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
+    `<style data-snap-layers>@layer theme, base, components, utilities;</style>`,
+    `<style data-snap-fonts>${escapeInlineStyle(fontFacesCss)}</style>`,
+    `<style data-snap-base>${escapeInlineStyle(baseStyleCss)}</style>`,
+    `<style type="text/tailwindcss">${escapeInlineStyle(tailwindConfigCss)}</style>`,
     `<script>${escapeInlineScript(bridgeScript)}</script>`,
     `<script src="${tailwindUrl}"></script>`,
   ].join('\n');
@@ -941,7 +1482,7 @@ ${html}
     html = `${html}\n${readyScript}`;
   }
 
-  return { srcdoc: rewriteVirtualAssetUrls(html, origin), warnings };
+  return { srcdoc: rewriteSandboxAssetUrls(html, origin, theme), warnings };
 }
 
 function getLoaderFromPath(filePath: string): esbuild.Loader {
@@ -959,10 +1500,12 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import * as UserModule from ${JSON.stringify(entryFilePath)};
 
+// 通过浅拷贝读取导出，避免入口仅使用 export default 时 esbuild 发出静态属性缺失噪声告警
+const mod = Object.assign({}, UserModule);
 const UserApp =
-  UserModule.default ||
-  UserModule.App ||
-  Object.values(UserModule).find((v) => typeof v === 'function');
+  mod['default'] ||
+  mod['App'] ||
+  Object.values(mod).find((v) => typeof v === 'function');
 
 class SnapErrorBoundary extends React.Component {
   constructor(props) {
@@ -1031,10 +1574,11 @@ function buildVueBootstrapSource(entryFilePath: string): string {
 import { createApp } from 'vue';
 import * as UserModule from ${JSON.stringify(entryFilePath)};
 
+const mod = Object.assign({}, UserModule);
 const UserApp =
-  UserModule.default ||
-  UserModule.App ||
-  Object.values(UserModule).find((v) => v && (typeof v === 'object' || typeof v === 'function'));
+  mod['default'] ||
+  mod['App'] ||
+  Object.values(mod).find((v) => v && (typeof v === 'object' || typeof v === 'function'));
 
 if (!UserApp) {
   throw new Error('未在入口文件 ${entryFilePath} 中找到默认导出的 Vue 组件');
@@ -1099,6 +1643,7 @@ export async function compileSandboxHtml(
     renderToken,
     theme = 'dark',
     enableInspect = false,
+    enableTelemetry = enableInspect,
   } = input;
   const origin = window.location.origin;
   const fileMap = buildFrontendFileMap(files);
@@ -1113,7 +1658,15 @@ export async function compileSandboxHtml(
   }
 
   if (frontendStack === 'html') {
-    return compileHtmlStack(fileMap, resolvedEntry, origin, renderToken, theme, enableInspect);
+    return compileHtmlStack(
+      fileMap,
+      resolvedEntry,
+      origin,
+      renderToken,
+      theme,
+      enableInspect,
+      enableTelemetry,
+    );
   }
 
   const esbuildApi = await getEsbuild();
@@ -1387,10 +1940,13 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
   const vendorUrl = `${origin}/sandbox/vendor.js`;
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, frontendStack === 'vue-ts');
-  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect);
-  const resolvedPlainCss = rewriteVirtualAssetUrls(plainStyles.join('\n\n'), origin);
-  const resolvedTailwindCss = rewriteVirtualAssetUrls(tailwindStyles.join('\n\n'), origin);
-  const resolvedBundledCode = rewriteVirtualAssetUrls(bundledCode, origin);
+  const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect, enableTelemetry);
+  const fontFacesCss = buildSandboxFontFacesCss(origin);
+  const baseStyleCss = buildSandboxBaseStyleCss(theme);
+  const tailwindConfigCss = buildSandboxTailwindConfigCss();
+  const resolvedPlainCss = rewriteSandboxAssetUrls(plainStyles.join('\n\n'), origin, theme);
+  const resolvedTailwindCss = rewriteSandboxAssetUrls(tailwindStyles.join('\n\n'), origin, theme);
+  const resolvedBundledCode = rewriteSandboxAssetUrls(bundledCode, origin, theme);
 
   const srcdoc = `<!doctype html>
 <html lang="zh-CN" class="${theme}">
@@ -1398,9 +1954,10 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
-  <style>
-    html, body, #root { margin: 0; padding: 0; min-height: 100%; }
-  </style>
+  <style data-snap-layers>@layer theme, base, components, utilities;</style>
+  <style data-snap-fonts>${escapeInlineStyle(fontFacesCss)}</style>
+  <style data-snap-base>${escapeInlineStyle(baseStyleCss)}</style>
+  <style type="text/tailwindcss">${escapeInlineStyle(tailwindConfigCss)}</style>
   ${resolvedPlainCss ? `<style>${escapeInlineStyle(resolvedPlainCss)}</style>` : ''}
   ${
     resolvedTailwindCss
