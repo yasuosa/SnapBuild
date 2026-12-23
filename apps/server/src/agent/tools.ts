@@ -27,6 +27,7 @@ import {
   type StockOrientation,
 } from '../services/mediaAssetService.js';
 import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
+import { autoFormatDenseWorkspaceFiles } from '../services/codeFormatter.js';
 import { runSkillScript } from './skillScriptRunner.js';
 import type { VirtualWorkspace } from './virtualWorkspace.js';
 import {
@@ -1108,20 +1109,36 @@ export async function executeAgentTool(
 
       case 'verify_build': {
         const entryFile = asString(args.entry_file ?? args.entryFile).trim() || undefined;
+        // 预检前自动用 Prettier 就地格式化密排/单行压缩文件，100% 保留原有逻辑并消除无意义的整文件重写
+        const autoFormatRes = await autoFormatDenseWorkspaceFiles(ctx.workspace);
         const result = await verifyBuild({
           files: ctx.workspace.getFileMap(),
           frontendStack: ctx.frontendStack,
           backendStack: ctx.backendStack,
           entryFile,
           qualityMode: 'agent',
+          autoFormattedPaths: autoFormatRes.formattedPaths,
         });
 
+        const formattedHint =
+          autoFormatRes.formatted.length > 0
+            ? `（已自动格式化 ${autoFormatRes.formatted
+                .map((f) => `${f.path} ${f.beforeLines}→${f.afterLines}行`)
+                .join('、')}）`
+            : '';
         const warningCount = result.warnings.length;
         const summary = result.ok
           ? warningCount > 0
-            ? `编译预检通过，含 ${warningCount} 条质量提醒（入口：${result.entryFile}，${result.durationMs}ms）`
-            : `编译预检通过（入口：${result.entryFile}，${result.durationMs}ms）`
+            ? `编译预检通过${formattedHint}，含 ${warningCount} 条质量提醒（入口：${result.entryFile}，${result.durationMs}ms）`
+            : `编译预检通过${formattedHint}（入口：${result.entryFile}，${result.durationMs}ms）`
           : `编译与质量预检发现 ${result.errors.length} 处阻塞问题（${result.durationMs}ms）`;
+
+        const formattedBlock =
+          autoFormatRes.formatted.length > 0
+            ? `\n已自动使用 Prettier 就地格式化密排源码（逻辑完全保留，无需重写）：${autoFormatRes.formatted
+                .map((f) => `${f.path}（${f.beforeLines} 行 → ${f.afterLines} 行）`)
+                .join('、')}`
+            : '';
 
         const warningsBlock =
           warningCount > 0
@@ -1132,11 +1149,11 @@ export async function executeAgentTool(
             : '';
 
         const llmOutput = result.ok
-          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${warningsBlock}`
+          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${formattedBlock}${warningsBlock}`
           : `verify_build 失败，共 ${result.errors.length} 处阻塞错误，请立刻定位修复后重新调用 verify_build：\n${result.errors
               .slice(0, 12)
               .map((e, i) => `${i + 1}. ${e}`)
-              .join('\n')}${warningsBlock}`;
+              .join('\n')}${formattedBlock}${warningsBlock}`;
 
         return {
           ok: result.ok,

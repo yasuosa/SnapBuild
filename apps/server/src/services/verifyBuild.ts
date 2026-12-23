@@ -30,6 +30,8 @@ export interface VerifyBuildInput {
   backendStack: BackendStack;
   entryFile?: string | null;
   qualityMode?: VerifyQualityMode;
+  /** 已在本次预检前经 Prettier 自动格式化过的文件路径集合，避免合法不可拆长行引发无意义重写 */
+  autoFormattedPaths?: ReadonlySet<string>;
 }
 
 export interface VerifyBuildResult {
@@ -123,6 +125,88 @@ function hasCodeCompressionSignal(cleaned: string, filePath: string): boolean {
   return false;
 }
 
+export interface MinifiedFileDetection {
+  isMinified: boolean;
+  isWholeFileDense: boolean;
+  byteLen: number;
+  lineCount: number;
+  avgChars: number;
+  offendingLines: Array<{ lineNo: number; length: number }>;
+}
+
+/**
+ * 判断代码/样式文件是否被压缩为超长密排单行（与 Prettier 自动格式化器共享同一判定标准）。
+ */
+export function detectMinifiedCodeFile(filePath: string, content: string): MinifiedFileDetection {
+  const lower = filePath.toLowerCase();
+  const isCodeFile = /\.(?:tsx|ts|jsx|js|mjs|vue|html)$/i.test(lower);
+  const isCssFile = lower.endsWith('.css');
+  if ((!isCodeFile && !isCssFile) || /\.min\.(?:js|css)$/i.test(lower)) {
+    return {
+      isMinified: false,
+      isWholeFileDense: false,
+      byteLen: 0,
+      lineCount: 0,
+      avgChars: 0,
+      offendingLines: [],
+    };
+  }
+
+  const cleaned = stripBlobLiteralsForLineMetrics(content);
+  const byteLen = Buffer.byteLength(cleaned, 'utf8');
+  if (byteLen <= 2000) {
+    return {
+      isMinified: false,
+      isWholeFileDense: false,
+      byteLen,
+      lineCount: 0,
+      avgChars: 0,
+      offendingLines: [],
+    };
+  }
+
+  const rawLines = cleaned.split(/\r?\n/);
+  const nonEmptyEntries: Array<{ lineNo: number; line: string }> = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i] ?? '';
+    if (line.trim().length > 0) {
+      nonEmptyEntries.push({ lineNo: i + 1, line });
+    }
+  }
+  const lineCount = Math.max(1, nonEmptyEntries.length);
+  const avgChars = Math.round(cleaned.length / lineCount);
+  const compressedLongLines = nonEmptyEntries.filter(
+    ({ line }) =>
+      line.length > 900 &&
+      (/(?:;\s*(?:const|let|var|return|function|export|import|if|for)\b|(?:<\/[A-Za-z][^>]*>\s*<[A-Za-z][^>]*>){3,})/.test(
+        line,
+      ) ||
+        (isCssFile && (line.match(/\{[^}]+\}/g)?.length ?? 0) >= 4)),
+  );
+  const isWholeFileDense = avgChars > 180 && hasCodeCompressionSignal(cleaned, filePath);
+  const isMinified =
+    isWholeFileDense ||
+    compressedLongLines.length >= 2 ||
+    (compressedLongLines.length >= 1 && lineCount <= 35);
+
+  const offendingEntries = (
+    compressedLongLines.length > 0
+      ? compressedLongLines
+      : [...nonEmptyEntries]
+          .filter((e) => e.line.length >= 240)
+          .sort((a, b) => b.line.length - a.line.length)
+  ).slice(0, 5);
+
+  return {
+    isMinified,
+    isWholeFileDense,
+    byteLen,
+    lineCount,
+    avgChars,
+    offendingLines: offendingEntries.map((e) => ({ lineNo: e.lineNo, length: e.line.length })),
+  };
+}
+
 /**
  * 零磁盘、确定性静态质量门禁（<5ms），捕获单行压缩源码、未做沙箱判断的本地 fetch、
  * Emoji 充当大图/头像、Recharts 无高度塌陷以及过度框套框/缺少根背景问题。
@@ -132,6 +216,7 @@ export function runStaticQualityChecks(
   resolvedEntry: string,
   backendStack: BackendStack,
   qualityMode: VerifyQualityMode = 'warn_only',
+  autoFormattedPaths?: ReadonlySet<string>,
 ): {
   qualityErrors: string[];
   qualityWarnings: string[];
@@ -167,56 +252,21 @@ export function runStaticQualityChecks(
     const isMarkupFile = /\.(?:tsx|jsx|vue|html)$/i.test(lower);
 
     // 1. 单行压缩 / 畸形密排文件守卫（避免误伤正常多行 Tailwind 长行，并精确报告违规行号）
-    if ((isCodeFile || isCssFile) && !/\.min\.(?:js|css)$/i.test(lower)) {
-      const cleaned = stripBlobLiteralsForLineMetrics(content);
-      const byteLen = Buffer.byteLength(cleaned, 'utf8');
-      if (byteLen > 2000) {
-        const rawLines = cleaned.split(/\r?\n/);
-        const nonEmptyEntries: Array<{ lineNo: number; line: string }> = [];
-        for (let i = 0; i < rawLines.length; i++) {
-          const line = rawLines[i] ?? '';
-          if (line.trim().length > 0) {
-            nonEmptyEntries.push({ lineNo: i + 1, line });
-          }
-        }
-        const lineCount = Math.max(1, nonEmptyEntries.length);
-        const avgChars = Math.round(cleaned.length / lineCount);
-        const compressedLongLines = nonEmptyEntries.filter(
-          ({ line }) =>
-            line.length > 900 &&
-            (/(?:;\s*(?:const|let|var|return|function|export|import|if|for)\b|(?:<\/[A-Za-z][^>]*>\s*<[A-Za-z][^>]*>){3,})/.test(
-              line,
-            ) ||
-              (isCssFile && (line.match(/\{[^}]+\}/g)?.length ?? 0) >= 4)),
-        );
-        const isWholeFileDense = avgChars > 180 && hasCodeCompressionSignal(cleaned, filePath);
-        const isMinified =
-          isWholeFileDense ||
-          compressedLongLines.length >= 2 ||
-          (compressedLongLines.length >= 1 && lineCount <= 35);
-
-        if (isMinified) {
-          const offendingLines = (
-            compressedLongLines.length > 0
-              ? compressedLongLines
-              : [...nonEmptyEntries]
-                  .filter((e) => e.line.length >= 240)
-                  .sort((a, b) => b.line.length - a.line.length)
-          ).slice(0, 5);
-          const lineLocHint =
-            offendingLines.length > 0
-              ? `；超长行：${offendingLines.map((e) => `L${e.lineNo}(${e.line.length}字符)`).join('、')}`
-              : '';
-          const fixAction =
-            !isWholeFileDense && offendingLines.length > 0
-              ? '请仅使用 `replace_lines` 或 `patch_file` 对上述超长行拆行，无需重写整个文件。'
-              : '请重新格式化为清晰的多行缩进代码，并按职责拆分独立组件或数据模块。';
-          pushBlockingOrWarn(
-            `[QUALITY:MINIFIED] ${filePath} 疑似被压缩成超长单行（${byteLen} 字节 / ${lineCount} 行，均行 ${avgChars} 字符${lineLocHint}）。${fixAction}`,
-            true,
-          );
-        }
-      }
+    const minifiedCheck = detectMinifiedCodeFile(filePath, content);
+    if (minifiedCheck.isMinified) {
+      const lineLocHint =
+        minifiedCheck.offendingLines.length > 0
+          ? `；超长行：${minifiedCheck.offendingLines.map((e) => `L${e.lineNo}(${e.length}字符)`).join('、')}`
+          : '';
+      const fixAction =
+        !minifiedCheck.isWholeFileDense && minifiedCheck.offendingLines.length > 0
+          ? '请仅使用 `replace_lines` 或 `patch_file` 对上述超长行拆行，无需重写整个文件。'
+          : '请重新格式化为清晰的多行缩进代码，并按职责拆分独立组件或数据模块。';
+      const alreadyAutoFormatted = Boolean(autoFormattedPaths?.has(filePath));
+      pushBlockingOrWarn(
+        `[QUALITY:MINIFIED] ${filePath} 疑似被压缩成超长单行（${minifiedCheck.byteLen} 字节 / ${minifiedCheck.lineCount} 行，均行 ${minifiedCheck.avgChars} 字符${lineLocHint}）。${fixAction}`,
+        !alreadyAutoFormatted,
+      );
     }
 
     // 2. 全栈离线沙箱 CSP 违规 fetch 守卫
@@ -912,6 +962,7 @@ if (App && typeof document !== 'undefined') {
       resolvedEntry,
       input.backendStack,
       qualityMode,
+      input.autoFormattedPaths,
     );
     warnings.push(...qualityWarnings);
 

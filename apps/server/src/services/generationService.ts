@@ -119,6 +119,7 @@ import {
   resolveSkillsForGeneration,
 } from './skillService.js';
 import { verifyBuild } from './verifyBuild.js';
+import { autoFormatDenseWorkspaceFiles } from './codeFormatter.js';
 import {
   formatRenderCriticFeedbackMessage,
   runRenderCritic,
@@ -4760,8 +4761,9 @@ export async function executeGenerationStream(
       return;
     }
 
-    // 降级层 4：达到步数上限或收尾前存在未验证文件变更 -> 补跑 verify_build 后正常落库不丢代码
+    // 降级层 4：达到步数上限或收尾前存在未验证文件变更 -> 自动排版并补跑 verify_build 后正常落库不丢代码
     if (!hasRunVerifySinceLastEdit) {
+      await autoFormatDenseWorkspaceFiles(workspace);
       const verifyRes = await verifyBuild({
         files: workspace.getFileMap(),
         frontendStack,
