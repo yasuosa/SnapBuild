@@ -2,6 +2,7 @@ import * as esbuild from 'esbuild';
 import {
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
+  resolveBuiltinUiKitImport,
   transformVueSfc,
   type BackendStack,
   type FrontendStack,
@@ -705,6 +706,7 @@ export async function verifyBuild(input: VerifyBuildInput): Promise<VerifyBuildR
   }
 
   const frontendRoot = detectFrontendRoot(fileMap, resolvedEntry, input.backendStack);
+  const isReactStack = input.frontendStack === 'react-ts' || input.frontendStack === 'react-js';
   const warnings: string[] = [];
   const virtualEntryId =
     input.frontendStack === 'vue-ts' ? 'snap-verify:entry.ts' : 'snap-verify:entry.tsx';
@@ -787,6 +789,15 @@ if (App && typeof document !== 'undefined') {
               namespace: 'snap-vfs',
             };
           }
+          if (isReactStack) {
+            const builtinUiKitKey = resolveBuiltinUiKitImport(specifier);
+            if (builtinUiKitKey) {
+              return {
+                path: builtinUiKitKey,
+                namespace: 'snap-ui-kit',
+              };
+            }
+          }
           return {
             errors: [
               {
@@ -808,6 +819,12 @@ if (App && typeof document !== 'undefined') {
       // 使用 CommonJS stub 兼容默认导出与任意具名导入，避免白名单依赖误报导出错误
       build.onLoad({ filter: /.*/, namespace: 'snap-vendor' }, (args) => ({
         contents: `module.exports = globalThis.__SNAP_VENDOR__?.[${JSON.stringify(args.path)}] ?? {};`,
+        loader: 'js',
+      }));
+
+      // 内置 shadcn/ui 组件虚拟桩，与前端沙箱 window.__SNAP_UI__ 严格对齐
+      build.onLoad({ filter: /.*/, namespace: 'snap-ui-kit' }, (args) => ({
+        contents: `module.exports = globalThis.__SNAP_UI__?.[${JSON.stringify(args.path)}] ?? {};`,
         loader: 'js',
       }));
 

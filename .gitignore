@@ -11,9 +11,11 @@ data/
 *.sqlite-shm
 .snapbuild-dev-memory.md
 apps/web/public/sandbox/vendor.js
+apps/web/public/sandbox/ui-kit.js
 apps/web/public/sandbox/esbuild.wasm
 apps/web/public/sandbox/tailwindcss-browser.js
 apps/web/public/sandbox/fonts/
+apps/web/public/sandbox/fonts/cjk/
 *.log
 .DS_Store
 Thumbs.db

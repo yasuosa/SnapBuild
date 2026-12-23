@@ -24,6 +24,7 @@ import {
   toggleUserByokMode,
   updateUserByokProvider,
 } from '../services/byokService.js';
+import { imageConfigService } from '../services/imageConfigService.js';
 import { modelRoutingService } from '../services/modelRoutingService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
@@ -153,6 +154,7 @@ export function createSettingsRoutes(): Hono {
       allowUserByok,
       modelRouting: modelRoutingService.getConfig(db),
       speechCapabilities: modelRoutingService.resolveSpeechCapabilities(db),
+      mediaCapabilities: imageConfigService.getCapabilities(db),
     };
     return c.json(body);
   });

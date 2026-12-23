@@ -1,6 +1,8 @@
 import type * as esbuild from 'esbuild-wasm';
 import {
   getDefaultEntryFile,
+  resolveBuiltinUiKitImport,
+  SANDBOX_UI_KIT_COMPONENTS,
   SANDBOX_VENDOR_PACKAGES,
   transformVueSfc,
   type BackendStack,
@@ -53,6 +55,7 @@ export interface SandboxCompileInput {
   theme?: 'dark' | 'light';
   enableInspect?: boolean;
   enableTelemetry?: boolean;
+  enableCjkFonts?: boolean;
 }
 
 export interface SandboxCompileResult {
@@ -1306,6 +1309,7 @@ function compileHtmlStack(
   theme: 'dark' | 'light',
   enableInspect: boolean,
   enableTelemetry: boolean,
+  enableCjkFonts: boolean,
 ): SandboxCompileResult {
   const warnings: string[] = [];
   const rawHtml = fileMap.get(entryPath) ?? '';
@@ -1313,7 +1317,7 @@ function compileHtmlStack(
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, false);
   const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect, enableTelemetry);
-  const fontFacesCss = buildSandboxFontFacesCss(origin);
+  const fontFacesCss = buildSandboxFontFacesCss(origin, { enableCjkFonts });
   const baseStyleCss = buildSandboxBaseStyleCss(theme);
   const tailwindConfigCss = buildSandboxTailwindConfigCss();
 
@@ -1644,6 +1648,7 @@ export async function compileSandboxHtml(
     theme = 'dark',
     enableInspect = false,
     enableTelemetry = enableInspect,
+    enableCjkFonts = true,
   } = input;
   const origin = window.location.origin;
   const fileMap = buildFrontendFileMap(files);
@@ -1666,6 +1671,7 @@ export async function compileSandboxHtml(
       theme,
       enableInspect,
       enableTelemetry,
+      enableCjkFonts,
     );
   }
 
@@ -1673,6 +1679,8 @@ export async function compileSandboxHtml(
   const frontendRoot = detectFrontendRoot(fileMap, resolvedEntry, backendStack);
   const collectedCss = new Map<string, string>();
   const warnings: string[] = [];
+  const isReactStack = frontendStack === 'react-ts' || frontendStack === 'react-js';
+  let usedBuiltinUiKit = false;
 
   const virtualEntryId = frontendStack === 'vue-ts' ? 'snap-entry:main.ts' : 'snap-entry:main.tsx';
   const bootstrapCode =
@@ -1732,7 +1740,7 @@ export async function compileSandboxHtml(
           };
         }
 
-        // @/ 别名映射当前前端根 src/
+        // @/ 别名映射当前前端根 src/（工作区同名文件始终优先生效，未命中时回落至内置 26 个 UI Kit 组件）
         if (specifier.startsWith('@/')) {
           const subPath = specifier.slice(2);
           const primaryCandidate = `${frontendRoot}src/${subPath}`;
@@ -1746,10 +1754,20 @@ export async function compileSandboxHtml(
               namespace: 'snap-vfs',
             };
           }
+          if (isReactStack) {
+            const builtinUiKitKey = resolveBuiltinUiKitImport(specifier);
+            if (builtinUiKitKey) {
+              usedBuiltinUiKit = true;
+              return {
+                path: builtinUiKitKey,
+                namespace: 'snap-ui-kit',
+              };
+            }
+          }
           return {
             errors: [
               {
-                text: `无法解析别名路径 "${specifier}"（已尝试 ${primaryCandidate}）`,
+                text: `无法解析别名路径 "${specifier}"（已尝试 ${primaryCandidate}；内置 UI 组件支持 @/lib/utils 及 @/components/ui/{${SANDBOX_UI_KIT_COMPONENTS.slice(0, 6).join(', ')}, ...}）`,
               },
             ],
           };
@@ -1823,6 +1841,12 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
           loader: 'js',
         };
       });
+
+      // 3b. 内置 shadcn/ui 组件从 window.__SNAP_UI__ 同步加载（共享 vendor.js 唯一 React 19 实例）
+      build.onLoad({ filter: /.*/, namespace: 'snap-ui-kit' }, (args) => ({
+        contents: `module.exports = window.__SNAP_UI__[${JSON.stringify(args.path)}];`,
+        loader: 'js',
+      }));
 
       // 4. 加载虚拟文件系统源码：CSS 收集，TS/JSX/Vue 转换并注入死循环保护
       build.onLoad({ filter: /.*/, namespace: 'snap-vfs' }, async (args) => {
@@ -1938,10 +1962,11 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
 
   // 隔离 srcdoc iframe origin 为 null，必须使用宿主绝对地址加载离线静态资源与签名上传图片素材
   const vendorUrl = `${origin}/sandbox/vendor.js`;
+  const uiKitUrl = `${origin}/sandbox/ui-kit.js`;
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
   const csp = buildCspContent(origin, frontendStack === 'vue-ts');
   const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect, enableTelemetry);
-  const fontFacesCss = buildSandboxFontFacesCss(origin);
+  const fontFacesCss = buildSandboxFontFacesCss(origin, { enableCjkFonts });
   const baseStyleCss = buildSandboxBaseStyleCss(theme);
   const tailwindConfigCss = buildSandboxTailwindConfigCss();
   const resolvedPlainCss = rewriteSandboxAssetUrls(plainStyles.join('\n\n'), origin, theme);
@@ -1967,6 +1992,7 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
   <script>${escapeInlineScript(bridgeScript)}</script>
   <script src="${tailwindUrl}"></script>
   <script src="${vendorUrl}"></script>
+  ${usedBuiltinUiKit ? `<script src="${uiKitUrl}"></script>` : ''}
 </head>
 <body>
   <div id="root"></div>

@@ -112,6 +112,7 @@ import {
   releaseReservedRunQuota,
 } from './quotaService.js';
 import { siteConfigService } from './siteConfigService.js';
+import { MAX_MEDIA_IMAGES_PER_RUN, MediaRunBudget } from './mediaAssetService.js';
 import {
   MAX_EXPLICIT_SKILLS,
   readSkillBundleFile,
@@ -892,6 +893,25 @@ export async function executeGenerationStream(
     );
     const loadedStyleSkills = new Set<string>();
     const readSkillResourcePaths = new Set<string>();
+    const mediaBudget = new MediaRunBudget(MAX_MEDIA_IMAGES_PER_RUN);
+    const registerGeneratedImageAssets = (
+      assets: LLMSessionImageAsset[] | undefined,
+    ): boolean => {
+      if (!assets || assets.length === 0) {
+        return false;
+      }
+      let addedAny = false;
+      for (const asset of assets) {
+        if (!sessionImageAssets.some((existing) => existing.id === asset.id)) {
+          sessionImageAssets.push(asset);
+          addedAny = true;
+        }
+        if (!attachmentIds.includes(asset.id)) {
+          attachmentIds.push(asset.id);
+        }
+      }
+      return addedAny;
+    };
     for (const s of explicitSkills) {
       usedSkills.add(s.slug);
       if (s.slug.startsWith('ui-style-')) {
@@ -2649,6 +2669,7 @@ export async function executeGenerationStream(
       let stepRanVerifyFailed = false;
       let stepExecutedQuestion = false;
       let stepLoadedNewSkill = false;
+      let stepGeneratedMedia = false;
       let pausedForQuestion = false;
       const stepProse = (
         step1Parser ? step1Parser.getExplanationText() : activeState.currentStepProse
@@ -2666,6 +2687,12 @@ export async function executeGenerationStream(
         !activeMcpRouteMap.has(call.name) &&
         !activePluginRouteMap.has(call.name) &&
         READ_ONLY_TOOLS.has(call.name);
+
+      const isParallelSafeBuiltinCall = (call: LLMToolCall): boolean =>
+        isReadOnlyBuiltinCall(call) ||
+        (!activeMcpRouteMap.has(call.name) &&
+          !activePluginRouteMap.has(call.name) &&
+          (call.name === 'generate_image' || call.name === 'search_stock_image'));
 
       const primaryAskIdx = executedCalls.findIndex((call) => call.name === 'ask_user_question');
       const shouldPartitionAskTurn =
@@ -2709,10 +2736,13 @@ export async function executeGenerationStream(
                 workspace,
                 frontendStack,
                 backendStack,
+                sessionId: session.id,
+                messageId: assistantMessage.id,
                 ownerId,
                 allowUserSkillScripts,
                 availableSkillSlugs: catalogSlugs,
                 loadedStyleSkills,
+                mediaBudget,
                 attachments: attachmentTextFiles,
                 imageAttachments: sessionImageAssets,
                 signal: abortController.signal,
@@ -2963,11 +2993,11 @@ export async function executeGenerationStream(
       } else {
         const executionBatches: Array<{ parallel: boolean; calls: LLMToolCall[] }> = [];
         for (const call of executedCalls) {
-          const readOnly = isReadOnlyBuiltinCall(call);
+          const canParallel = isParallelSafeBuiltinCall(call);
           const prev = executionBatches[executionBatches.length - 1];
-          if (readOnly && prev && prev.parallel) {
+          if (canParallel && prev && prev.parallel) {
             prev.calls.push(call);
-          } else if (readOnly) {
+          } else if (canParallel) {
             executionBatches.push({ parallel: true, calls: [call] });
           } else {
             executionBatches.push({ parallel: false, calls: [call] });
@@ -3008,10 +3038,13 @@ export async function executeGenerationStream(
                   workspace,
                   frontendStack,
                   backendStack,
+                  sessionId: session.id,
+                  messageId: assistantMessage.id,
                   ownerId,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
                   loadedStyleSkills,
+                  mediaBudget,
                   attachments: attachmentTextFiles,
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
@@ -3037,6 +3070,9 @@ export async function executeGenerationStream(
               }
               if (toolRes.loadedSkillResourcePath) {
                 readSkillResourcePaths.add(toolRes.loadedSkillResourcePath);
+              }
+              if (registerGeneratedImageAssets(toolRes.generatedImageAssets)) {
+                stepGeneratedMedia = true;
               }
 
               await emit({
@@ -3356,10 +3392,13 @@ export async function executeGenerationStream(
                   workspace,
                   frontendStack,
                   backendStack,
+                  sessionId: session.id,
+                  messageId: assistantMessage.id,
                   ownerId,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
                   loadedStyleSkills,
+                  mediaBudget,
                   attachments: attachmentTextFiles,
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
@@ -3384,6 +3423,9 @@ export async function executeGenerationStream(
             }
             if (toolRes.loadedSkillResourcePath) {
               readSkillResourcePaths.add(toolRes.loadedSkillResourcePath);
+            }
+            if (registerGeneratedImageAssets(toolRes.generatedImageAssets)) {
+              stepGeneratedMedia = true;
             }
 
             if (toolRes.tasksUpdate && toolRes.tasksUpdate.length > 0) {
@@ -3530,6 +3572,7 @@ export async function executeGenerationStream(
           loadedNewSkill: stepLoadedNewSkill,
           verifyPassed: stepRanVerifyOk,
           executedQuestion: stepExecutedQuestion,
+          generatedMedia: stepGeneratedMedia,
         });
 
         // 一旦恢复有效推进，立刻彻底清除历史停滞提醒标记，避免前几步埋下的提醒在后续只读校验通过时误爆止损

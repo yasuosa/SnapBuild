@@ -455,6 +455,111 @@ export function removeDiskAttachmentFiles(storagePaths: Array<string | null>): v
   }
 }
 
+export interface PersistedSessionImageAsset {
+  id: string;
+  name: string;
+  relativePath: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  ext: 'png' | 'jpg' | 'gif' | 'webp';
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  virtualUrl: string;
+}
+
+/**
+ * 将服务端生成的图片或检索下载的图库字节流经魔数校验后落盘并绑定至指定会话，
+ * 返回可直接用于 `<img src="/__snap_asset__/..." />` 的受控签名虚拟路径。
+ */
+export function persistSessionImageBuffer(
+  db: DatabaseSync,
+  params: {
+    buffer: Buffer;
+    ownerId: string | null;
+    sessionId: string | null;
+    messageId?: string | null;
+    nameHint?: string;
+    maxBytes?: number;
+  },
+): PersistedSessionImageAsset {
+  const maxBytes = params.maxBytes ?? MAX_IMAGE_BYTES;
+  if (!params.buffer || params.buffer.byteLength === 0) {
+    throw new AppError(400, 'EMPTY_IMAGE_DATA', '图片二进制内容为空');
+  }
+  if (params.buffer.byteLength > maxBytes) {
+    throw new AppError(
+      400,
+      'IMAGE_TOO_LARGE',
+      `图片体积超过 ${Math.ceil(maxBytes / (1024 * 1024))}MB 安全上限`,
+    );
+  }
+
+  const detected = detectImageMagic(params.buffer);
+  if (!detected) {
+    throw new AppError(
+      400,
+      'INVALID_IMAGE_MAGIC',
+      '载荷未通过图片文件头魔数校验（仅支持真实 PNG、JPEG、GIF、WebP 图片）',
+    );
+  }
+
+  const { width, height } = parseImageDimensions(params.buffer, detected.mimeType);
+  const id = crypto.randomUUID();
+  const safeStem = (params.nameHint ?? 'generated-image')
+    .replace(/[\x00-\x1f\x7f\\/]+/g, '-')
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'media-image';
+  const fileName = `${safeStem}-${id.slice(0, 8)}.${detected.ext}`;
+  const relativePath = `generated-media/${fileName}`;
+
+  const attachmentsRoot = getAttachmentsDir();
+  const ownerSeg = buildSafeOwnerSegment(params.ownerId);
+  const ownerDir = path.join(attachmentsRoot, ownerSeg);
+  const absTarget = path.join(ownerDir, `${id}.${detected.ext}`);
+  if (!isPathInsideDir(absTarget, attachmentsRoot)) {
+    throw new AppError(400, 'INVALID_ATTACHMENT_PATH', '非法图片落盘路径');
+  }
+
+  fs.mkdirSync(ownerDir, { recursive: true });
+  fs.writeFileSync(absTarget, params.buffer);
+
+  const storagePath = toProjectRelativePosixPath(absTarget);
+  try {
+    const record = createAttachmentRecord(db, {
+      id,
+      ownerId: params.ownerId,
+      sessionId: params.sessionId,
+      messageId: params.messageId ?? null,
+      kind: 'image',
+      name: fileName,
+      relativePath,
+      mimeType: detected.mimeType,
+      sizeBytes: params.buffer.byteLength,
+      storagePath,
+      contentText: null,
+      width,
+      height,
+    });
+    const virtualUrl = buildAttachmentVirtualAssetUrl(record);
+    return {
+      id: record.id,
+      name: record.name,
+      relativePath: record.relativePath,
+      mimeType: detected.mimeType,
+      ext: detected.ext,
+      sizeBytes: record.sizeBytes,
+      width: record.width,
+      height: record.height,
+      virtualUrl,
+    };
+  } catch (err) {
+    unlinkSafeAttachmentFile(storagePath);
+    throw err;
+  }
+}
+
 export interface IncomingUploadFile {
   name: string;
   mimeType: string;

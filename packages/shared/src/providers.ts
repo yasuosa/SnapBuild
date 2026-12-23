@@ -174,3 +174,57 @@ export interface AudioTranscribeResponse {
   durationMs: number;
   language?: string;
 }
+
+export type ImageServicePreset = 'openai' | 'siliconflow' | 'custom';
+export type StockImageProvider = 'none' | 'unsplash' | 'pexels';
+
+export interface ImageServiceConfigView {
+  enabled: boolean;
+  preset: ImageServicePreset;
+  providerName: string;
+  baseUrl: string;
+  model: string;
+  defaultSize: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  isConfigured: boolean;
+  stockProvider: StockImageProvider;
+  hasStockApiKey: boolean;
+  maskedStockApiKey: string;
+  isStockConfigured: boolean;
+  updatedAt: number | null;
+}
+
+export interface UpdateImageServiceConfigRequest {
+  enabled?: boolean;
+  preset?: ImageServicePreset;
+  providerName?: string;
+  baseUrl?: string;
+  model?: string;
+  defaultSize?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  stockProvider?: StockImageProvider;
+  stockApiKey?: string;
+  clearStockApiKey?: boolean;
+}
+
+export interface TestImageServiceConfigRequest {
+  target?: 'image' | 'stock';
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  stockProvider?: StockImageProvider;
+  stockApiKey?: string;
+  clearStockApiKey?: boolean;
+}
+
+export interface MediaServiceCapabilities {
+  imageGenerationEnabled: boolean;
+  imageProviderName: string | null;
+  imageModel: string | null;
+  stockSearchEnabled: boolean;
+  stockProvider: StockImageProvider;
+  maxImagesPerRun: number;
+}
