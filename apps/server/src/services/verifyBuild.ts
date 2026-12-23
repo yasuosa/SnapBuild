@@ -1,5 +1,6 @@
 import * as esbuild from 'esbuild';
 import {
+  SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
   resolveBuiltinUiKitImport,
@@ -8,7 +9,7 @@ import {
   type FrontendStack,
 } from '@snapbuild/shared';
 
-const VENDOR_SET = new Set<string>(SANDBOX_VENDOR_PACKAGES);
+const VENDOR_SET = new Set<string>([...SANDBOX_VENDOR_PACKAGES, ...SANDBOX_SECONDARY_PACKAGES]);
 
 const IGNORED_EXTENSIONS = new Set([
   '.py',

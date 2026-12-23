@@ -2,6 +2,7 @@ import type * as esbuild from 'esbuild-wasm';
 import {
   getDefaultEntryFile,
   resolveBuiltinUiKitImport,
+  SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_UI_KIT_COMPONENTS,
   SANDBOX_VENDOR_PACKAGES,
   transformVueSfc,
@@ -19,6 +20,7 @@ import {
 export { SANDBOX_VENDOR_PACKAGES };
 
 const VENDOR_SET = new Set<string>(SANDBOX_VENDOR_PACKAGES);
+const SECONDARY_SET = new Set<string>(SANDBOX_SECONDARY_PACKAGES);
 
 export interface SandboxVirtualFile {
   path: string;
@@ -56,6 +58,8 @@ export interface SandboxCompileInput {
   enableInspect?: boolean;
   enableTelemetry?: boolean;
   enableCjkFonts?: boolean;
+  /** 当会话启用 L2 真实全栈运行时代理时，允许沙箱连接该受控本地代理路径 */
+  runtimeProxyBaseUrl?: string | null;
 }
 
 export interface SandboxCompileResult {
@@ -449,10 +453,32 @@ function sanitizeUserCss(css: string): { plainCss: string; tailwindCss: string }
   };
 }
 
-function buildCspContent(origin: string, allowEval: boolean): string {
+function normalizeRuntimeProxyUrl(
+  origin: string,
+  runtimeProxyBaseUrl?: string | null,
+): string | null {
+  if (!runtimeProxyBaseUrl) return null;
+  const trimmed = runtimeProxyBaseUrl.trim().replace(/\/+$/, '');
+  const full = trimmed.startsWith('/api/runtime/') ? `${origin}${trimmed}` : trimmed;
+  if (!full.startsWith(`${origin}/api/runtime/`)) {
+    return null;
+  }
+  return full;
+}
+
+function buildCspContent(
+  origin: string,
+  allowEval: boolean,
+  runtimeProxyBaseUrl?: string | null,
+): string {
   const scriptSrc = allowEval
     ? `'unsafe-inline' 'unsafe-eval' ${origin}/sandbox/`
     : `'unsafe-inline' ${origin}/sandbox/`;
+
+  const resolvedProxy = normalizeRuntimeProxyUrl(origin, runtimeProxyBaseUrl);
+  const connectSrc = resolvedProxy
+    ? `${resolvedProxy} ${resolvedProxy}/`
+    : `'none'`;
 
   return [
     `default-src 'none'`,
@@ -460,7 +486,7 @@ function buildCspContent(origin: string, allowEval: boolean): string {
     `style-src 'unsafe-inline' ${origin}/sandbox/`,
     `img-src * data: blob:`,
     `font-src data: ${origin}/sandbox/`,
-    `connect-src 'none'`,
+    `connect-src ${connectSrc}`,
   ].join('; ');
 }
 
@@ -1851,6 +1877,7 @@ export async function compileSandboxHtml(
     enableInspect = false,
     enableTelemetry = enableInspect,
     enableCjkFonts = true,
+    runtimeProxyBaseUrl = null,
   } = input;
   const origin = window.location.origin;
   const fileMap = buildFrontendFileMap(files);
@@ -1883,6 +1910,7 @@ export async function compileSandboxHtml(
   const warnings: string[] = [];
   const isReactStack = frontendStack === 'react-ts' || frontendStack === 'react-js';
   let usedBuiltinUiKit = false;
+  const usedSecondaryPackages = new Set<string>();
 
   const virtualEntryId = frontendStack === 'vue-ts' ? 'snap-entry:main.ts' : 'snap-entry:main.tsx';
   const bootstrapCode =
@@ -1914,6 +1942,15 @@ export async function compileSandboxHtml(
           return {
             path: specifier,
             namespace: 'snap-vendor',
+          };
+        }
+
+        // 按需懒加载二级扩展库（echarts / d3 / three / leaflet）
+        if (SECONDARY_SET.has(specifier)) {
+          usedSecondaryPackages.add(specifier);
+          return {
+            path: specifier,
+            namespace: 'snap-ext',
           };
         }
 
@@ -2054,6 +2091,12 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
         loader: 'js',
       }));
 
+      // 3c. 按需二级扩展包从 window.__SNAP_EXT__ 加载（仅在源码实际 import 时按需注入脚本）
+      build.onLoad({ filter: /.*/, namespace: 'snap-ext' }, (args) => ({
+        contents: `module.exports = (window.__SNAP_EXT__ && window.__SNAP_EXT__[${JSON.stringify(args.path)}]) || {};`,
+        loader: 'js',
+      }));
+
       // 4. 加载虚拟文件系统源码：CSS 收集，TS/JSX/Vue 转换并注入死循环保护
       build.onLoad({ filter: /.*/, namespace: 'snap-vfs' }, async (args) => {
         const filePath = args.path;
@@ -2170,8 +2213,20 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
   const vendorUrl = `${origin}/sandbox/vendor.js`;
   const uiKitUrl = `${origin}/sandbox/ui-kit.js`;
   const tailwindUrl = `${origin}/sandbox/tailwindcss-browser.js`;
-  const csp = buildCspContent(origin, frontendStack === 'vue-ts');
+  const resolvedRuntimeProxy = normalizeRuntimeProxyUrl(origin, runtimeProxyBaseUrl);
+  const csp = buildCspContent(origin, frontendStack === 'vue-ts', resolvedRuntimeProxy);
   const bridgeScript = buildBridgeScript(renderToken, origin, enableInspect, enableTelemetry);
+  const runtimeBridgeScript = resolvedRuntimeProxy
+    ? `<script>window.__SNAP_RUNTIME_API_BASE__ = ${JSON.stringify(resolvedRuntimeProxy)};</script>`
+    : '';
+  const secondaryScripts = Array.from(usedSecondaryPackages)
+    .sort()
+    .map((pkg) => {
+      const cssTag =
+        pkg === 'leaflet' ? `<link rel="stylesheet" href="${origin}/sandbox/ext/leaflet.css" />` : '';
+      return `${cssTag}<script src="${origin}/sandbox/ext/${pkg}.js"></script>`;
+    })
+    .join('\n  ');
   const fontFacesCss = buildSandboxFontFacesCss(origin, { enableCjkFonts });
   const baseStyleCss = buildSandboxBaseStyleCss(theme);
   const tailwindConfigCss = buildSandboxTailwindConfigCss();
@@ -2196,9 +2251,11 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
       : ''
   }
   <script>${escapeInlineScript(bridgeScript)}</script>
+  ${runtimeBridgeScript}
   <script src="${tailwindUrl}"></script>
   <script src="${vendorUrl}"></script>
   ${usedBuiltinUiKit ? `<script src="${uiKitUrl}"></script>` : ''}
+  ${secondaryScripts}
 </head>
 <body>
   <div id="root"></div>

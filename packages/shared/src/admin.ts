@@ -50,6 +50,7 @@ export interface SiteOpsConfig {
   enableSandboxCjkFonts: boolean;
   enableRenderCritic: boolean;
   enableRenderCriticVision: boolean;
+  enableFullstackRuntime: boolean;
 }
 
 export interface PublicSiteConfigResponse {
@@ -65,6 +66,7 @@ export interface PublicSiteConfigResponse {
   allowUserSkillScripts?: boolean;
   enableSandboxCjkFonts?: boolean;
   enableRenderCritic?: boolean;
+  enableFullstackRuntime?: boolean;
 }
 
 export interface AdminAuthStatusResponse {

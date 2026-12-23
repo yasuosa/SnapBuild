@@ -25,6 +25,16 @@ export const SANDBOX_VENDOR_PACKAGES = [
   'vaul',
 ] as const;
 
+// 二级按需懒加载沙箱扩展包（独立打包于 /sandbox/ext/<pkg>.js，仅当用户源码实际 import 时按需注入，零膨胀首屏 vendor.js）
+export const SANDBOX_SECONDARY_PACKAGES = [
+  'echarts',
+  'd3',
+  'three',
+  'leaflet',
+] as const;
+
+export type SandboxSecondaryPackage = (typeof SANDBOX_SECONDARY_PACKAGES)[number];
+
 // 内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）组件模块标识，前后端沙箱与 ZIP 导出共用同一清单
 export const SANDBOX_UI_KIT_COMPONENTS = [
   'accordion',

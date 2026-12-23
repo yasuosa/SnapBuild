@@ -312,4 +312,70 @@ export interface CustomTemplateListResponse {
   templates: CustomTemplateItem[];
 }
 
+export type FullstackRuntimeProviderKind = 'docker' | 'local';
+export type FullstackRuntimeStatus = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface RuntimeLogLine {
+  ts: number;
+  stream: 'stdout' | 'stderr' | 'system';
+  text: string;
+}
+
+export interface RuntimeApiTrace {
+  id: string;
+  ts: number;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+}
+
+export interface RuntimeCapabilitiesResponse {
+  enabled: boolean;
+  dockerAvailable: boolean;
+  nodeAvailable: boolean;
+  pythonAvailable: boolean;
+  goAvailable: boolean;
+  preferredProvider: FullstackRuntimeProviderKind;
+  activeInstances: number;
+  maxInstances: number;
+}
+
+export interface RuntimeStatusResponse {
+  enabled: boolean;
+  sessionId: string;
+  instanceId: string | null;
+  versionId: string | null;
+  backendStack: BackendStack | null;
+  providerKind: FullstackRuntimeProviderKind | null;
+  status: FullstackRuntimeStatus;
+  proxyBasePath: string | null;
+  startedAt: number | null;
+  expiresAt: number | null;
+  errorMessage: string | null;
+  logs: RuntimeLogLine[];
+  traces: RuntimeApiTrace[];
+}
+
+export interface StartRuntimeRequest {
+  versionId?: string;
+}
+
+export interface ExportGitHubRepoRequest {
+  token: string;
+  repoName: string;
+  description?: string;
+  isPrivate?: boolean;
+  commitMessage?: string;
+}
+
+export interface ExportGitHubRepoResponse {
+  ok: true;
+  repoUrl: string;
+  fullName: string;
+  commitSha: string;
+  branch: string;
+  filesCount: number;
+}
+
 

@@ -35,6 +35,8 @@ import type {
   CreateSkillRequest,
   CustomTemplateListResponse,
   DeleteCustomProviderResponse,
+  ExportGitHubRepoRequest,
+  ExportGitHubRepoResponse,
   ForkShareResponse,
   GenerateRequest,
   GenerateSSEEvent,
@@ -62,6 +64,8 @@ import type {
   ReportShareRequest,
   RestoreVersionResponse,
   RunStepsResponse,
+  RuntimeCapabilitiesResponse,
+  RuntimeStatusResponse,
   SaveManualVersionRequest,
   SaveManualVersionResponse,
   SessionDetailResponse,
@@ -77,6 +81,7 @@ import type {
   SkillRescanResponse,
   SpeechServiceConfigResponse,
   StacksResponse,
+  StartRuntimeRequest,
   SubmitApprovalRequest,
   SubmitApprovalResponse,
   SubmitQuestionAnswerRequest,
@@ -882,6 +887,53 @@ export const api = {
       throw await parseErrorResponse(res);
     }
     return (await res.json()) as AudioTranscribeResponse;
+  },
+
+  // v0.17.0: L2 全栈后端实时运行态与 L3 一键推送 GitHub
+  getRuntimeCapabilities(): Promise<RuntimeCapabilitiesResponse> {
+    return requestJson<RuntimeCapabilitiesResponse>('/api/runtime/capabilities');
+  },
+
+  getRuntimeStatus(sessionId: string): Promise<RuntimeStatusResponse> {
+    return requestJson<RuntimeStatusResponse>(
+      `/api/runtime/${encodeURIComponent(sessionId)}/status`,
+    );
+  },
+
+  startRuntime(
+    sessionId: string,
+    payload: StartRuntimeRequest = {},
+  ): Promise<RuntimeStatusResponse> {
+    return requestJson<RuntimeStatusResponse>(
+      `/api/runtime/${encodeURIComponent(sessionId)}/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  stopRuntime(sessionId: string): Promise<RuntimeStatusResponse> {
+    return requestJson<RuntimeStatusResponse>(
+      `/api/runtime/${encodeURIComponent(sessionId)}/stop`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+
+  exportVersionToGitHub(
+    sessionId: string,
+    versionId: string,
+    payload: ExportGitHubRepoRequest,
+  ): Promise<ExportGitHubRepoResponse> {
+    return requestJson<ExportGitHubRepoResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}/export-github`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
   },
 
   // M2.3: 多模态附件与站点公开配置

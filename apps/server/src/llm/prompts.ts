@@ -165,6 +165,8 @@ function buildAttachmentPromptSections(
 
 const REACT_WHITELIST_LABEL =
   '`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`class-variance-authority`、`framer-motion`、`date-fns`、`zod`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`';
+const SECONDARY_LIBS_LABEL =
+  '`echarts`（高阶商业图表与热力/雷达/K线图）、`d3`（力导图、树图与自定义 SVG 数据可视化）、`three`（3D WebGL 场景与产品展台）、`leaflet`（交互式地理地图，自动注入配套样式）';
 const BUILTIN_UI_KIT_LIST = SANDBOX_UI_KIT_COMPONENTS.map((name) => `\`${name}\``).join('、');
 
 function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string): string {
@@ -172,7 +174,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
     case 'react-ts':
       return [
         `- 前端栈：React 19 + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件（\`export default function App()\`）。`,
-        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}。禁止引入任何未列出的第三方 npm 包或外部 CSS 文件。`,
+        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载的扩展可视化库：${SECONDARY_LIBS_LABEL}（仅在业务确实需要时导入，零额外首屏开销）。禁止引入上述清单之外的第三方 npm 包或外部 CSS 文件。`,
         `- **零配置内置 UI Kit（优先直接复用）**：沙箱与导出脚手架已内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）可访问性组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）以及 \`@/lib/utils\`（提供 \`cn\` 类名合并工具）。构建弹窗、抽屉、下拉菜单、选择器、命令面板、标签页、滑块、提示框、表格、Toast 等交互控件时，**优先直接导入复用**（如 \`import { Button } from '@/components/ui/button'\`、\`import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'\`、\`import { Toaster, toast } from '@/components/ui/sonner'\`、\`import { cn } from '@/lib/utils'\`），不要手写简陋易碎的 \`<div role="dialog">\` 或粗糙原生浮层；如需深度定制，可创建同名 \`src/components/ui/<name>.tsx\` 覆盖内置实现。`,
         '- 合理拆分多文件（如数据模块、子组件），业务模块使用相对路径或 `@/` 导入（如 `./data/mockData`、`./components/StatCard`、`@/components/ui/card`），所有样式使用 Tailwind CSS 实用类编写。',
         '- 若使用 `recharts` 绘制图表，务必为 `ResponsiveContainer` 外层提供明确高度（如 `h-64 w-full`）。',
@@ -182,7 +184,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
       return [
         `- 前端栈：React 19 + JavaScript (JSX) + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件。`,
         '- 不要在 `.jsx`/`.js` 文件中书写 TypeScript 类型标注。',
-        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}。禁止引入外部未打包依赖或 CSS import。`,
+        `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载扩展库：${SECONDARY_LIBS_LABEL}。禁止引入外部未打包依赖或 CSS import。`,
         `- **零配置内置 UI Kit（优先直接复用）**：已内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）与 \`@/lib/utils\`（\`cn\`），弹窗、抽屉、菜单、命令面板、表单控件等请直接按需导入复用，无需手写粗糙 \`<div role="dialog">\`。`,
         '- 合理拆分数据与组件文件，使用 Tailwind CSS 打造精致响应式界面。',
       ].join('\n');
@@ -212,7 +214,7 @@ function getBackendGuidelines(backendStack: BackendStack, frontendStack: Fronten
 
   const commonFullstack = [
     `- 全栈目录规范：所有前端文件必须放在 \`frontend/\` 目录下（入口为 \`${feEntry}\`），所有后端文件必须放在 \`backend/\` 目录下，并在根目录生成 \`README.md\` 说明前后端本地启动方式。`,
-    '- 离线沙箱零 CSP 报错要求：右侧预览沙箱的 CSP 为 `connect-src \'none\'`，**严禁**未检测环境就直接发起 `fetch("http://127.0.0.1:...")` 或 `fetch("http://localhost:...")`。前端 API 客户端必须在任何 `fetch` 之前先判断 `const IS_OFFLINE_SANDBOX = typeof window !== "undefined" && (window.location.origin === "null" || window.location.protocol === "about:" || Boolean((window as unknown as Record<string, unknown>).__SNAP_SANDBOX__));`，命中时直接走可交互的内存 Mock 数据层，杜绝控制台刷出 CSP 违规日志。',
+    '- L1 离线预览与 L2 真实全栈双运行态适配：前端 API 客户端必须在任何 `fetch` 之前先检测运行环境：`const RUNTIME_API_BASE = typeof window !== "undefined" ? String((window as unknown as Record<string, unknown>).__SNAP_RUNTIME_API_BASE__ || "") : "";` 与 `const IS_OFFLINE_SANDBOX = typeof window !== "undefined" && (window.location.origin === "null" || window.location.protocol === "about:" || Boolean((window as unknown as Record<string, unknown>).__SNAP_SANDBOX__));`。按优先级处理：1）当 `RUNTIME_API_BASE` 非空（用户已启动 L2 真实全栈后端）时，直接请求 `${RUNTIME_API_BASE}/api/...`；2）否则若命中 `IS_OFFLINE_SANDBOX`，直接走可交互的内存 Mock 数据层，**严禁**在离线沙箱直接 `fetch("http://127.0.0.1:...")` 或 `fetch("http://localhost:...")` 触发 CSP 报错；3）本地导出运行时正常请求相对 `/api/...` 或环境变量后端地址。',
   ];
 
   switch (backendStack) {
@@ -262,7 +264,7 @@ function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): stri
 
   if (mode !== 'fast') {
     lines.push(
-      '5. **工具调用效率**：沙箱已内置并说明清楚的常规技术栈与 UI Kit（`react`、`vue`、`recharts`、`lucide-react`、`framer-motion`、`date-fns`、`zod`、`class-variance-authority`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@/components/ui/*`、`@/lib/utils`、Tailwind CSS）直接编写即可，**不要**浪费步数去调用 Context7 等外部文档检索 MCP 工具查询基础 API。',
+      '5. **工具调用效率**：沙箱已内置或支持按需加载的常规技术栈与 UI Kit（`react`、`vue`、`recharts`、`echarts`、`d3`、`three`、`leaflet`、`lucide-react`、`framer-motion`、`date-fns`、`zod`、`class-variance-authority`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@/components/ui/*`、`@/lib/utils`、Tailwind CSS）直接编写即可，**不要**浪费步数去调用 Context7 等外部文档检索 MCP 工具查询基础 API。',
     );
   }
 

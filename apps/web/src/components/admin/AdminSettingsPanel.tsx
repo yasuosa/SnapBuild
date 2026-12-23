@@ -79,6 +79,7 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   enableSandboxCjkFonts: true,
   enableRenderCritic: true,
   enableRenderCriticVision: true,
+  enableFullstackRuntime: true,
 };
 
 const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
@@ -292,6 +293,10 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
       merged.enableRenderCriticVision === undefined
         ? true
         : Boolean(merged.enableRenderCriticVision),
+    enableFullstackRuntime:
+      merged.enableFullstackRuntime === undefined
+        ? true
+        : Boolean(merged.enableFullstackRuntime),
   };
 }
 
@@ -324,7 +329,8 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.allowUserSkillScripts === b.allowUserSkillScripts &&
     a.enableSandboxCjkFonts === b.enableSandboxCjkFonts &&
     a.enableRenderCritic === b.enableRenderCritic &&
-    a.enableRenderCriticVision === b.enableRenderCriticVision
+    a.enableRenderCriticVision === b.enableRenderCriticVision &&
+    a.enableFullstackRuntime === b.enableFullstackRuntime
   );
 }
 
@@ -806,6 +812,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       enableSandboxCjkFonts: Boolean(draft.enableSandboxCjkFonts),
       enableRenderCritic: Boolean(draft.enableRenderCritic),
       enableRenderCriticVision: Boolean(draft.enableRenderCriticVision),
+      enableFullstackRuntime: Boolean(draft.enableFullstackRuntime),
     };
 
     setSavingSettings(true);
@@ -1855,6 +1862,27 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                       setDraft((prev) => ({
                         ...prev,
                         enableRenderCriticVision: !prev.enableRenderCriticVision,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      允许启动 L2 全栈后端实时运行态（Node / FastAPI / Go）
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      开启后用户可在全栈会话预览中一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），并通过受控反向代理实时联调与追踪 API 日志。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关 L2 全栈后端实时运行态"
+                    checked={draft.enableFullstackRuntime}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableFullstackRuntime: !prev.enableFullstackRuntime,
                       }))
                     }
                   />

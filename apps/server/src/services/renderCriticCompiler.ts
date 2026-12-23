@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as esbuild from 'esbuild';
 import {
+  SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
   resolveBuiltinUiKitImport,
@@ -12,6 +13,7 @@ import {
 import { resolveProjectRoot } from '../utils/paths.js';
 
 const VENDOR_SET = new Set<string>(SANDBOX_VENDOR_PACKAGES);
+const SECONDARY_SET = new Set<string>(SANDBOX_SECONDARY_PACKAGES);
 
 const LATIN_UNICODE_RANGE =
   'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD';
@@ -650,6 +652,7 @@ export async function compileCriticSrcdoc(
   const frontendRoot = resolvedEntry.startsWith('frontend/') ? 'frontend/' : '';
   const isReactStack = input.frontendStack === 'react-ts' || input.frontendStack === 'react-js';
   let usedBuiltinUiKit = false;
+  const usedSecondaryPackages = new Set<string>();
   const collectedCss = new Map<string, string>();
   const virtualEntryId =
     input.frontendStack === 'vue-ts' ? 'snap-critic:main.ts' : 'snap-critic:main.tsx';
@@ -698,6 +701,10 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
         if (VENDOR_SET.has(spec)) {
           return { path: spec, namespace: 'snap-vendor' };
         }
+        if (SECONDARY_SET.has(spec)) {
+          usedSecondaryPackages.add(spec);
+          return { path: spec, namespace: 'snap-ext' };
+        }
         if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
           const baseDir =
             args.namespace === 'snap-critic-entry' || !args.importer
@@ -742,6 +749,11 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
 
       build.onLoad({ filter: /.*/, namespace: 'snap-ui-kit' }, (args) => ({
         contents: `module.exports = window.__SNAP_UI__[${JSON.stringify(args.path)}];`,
+        loader: 'js',
+      }));
+
+      build.onLoad({ filter: /.*/, namespace: 'snap-ext' }, (args) => ({
+        contents: `module.exports = (window.__SNAP_EXT__ && window.__SNAP_EXT__[${JSON.stringify(args.path)}]) || {};`,
         loader: 'js',
       }));
 
@@ -800,6 +812,14 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
 
   const vendorUrl = `${origin}/sandbox/vendor.js`;
   const uiKitUrl = `${origin}/sandbox/ui-kit.js`;
+  const secondaryScripts = Array.from(usedSecondaryPackages)
+    .sort()
+    .map((pkg) => {
+      const cssTag =
+        pkg === 'leaflet' ? `<link rel="stylesheet" href="${origin}/sandbox/ext/leaflet.css" />` : '';
+      return `${cssTag}<script src="${origin}/sandbox/ext/${pkg}.js"></script>`;
+    })
+    .join('\n  ');
   const csp = buildCspContent(origin, input.frontendStack === 'vue-ts');
   const resolvedPlainCss = rewriteSandboxAssetUrls(plainStyles.join('\n\n'), origin, detectedTheme);
   const resolvedTailwindCss = rewriteSandboxAssetUrls(
@@ -825,6 +845,7 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
   <script src="${tailwindUrl}"></script>
   <script src="${vendorUrl}"></script>
   ${usedBuiltinUiKit ? `<script src="${uiKitUrl}"></script>` : ''}
+  ${secondaryScripts}
 </head>
 <body>
   <div id="root"></div>
