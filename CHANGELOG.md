@@ -2,6 +2,13 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.21.1
+
+- **修复线上国内服务器 AI 生图二次拉取海外图床失败问题**：
+  - `generateImageAsset` 针对中转与 OpenAI 兼容生图网关默认优先附带 `response_format: "b64_json"`，由已可达的中转接口直接一跳内联返回图片字节，避免国内服务器第二步直连海外临时图床（如 `imgen.x.ai`）时因网络或 DNS 污染导致生图扣费但落盘全失败；对原生拒绝该参数的模型（如 `gpt-image-1`、硅基流动）自动跳过，遇到其他网关返回 `HTTP 400/422` 不支持该参数时自动剥离字段重试一次，同时将生图请求超时放宽至 90 秒以适配多图并发。
+- **补齐生图与图库工具失败原因持久化日志**：
+  - `safeDownloadImageBytes` 与生图网络调用显式提取底层 `err.cause` 原因并标明失败阶段与目标主机名；`generate_image` 与 `search_stock_image` 工具失败时将脱敏后的错误摘要写入 `generation_steps.result_summary`，消除排障盲区。
+
 ## v0.21.0
 
 - **C 端模型选择极简化（一键浮层选模型 + 设置弹窗解耦）**：
