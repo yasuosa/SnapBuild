@@ -4,6 +4,7 @@ import type {
   FrontendStack,
   StyleDirectionCardOption,
   StyleDirectionLayoutVariant,
+  StyleDirectionMediaPlanItem,
   StyleDirectionSelectionOverride,
   StyleDirectionSurfaceStyle,
   StyleDirectionTokens,
@@ -159,6 +160,7 @@ export function buildStyleDirectionsRequest(params: {
     '  3. 第 3 套提供独特的替代审美（如编辑部杂志排版、新粗野硬阴影撞色、复古像素工坊或高质感卡片流）。',
     '- **文案必须贴合用户真实业务**：所有 `brandName`、`headline`、`navItems`、`cards` 必须结合用户需求现拟地道中文（若用户用英文则用英文），严禁出现 `Northstar`、`北极星`、`Acme`、`Nexus`、`Aura`、`Lorem ipsum`。',
     '- **色彩必须满足 WCAG AA 对比度**：浅色主题背景用 `#ffffff` / `#faf6f0` / `#f6f3ed` 配深色文字；暗色主题背景用 `#09090b` / `#0c0f16` / `#100f0e` 配亮白文字；所有颜色使用标准 6 位 `#rrggbb`。',
+    '- **真实摄影预配图规划（`mediaPlan`）**：若目标品类为品牌官网、餐饮烘焙、音乐节/活动票务、旅行、零售电商、作品集或内容杂志等视觉场景，必须为每套方案附带 `mediaPlan`（2~3 条贴合该方案色调与业务主题的英文摄影生图提示词，包含 `photorealistic editorial photography, no text, no watermark`）；纯工具、后台看板或小游戏可留空数组 `[]`。',
     '',
     '## JSON 结构模板',
     '```snap-style-directions',
@@ -199,7 +201,11 @@ export function buildStyleDirectionsRequest(params: {
     '          { "title": "云南保山 · 蜜处理", "subtitle": "焦糖 / 杏仁 / 红茶", "tag": "中烘" }',
     '        ]',
     '      },',
-    '      "motionPrimitives": ["marquee", "blur-fade"]',
+    '      "motionPrimitives": ["marquee", "blur-fade"],',
+    '      "mediaPlan": [',
+    '        { "slot": "hero", "mode": "generate", "promptOrQuery": "sunlit artisanal specialty coffee pour-over bar on warm oak counter, Kinfolk editorial photography, no text, no watermark", "aspectRatio": "16:9" },',
+    '        { "slot": "featured_product", "mode": "generate", "promptOrQuery": "single-origin roasted coffee beans beside minimalist craft bag and ceramic cup on travertine stone, natural daylight photography, no text", "aspectRatio": "4:3" }',
+    '      ]',
     '    }',
     '  ]',
     '}',
@@ -251,6 +257,51 @@ export function parseStyleDirections(rawText: string): StyleDirectionCardOption[
     'dark_bento',
     'consumer_gallery',
   ];
+
+  const parseMediaPlanList = (rawPlan: unknown): StyleDirectionMediaPlanItem[] => {
+    if (!Array.isArray(rawPlan)) return [];
+    const out: StyleDirectionMediaPlanItem[] = [];
+    for (const rawItem of rawPlan) {
+      if (out.length >= 3) break;
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+      const item = rawItem as Record<string, unknown>;
+      const promptOrQuery =
+        typeof item.promptOrQuery === 'string'
+          ? item.promptOrQuery.trim().slice(0, 400)
+          : typeof item.prompt === 'string'
+            ? item.prompt.trim().slice(0, 400)
+            : typeof item.query === 'string'
+              ? item.query.trim().slice(0, 200)
+              : '';
+      if (!promptOrQuery) continue;
+      const rawRatio = typeof item.aspectRatio === 'string' ? item.aspectRatio.trim() : '';
+      const aspectRatio: '1:1' | '16:9' | '4:3' | '3:4' =
+        rawRatio === '1:1' || rawRatio === '16:9' || rawRatio === '4:3' || rawRatio === '3:4'
+          ? rawRatio
+          : '16:9';
+      out.push({
+        slot:
+          typeof item.slot === 'string' && item.slot.trim()
+            ? item.slot.trim().slice(0, 48)
+            : `slot_${out.length + 1}`,
+        mode:
+          typeof item.mode === 'string' && item.mode.trim().toLowerCase() === 'stock'
+            ? 'stock'
+            : 'generate',
+        promptOrQuery,
+        aspectRatio,
+        ...(typeof item.style === 'string' && item.style.trim()
+          ? { style: item.style.trim().slice(0, 120) }
+          : {}),
+      });
+    }
+    return out;
+  };
+
+  const topLevelMediaPlan =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parseMediaPlanList((parsed as Record<string, unknown>).mediaPlan)
+      : [];
 
   const normalized: StyleDirectionCardOption[] = [];
   const usedIds = new Set<string>();
@@ -389,6 +440,9 @@ export function parseStyleDirections(rawText: string): StyleDirectionCardOption[
         ? obj.styleSkillSlug.trim().slice(0, 50)
         : undefined;
 
+    const optionMediaPlan = parseMediaPlanList(obj.mediaPlan);
+    const effectiveMediaPlan = optionMediaPlan.length > 0 ? optionMediaPlan : topLevelMediaPlan;
+
     normalized.push({
       id,
       name,
@@ -432,6 +486,7 @@ export function parseStyleDirections(rawText: string): StyleDirectionCardOption[
       },
       ...(styleSkillSlug ? { styleSkillSlug } : {}),
       ...(motionPrimitives && motionPrimitives.length > 0 ? { motionPrimitives } : {}),
+      ...(effectiveMediaPlan.length > 0 ? { mediaPlan: effectiveMediaPlan } : {}),
     });
   }
 

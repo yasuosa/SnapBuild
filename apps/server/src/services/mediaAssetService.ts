@@ -458,7 +458,7 @@ export async function generateImageAsset(
       ok: false,
       configured: false,
       fallbackUrl,
-      hint: `当前站点尚未配置 AI 生图服务，已自动降级。请直接使用离线占位图 "${fallbackUrl}" 或编写多层渐变 SVG 艺术组件，严禁手写无根据的外网图片链接。`,
+      hint: `当前站点尚未配置 AI 生图服务，已自动降级。请使用离线占位图 "${fallbackUrl}" 或精致的排版与真实交互卡片呈现视觉锚点，严禁手绘大尺寸简笔画 SVG 冒充照片，也严禁手写无根据的外网图片链接。`,
     };
   }
 
@@ -565,7 +565,7 @@ export async function generateImageAsset(
             configured: true,
             fallbackUrl,
             error: `生图上游请求失败（HTTP ${response.status}）${retryDetail ? `：${retryDetail}` : ''}`,
-            hint: `生图接口暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
+            hint: `生图接口暂不可用，请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互视图，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
           };
         }
       } else {
@@ -574,7 +574,7 @@ export async function generateImageAsset(
           configured: true,
           fallbackUrl,
           error: `生图上游请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
-          hint: `生图接口暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
+          hint: `生图接口暂不可用，请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互视图，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
         };
       }
     }
@@ -596,7 +596,7 @@ export async function generateImageAsset(
         configured: true,
         fallbackUrl,
         error: '生图上游响应缺少 b64_json 或 url 字段',
-        hint: `请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
+        hint: `请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互视图，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
       };
     }
 
@@ -645,7 +645,7 @@ export async function generateImageAsset(
       configured: true,
       fallbackUrl,
       error: msg || '生图调用失败',
-      hint: `图片生成失败（${msg || '网络异常'}），请改用 "${fallbackUrl}" 或编写定制 SVG 视觉组件继续完成页面。`,
+      hint: `图片生成失败（${msg || '网络异常'}），请改用离线占位图 "${fallbackUrl}" 或高质感排版/交互卡片继续完成页面，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
     };
   } finally {
     if (!persisted && input.budget) {
@@ -690,7 +690,7 @@ export async function searchStockImages(
       provider: 'none',
       items: [],
       fallbackUrl,
-      fallbackHint: `当前站点尚未配置 Unsplash/Pexels 图库检索服务。若已配置 AI 生图可调用 generate_image；否则请平滑降级使用离线占位图 "${fallbackUrl}" 或编写多层渐变 SVG 艺术组件，严禁手写无根据的外网图床链接。`,
+      fallbackHint: `当前站点尚未配置 Unsplash/Pexels 图库检索服务。若已配置 AI 生图请优先调用 generate_image；否则请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互卡片，严禁手绘大尺寸 SVG 冒充照片或编造外网图床链接。`,
     };
   }
 
@@ -775,7 +775,7 @@ export async function searchStockImages(
         items: [],
         fallbackUrl,
         error: `图库检索请求失败（HTTP ${searchRes.status}）${detail ? `：${detail}` : ''}`,
-        fallbackHint: `图库服务暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画。`,
+        fallbackHint: `图库服务暂不可用，请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互卡片，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
       };
     }
 
@@ -876,7 +876,7 @@ export async function searchStockImages(
         items: [],
         fallbackUrl,
         error: '图库检索到候选图片但下载或魔数校验均未通过',
-        fallbackHint: `请平滑降级使用 "${fallbackUrl}" 或编写定制 SVG 视觉组件。`,
+        fallbackHint: `请平滑降级使用离线占位图 "${fallbackUrl}" 或高质感排版/交互卡片，切勿手绘大尺寸 SVG 简笔画冒充照片。`,
       };
     }
 

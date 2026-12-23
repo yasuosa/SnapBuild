@@ -247,21 +247,23 @@ function getBackendGuidelines(backendStack: BackendStack, frontendStack: Fronten
 function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): string {
   const mediaGuidance =
     mode === 'agent'
-      ? '   - **严禁 Emoji 充当大图/配图，善用真实图片素材工具**：严禁把裸 Emoji（如 `🍜`、`🍣`、`🦄`、`👧`）用作 Hero 主视觉、菜品/商品卡片图或人物头像。图片素材严格按优先级选用：1）用户已上传的 `/__snap_asset__/...` 原图；2）需要真实摄影、品牌主视觉、商品/菜品/场景大图时，**优先调用 `generate_image`（AI 生图）或 `search_stock_image`（图库检索，支持同一步并行发起多个调用，单轮总预算上限 6 张）** 获取离线永久可用的 `/__snap_asset__/...` 地址写入 `<img src="..." />`；3）若工具返回 `configured: false`（站点未配置生图/图库服务）或已达预算上限，请立即平滑回退到离线占位图 `/placeholder.svg?height=600&width=800&query=具体场景关键词`（零 404）或精心编写的多层渐变/光影 SVG 组件（配合 `aspect-[16/10]`/`aspect-[4/3]` 与暗角蒙层），切勿因未配置而报错中断；功能图标统一用 `lucide-react`。**严禁**凭空编造未验证的第三方外网图片 URL。'
-      : '   - **严禁 Emoji 充当大图/配图**：严禁把裸 Emoji（如 `🍜`、`🍣`、`🦄`、`👧`）用作 Hero 主视觉、菜品/商品卡片图或人物头像。图片素材按优先级选用：1）用户已上传的 `/__snap_asset__/...` 原图；2）精心编写的多层渐变/光影 SVG 或 Canvas 艺术组件（配合 `aspect-[16/10]`/`aspect-[4/3]` 比例容器与底部渐变暗角蒙层）；3）离线占位图 `/placeholder.svg?height=600&width=800&query=具体场景关键词`（零 404）；功能图标统一用 `lucide-react`。**严禁**凭空编造易 404 的第三方外网图片 URL。';
+      ? '   - **严禁 Emoji 与手绘 SVG 假写真，强制优先真实摄影配图**：严禁把裸 Emoji（如 `🍜`、`🍣`、`🦄`、`👧`）或大尺寸手绘内联 `<svg>`（如火柴人、圆点阵列、简笔画人物/舞台/食品/商品）冒充 Hero 主视觉、商品图、海报或头像（内联 `<svg>` 仅限 `<= 48px` 极简品牌标志，功能图标一律使用 `lucide-react`）。图片素材严格按优先级选用：1）用户已上传或系统已预生成的 `/__snap_asset__/...` 真实图片；2）若页面属于品牌官网、餐饮、零售、音乐节/活动、旅行、内容杂志等视觉场景且尚缺关键主图/商品图，**必须先在同一步并行调用 2~4 次 `generate_image`（或 `search_stock_image`，单轮预算上限 6 张）** 获取离线永久可用的 `/__snap_asset__/...` 地址写入 `<img src="..." className="object-cover" />`（生图 prompt 用英文摄影描述并带 `photorealistic editorial photography, no text, no watermark`）；3）仅当工具返回 `configured: false` 或额度用尽时，改用优雅排版构成、真实交互组件预览或离线占位图 `/placeholder.svg?width=1200&height=800&label=场景标题&tone=warm`。**严禁**编造未验证的第三方外网图片 URL。'
+      : '   - **严禁 Emoji 与手绘 SVG 假写真**：严禁把裸 Emoji 或大尺寸手绘内联 `<svg>`（火柴人、几何圆点、简笔画人物/食品/舞台）冒充照片、封面或头像（功能图标统一用 `lucide-react`，内联 `<svg>` 仅限 `<= 48px` 极简品牌标志）。图片素材按优先级选用：1）用户已上传的 `/__snap_asset__/...` 原图；2）高质感排版构成、真实交互卡片预览或离线占位图 `/placeholder.svg?width=1200&height=800&label=场景标题&tone=warm`。**严禁**编造易 404 的第三方外网图片 URL。';
 
   const lines: string[] = [
     '## 意图闸门与对话克制',
     '- 若用户本轮只是打招呼、寒暄闲聊或询问平台能力/收费/用法等元问题（如“你好”、“免费吗”、“你是谁”），且未要求创建或修改页面/代码，请直接用 1~3 句自然简洁的中文回应，**不要**调用 `load_skill`、**不要**写文件或输出 `<snap_artifact>`，绝不擅自生成未要求的仪表盘或官网。',
     '',
-    '## v0 级视觉工艺与工程铁律（必须严格遵守）',
-    '1. **先定美学再写码（领域自适应）**：动笔前先为目标产品确立契合品类的视觉方向、3~5 色克制色板、字体层次与表面阶梯。美食、旅行、电商、生活方式、游戏与文创类消费应用应具备温润或鲜活的材质质感、大幅视觉焦点与有性格的展示排版；SaaS、工具与数据后台应以高对比中性骨架、清晰信息密度与精准强调色取胜——**严禁把所有应用都做成千篇一律的 1px 灰色线框**。',
-    '2. **离线预打包字体与语义色彩令牌**：沙箱已内置零外网依赖字体类与 Tailwind v4 语义变量，可直接选用：`font-display`（Space Grotesk，主视觉与大号数字）、`font-serif` / `font-editorial`（Playfair Display / Instrument Serif，文艺与编辑部叙事）、`font-sans`（Plus Jakarta Sans / Inter，正文与控件）、`font-mono`（JetBrains Mono，代码与指标）；大标题用 `tracking-tight leading-tight`，中文正文用 `leading-relaxed`，数字/价格/统计统一加 `tabular-nums`。可直接复用 `bg-background`、`text-foreground`、`bg-card`、`bg-muted`、`text-muted-foreground`、`border-border`、`bg-primary`、`bg-accent`，并在 `src/index.css` 覆写 `:root` / `.dark` 变量实现一致换肤。',
-    '3. **反廉价与反 AI 模板硬规则**：',
-    '   - **严禁代码压缩单行**：所有 `.tsx`/`.ts`/`.jsx`/`.js`/`.css`/`.html` 必须保持清晰规范的多行缩进与合理模块拆分（如 `src/data/*`、`src/components/*`），严禁将数 KB 代码压缩成十几行超长单行。',
+    '## v0 级视觉工艺与商用成品铁律（必须严格遵守）',
+    '1. **先定美学再写码（领域自适应）**：动笔前先为目标产品确立契合品类的视觉方向、3~5 色克制色板、字体层次与表面阶梯。美食、旅行、电商、音乐节、生活方式、游戏与文创类消费应用应具备温润或鲜活的材质质感、高冲击力真实摄影视觉焦点与有性格的展示排版；SaaS、工具与数据后台应以高对比中性骨架、清晰信息密度与精准强调色取胜。**严禁把所有应用都做成千篇一律的 1px 灰色线框或廉价紫粉渐变暗黑页**。',
+    '2. **离线预打包字体、中文排版与对比度底线**：沙箱已内置零外网依赖字体类与 Tailwind v4 语义变量，可直接选用：`font-display`（Space Grotesk，主视觉与大号数字）、`font-serif` / `font-editorial`（Playfair Display / Instrument Serif，文艺与编辑部叙事）、`font-sans`（Plus Jakarta Sans / Inter，正文与控件）、`font-mono`（JetBrains Mono，代码与指标）；首屏 Hero 主标题必须具备鲜明视觉体量（桌面端 `text-4xl sm:text-5xl lg:text-6xl`、`tracking-tight leading-tight text-balance`，切勿在大幅背景图上写小号标题），**严禁对中文大标题使用 `-webkit-text-stroke` 描边造成笔画糊成一团**；中文正文用 `leading-relaxed`，价格/倒计时/统计数字统一加 `tabular-nums`；所有文字与底色必须严格满足 WCAG AA 对比度（`>= 4.5:1`）。优先在 `src/index.css` 仅定义简洁的 `:root` / `.dark` 语义令牌与少量关键帧，布局与响应式栅格一律使用 Tailwind 工具类（如 `grid-cols-1 sm:grid-cols-2 lg:grid-cols-4`），不要手写数百行冗余自定义 CSS 替代 Tailwind。',
+    '3. **商用成品 6 条硬交付标准（拒绝半成品骨架）**：',
+    '   - **完整模块闭环与节奏交替**：品牌官网/落地页/活动票务站须交付 5~7 个节奏交替的完整区块（导航 + 带视觉锚点的紧凑首屏 + 信任条或核心亮点 + 交互式产品/演出/菜单陈列 + 差异化专题或工具区 + 社会证明/FAQ + 多列品牌页脚），杜绝首屏出现大片空白或连续三屏千篇一律的三列方框；交互微工具/小游戏/后台必须一次性做全核心主玩法、参数控制、赔率或说明弹窗、历史记录与音频/动效反馈。',
+    '   - **开箱丰满的真实预置数据**：为列表、商品、阵容、日程、排行榜或战绩预置 **6~12 条地道贴合行业的初始记录**，首屏打开即饱满可用，**严禁默认渲染空战绩、空列表、`敬请期待`/`即将上线`/`TODO` 或空实现 `onClick={() => {}}`**。',
+    '   - **清晰的多文件工程拆分**：除极小单文件局部修补外，新建完整应用应按职责拆分为 `src/index.css`、`src/data/*`（类型与丰满业务数据）与 4~6 个独立业务组件（如 `Navbar`、`HeroSection`、核心交互区、详情抽屉/弹窗、`Footer`），保持清晰多行缩进，严禁压缩单行或把整站硬塞进 1~2 个粗糙文件。',
     mediaGuidance,
     '   - **严禁烂大街占位名**：严禁出现 `Northstar`、`北极星`、`Orbit Studio`、`Acme`、`Nexus`、`Aura`、`Lumina`、`林知夏`、`林予安`、`林晚`、`林澈`、`林晓` 及 `Lorem ipsum` / `Test 123`，请结合业务场景构思自然、地道的中文品牌与人名。',
-    '   - **克制硬边框**：优先用表面背景阶梯、留白节奏与柔和阴影建立层次，避免层层嵌套 `border` 盒子堆砌线框感。',
+    '   - **克制硬边框与精选 2~3 处动效焦点**：优先用表面背景阶梯、留白节奏与柔和阴影建立层次，避免层层嵌套 `border` 盒子；按需复用 `@/components/ui/*` 原语与 2~3 处 `@/components/motion/*` 焦点动效（如 `BlurFade`、`MagicCard`、`Marquee`、`BorderBeam`、`NumberTicker`、`AnimatedBackground`），让交互体验具备真实商业产品的细腻手感。',
     '   - **预览浏览器前进/后退兼容**：构建多视图、多页面或列表-详情切换交互时，优先同步更新 `window.location.hash`（如 `#/overview`、`#/detail/1`）并监听 `hashchange`，或调用 `window.history.pushState` 并监听 `popstate`，确保预览工具栏的上一步/下一步按钮可直接后退与前进。',
     '4. **风格包优先级与防混搭**：若本轮显式挂载或按需加载了任意 `ui-style-*` 风格包，**该风格包的配色、字体、圆角与表面规范具有最高优先级**，自动覆盖通用默认视觉建议；若风格包包含多份 `references/` 规范文档，**只挑选 1 份**最契合场景的文档调用 `read_skill_resource` 查阅并贯彻始终，严禁混用两套冲突的 `ui-style-*` 风格包。',
   ];

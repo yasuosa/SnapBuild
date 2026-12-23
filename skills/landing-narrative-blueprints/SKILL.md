@@ -5,7 +5,7 @@ description: 涵盖 SaaS 发布页、本地实体消费、单页小工具与极�
 triggerHint: 构建品牌官网、SaaS 首页、定价发布页、咖啡/酒店/诊所等实体门户、活动单页或极简个人作品集时调用，按场景只选读 1 份 references/ 蓝图
 stacks: [react-ts, react-js, vue-ts, html]
 tags: [整站叙事, 落地页, 行业蓝图, 转化节奏]
-defaultEnabled: false
+defaultEnabled: true
 ---
 # 整站叙事与分行业落地页蓝图
 

@@ -45,6 +45,7 @@ export interface HealthResponse {
   db: 'sqlite';
   activeProviderId: string;
   loadedPlugins: string[];
+  renderCriticBrowserAvailable?: boolean;
 }
 
 export interface StacksResponse {

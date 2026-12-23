@@ -31,6 +31,10 @@ import {
   PROMPT_CACHE_BOUNDARY_MARKER,
 } from '../../llm/prompts.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
+import {
+  formatDomainExecutionRecipeBlock,
+  resolveDomainBlueprint,
+} from './domainBlueprints.js';
 
 export const MAX_TOOL_CALLS_PER_STEP = 8;
 export const MAX_QUESTIONS_PER_RUN = 1;
@@ -870,27 +874,30 @@ export function buildThinkerBriefRequest(params: {
   const feOpt = getFrontendStackOption(params.frontendStack);
   const beOpt = getBackendStackOption(params.backendStack);
   const entryFile = getDefaultEntryFile(params.frontendStack, params.backendStack);
+  const domainRecipe = resolveDomainBlueprint(params.userPrompt);
 
   const systemPrompt = [
-    '你是 SnapBuild 双模型协作管线中的【思考模型 / 架构预研专家】。',
-    '你的唯一职责是在执行模型开始编写代码前，先分析用户需求与现有项目上下文，产出一份高密度、可直接落地的中文【架构实现简报】。',
+    '你是 SnapBuild 视觉与架构规划引擎（Design Blueprint Architect）。',
+    '你的唯一职责是在执行模型开始编写代码前，先深度规划产品完整度、视觉美学、多文件模块拆解与真实摄影配图方案，产出一份高密度、可直接落地的中文【成品架构简报】。',
     '',
     '## 目标技术栈与沙箱约束',
     `- 前端：${feOpt.label} (\`${params.frontendStack}\`)`,
     `- 后端：${beOpt.label} (\`${params.backendStack}\`)`,
     ...getBriefStackConstraintLines(params.frontendStack, params.backendStack, entryFile),
     '',
+    formatDomainExecutionRecipeBlock(domainRecipe),
+    '',
     '## 输出规范（严格遵守）',
     '1. 仅输出清晰简洁的结构化中文架构简报，总字数控制在 600~1800 字（绝不超过 3200 字）。',
     '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（写码将由下游执行模型接力完成）。',
     '3. 请按以下 4 个小节精炼输出，并在末尾附带 1 块结构化 `snap-design-brief` JSON 蓝图：',
-    '   - **一、核心产品目标与主流程**：界定需求范围、关键用户路径与交互亮点。',
-    '   - **二、文件拆分与模块契约**：列出需新增/修改/删除的文件路径、核心组件/数据接口与职责边界。',
-    '   - **三、状态管理与交互细节**：明确核心数据结构、筛选/表单/边界状态处理及接地气中文初始数据要点（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓）。',
-    '   - **四、视觉美学方向、媒体策略与编译避坑**：明确贴合品类的主/次/强调色板（消费类应用拒绝默认冷灰 1px 线框）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono` + 离线分片 `Noto Sans SC`/`Noto Serif SC`）、内置 26 个 `@/components/ui/*` 原语选型、图片或定制多层 SVG 插画方案（严禁 Emoji 充当大图/头像，若有 `/__snap_asset__/...` 须直接使用）、全栈沙箱 `IS_OFFLINE_SANDBOX` 免 CSP 报错守卫，以及需要规避的依赖白名单或类型隐患。',
-    '4. 末尾附带一段紧凑的 ` ```snap-design-brief ` JSON（仅包含高层设计令牌、组件选型与最多 3 条高价值配图规划 `mediaPlan`，供下游自动并行预生成真实图片；无配图需求时 `mediaPlan` 留空数组 `[]`）：',
+    '   - **一、商用成品模块闭环与首屏设计**：明确 5~7 个节奏交替的页面区块（或完整游戏/工作台交互模块），杜绝首屏大面积留白、空状态首页或半成品骨架。',
+    '   - **二、多文件拆分与模块契约**：规划 5~8 个职责清晰的文件（含 `src/index.css`、`src/data/*` 与独立组件），明确核心数据结构与 props 边界。',
+    '   - **三、丰满预置数据与交互细节**：规划 6~12 条地道贴合行业的初始数据、完整筛选/弹窗/抽屉/表单校验/`localStorage` 持久化与 `sonner` 反馈（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓，禁用 `TODO`/`敬请期待`）。',
+    '   - **四、视觉美学令牌、真实摄影媒体策略与排版避坑**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`，大标题 `text-balance`，严禁对中文标题用 `-webkit-text-stroke`）、内置 `@/components/ui/*` 与 2~3 处 `@/components/motion/*` 焦点选型；**严禁手绘大尺寸 SVG 简笔画冒充摄影或 Emoji 冒充大图**，视觉品类必须规划真实摄影配图（`mediaPlan`）。',
+    '4. 末尾附带一段紧凑的 ` ```snap-design-brief ` JSON（包含精准 hex 颜色令牌、组件选型与 2~3 条高质感英文摄影配图 `mediaPlan`，供下游自动并行预生成真实图片；纯后台看板/小游戏等非摄影品类 `mediaPlan` 可留空数组 `[]`）：',
     '```snap-design-brief',
-    '{"archetype":"dark_dashboard|editorial|consumer_lifestyle|playful_interactive|minimal_workspace|luxury_brand","themeMode":"dark|light","visualDirection":"一句话定调","tokens":{"--background":"#09090b","--primary":"#..."},"typography":{"display":"Space Grotesk","body":"Plus Jakarta Sans","mono":"JetBrains Mono"},"uiKitComponents":["button","card","tabs","dialog"],"componentTree":["src/data/mock.ts","src/components/Header.tsx","src/App.tsx"],"mediaPlan":[{"slot":"hero","mode":"generate","promptOrQuery":"editorial studio photography ...","aspectRatio":"16:9"}]}',
+    '{"archetype":"dark_dashboard|editorial|consumer_lifestyle|playful_interactive|minimal_workspace|luxury_brand","themeMode":"dark|light","visualDirection":"一句话定调","tokens":{"--background":"#09090b","--foreground":"#fafafa","--card":"#141418","--primary":"#f97316","--muted":"#1f1f26","--muted-foreground":"#a1a1aa","--border":"#27272a","--radius":"0.625rem"},"typography":{"display":"Space Grotesk","body":"Plus Jakarta Sans","mono":"JetBrains Mono"},"uiKitComponents":["button","card","tabs","dialog","sheet","sonner"],"motionPrimitives":["blur-fade","marquee","border-beam"],"componentTree":["src/index.css","src/data/mock.ts","src/components/Navbar.tsx","src/components/HeroSection.tsx","src/App.tsx"],"mediaPlan":[{"slot":"hero","mode":"generate","promptOrQuery":"editorial studio photography of ..., dramatic natural lighting, 35mm lens, no text, no watermark","aspectRatio":"16:9"}]}',
     '```',
   ].join('\n');
 

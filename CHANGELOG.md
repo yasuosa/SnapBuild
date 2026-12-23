@@ -2,6 +2,25 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.22.0
+
+- **五层生成画质与商用成品度全面重构（对标 v0.dev 视觉与完整度标准）**：
+  - **第 1 层（彻底消灭破图、沙箱存储白屏与廉价手绘 SVG 假写真）**：
+    - 修复前后端沙箱编译器（`sandboxCompiler.ts` 与 `renderCriticCompiler.ts`）在 esbuild 将中文路径参数转义为 `\uXXXX` 后，`/placeholder.svg` 正则截断导致含中文占位图 100% 破损的严重缺陷：改为在 esbuild 编译前先行重写离线占位图并同步支持 `\uXXXX` 解码，同时将占位图升级为柔和环境光渐变卡片。
+    - 在前后端隔离沙箱运行时注入兼容标准 `Storage` 接口的内存级 `localStorage` / `sessionStorage` 垫片，彻底根除 `null` 源 `srcdoc` iframe 中调用本地存储触发 `SecurityError` 导致首帧白屏的顽疾。
+    - 全面清理系统提示词、`ui-design-system` 技能与 `mediaAssetService` 中诱导模型手绘“多层 SVG 插画”替代照片的自毁引导，明令禁止大尺寸手绘简笔画 `<svg>` 假写真与中文 `-webkit-text-stroke` 描边，固化「商用成品 6 条硬交付标准」（5~7 个节奏交替区块、6~12 条饱满预置数据、多文件模块化拆分、大字号首屏主标题、完整交互闭环与精选 2~3 处内置动效）。
+  - **第 2 层（品类执行蓝图自动注入 + 解除单模型与风格卡预生图死代码）**：
+    - 新增确定性品类执行蓝图引擎 `domainBlueprints.ts`，自动识别音乐节/活动票务、消费品牌/餐饮旗舰店、互动街机/微工具、数据看板工作台、编辑部作品集与 SaaS 发布页 6 大品类，自动注入首屏构图公式、必选模块清单、初始数据硬契约与内置组件/动效推荐。
+    - 扩展 3 套视觉风格预选卡片支持携带 `mediaPlan`；无论是用户选定风格卡片后，还是单模型/双模型跳过风格卡片的全新首版构建，均自动执行结构化设计蓝图、预置 `src/index.css` 语义令牌并并行预生成 2~3 张高清真实摄影图（`/__snap_asset__/...`）后再交给执行模型写码。
+    - 默认开启 `landing-narrative-blueprints` 与 `section-craft-patterns` 两个高价值内置技能，并新增数据库迁移 `013_v022_enable_narrative_skills` 自动为存量库启用。
+  - **第 3 层（`verify_build` 升级至 9 项确定性成品质量门禁）**：
+    - 新增 4 项零外部依赖、在无 Chrome 线上服务器同样 100% 生效的阻塞门禁：`[QUALITY:SVG_SCENE_ART]`（拦截 `>= 180px` 且含 `>= 6` 个几何图元或点阵循环的手绘假写真 SVG）、`[QUALITY:CJK_TYPOGRAPHY]`（拦截中文页面 `-webkit-text-stroke` 描边）、`[QUALITY:STUB_INCOMPLETE]`（拦截 `敬请期待`/`即将上线`/`TODO:` 与空 `onClick={() => {}}` 半成品占位）以及 `[QUALITY:MEDIA_MISSING]`（站点已配置生图/图库且为视觉强依赖品类但全仓 0 真实图片时单轮受控拦截一次引导补图）。
+  - **第 4 层（服务端 Render Critic 升级三视角真机验收、4.2/5 严格阈值与移动端视口修复）**：
+    - 修复 `renderCriticService.ts` 宿主页缺少 `<meta name="viewport" content="width=device-width, initial-scale=1.0">` 导致移动端 390×844 截屏误按 980px 桌面比例缩放的问题；对长页面（`rootHeight >= 1400px`）自动追加桌面中段滚动截屏，将桌面首屏、桌面中段与移动端 3 张真实截图联合送入多模态视觉评审。
+    - 视觉评审通过线从 `3.8/5` 提高至 `4.2/5` 并加入 5 条一票否决红线，静默自动修补上限提升至 2 轮；无 Chrome 环境记录明确跳过步骤，`/api/health` 新增 `renderCriticBrowserAvailable` 字段便于运维一眼核查。
+  - **第 5 层（C 端一键「精修」质感升级入口）**：
+    - 预览工作台顶栏新增「精修」按钮，支持对任意已生成版本一键发起商用成品级视觉与交互精修（补齐真实摄影图、优化排版对比度、丰富数据交互与 2~3 处克制动效）。
+
 ## v0.21.1
 
 - **修复线上国内服务器 AI 生图二次拉取海外图床失败问题**：

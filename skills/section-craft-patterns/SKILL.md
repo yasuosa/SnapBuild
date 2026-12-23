@@ -5,7 +5,7 @@ description: 专门针对最容易显廉价的导航栏（悬浮胶囊/Mega Menu
 triggerHint: 精修网页顶部导航栏、Mega Menu、底部页脚或执行“只改头部/底部”局部美化任务时调用，按需阅读对应的 references/ 专项文档
 stacks: [react-ts, react-js, vue-ts, html]
 tags: [导航栏, 页脚, MegaMenu, 局部精修]
-defaultEnabled: false
+defaultEnabled: true
 ---
 # 导航栏与页脚局部精修工艺
 
