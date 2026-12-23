@@ -14,6 +14,17 @@ const MAX_UPLOAD_ENTRIES = 120;
 const MAX_SINGLE_MULTIPART_ENTRY_BYTES = 10 * 1024 * 1024;
 const MAX_MULTIPART_CONTENT_LENGTH_BYTES = 32 * 1024 * 1024;
 
+// Chromium ORB v0.2 会拦截跨源 no-cors 子资源的 text/plain 或 application/json + nosniff 响应；
+// 且 @hono/node-server 会在省略 Content-Type 时自动补 text/plain; charset=UTF-8，因此显式声明 application/octet-stream 并返回空体，
+// 既保留 nosniff 与 CORP/CORS 安全头，又让浏览器透出真实 403/404 状态码。
+const PUBLIC_ASSET_ERROR_HEADERS: Record<string, string> = {
+  'Content-Type': 'application/octet-stream',
+  'X-Content-Type-Options': 'nosniff',
+  'Cross-Origin-Resource-Policy': 'cross-origin',
+  'Access-Control-Allow-Origin': '*',
+  'Cache-Control': 'no-store',
+};
+
 export function createAttachmentRoutes(): Hono {
   const router = new Hono();
 
@@ -143,17 +154,46 @@ export function createAttachmentRoutes(): Hono {
     const tokenExt = c.req.param('tokenExt');
     const db = getDb();
 
-    const { buffer, mimeType } = readSignedPublicImageAsset(db, id, tokenExt);
-    return new Response(new Uint8Array(buffer), {
-      status: 200,
+    try {
+      const { buffer, mimeType } = readSignedPublicImageAsset(db, id, tokenExt);
+      return new Response(new Uint8Array(buffer), {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(buffer.byteLength),
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        },
+      });
+    } catch (err) {
+      if (err instanceof AppError) {
+        return new Response(null, {
+          status: err.statusCode,
+          headers: {
+            ...PUBLIC_ASSET_ERROR_HEADERS,
+            'X-SnapBuild-Error': err.code,
+          },
+        });
+      }
+      return new Response(null, {
+        status: 500,
+        headers: {
+          ...PUBLIC_ASSET_ERROR_HEADERS,
+          'X-SnapBuild-Error': 'ASSET_READ_FAILED',
+        },
+      });
+    }
+  });
+
+  router.all('/public/assets/*', () => {
+    return new Response(null, {
+      status: 404,
       headers: {
-        'Content-Type': mimeType,
-        'Content-Length': String(buffer.byteLength),
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'none'; sandbox",
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'public, max-age=31536000, immutable',
+        ...PUBLIC_ASSET_ERROR_HEADERS,
+        'X-SnapBuild-Error': 'ASSET_NOT_FOUND',
       },
     });
   });

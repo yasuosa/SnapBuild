@@ -150,8 +150,30 @@ async function readSpaIndexHtml(indexPath: string): Promise<string | null> {
 export function createApp(): Hono {
   const app = new Hono();
 
+  // Chromium ORB v0.2 会拦截跨源子资源的 text/plain + nosniff，且 @hono/node-server 在缺省 Content-Type 时会自动回填 text/plain；
+  // 显式指定 application/octet-stream + 空响应体，兼顾 nosniff 安全基线与零 ORB 拦截。
+  const crossOriginSubresourceErrorHeaders: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'X-Content-Type-Options': 'nosniff',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  };
+
   app.onError((err, c) => {
+    const isCrossOriginSubresource =
+      c.req.path.startsWith('/api/public/assets/') || c.req.path.startsWith('/sandbox/');
+
     if (err instanceof AppError) {
+      if (isCrossOriginSubresource) {
+        return new Response(null, {
+          status: err.statusCode,
+          headers: {
+            ...crossOriginSubresourceErrorHeaders,
+            'X-SnapBuild-Error': err.code,
+          },
+        });
+      }
       return c.json(err.toResponse(), err.statusCode);
     }
 
@@ -163,6 +185,15 @@ export function createApp(): Hono {
     }
 
     console.error('[server] 未捕获异常:', err);
+    if (isCrossOriginSubresource) {
+      return new Response(null, {
+        status: 500,
+        headers: {
+          ...crossOriginSubresourceErrorHeaders,
+          'X-SnapBuild-Error': 'INTERNAL_ERROR',
+        },
+      });
+    }
     return c.json(formatErrorResponse('INTERNAL_ERROR', '服务器内部错误，请查看服务端日志'), 500);
   });
 
@@ -263,7 +294,17 @@ export function createApp(): Hono {
       return new Response(webStream, { status: 200, headers: baseHeaders });
     }
 
-    if (isSandboxAsset || reqPath.startsWith('/assets/')) {
+    if (isSandboxAsset) {
+      return new Response(null, {
+        status: 404,
+        headers: {
+          ...crossOriginSubresourceErrorHeaders,
+          'X-SnapBuild-Error': 'ASSET_NOT_FOUND',
+        },
+      });
+    }
+
+    if (reqPath.startsWith('/assets/')) {
       return c.json(formatErrorResponse('ASSET_NOT_FOUND', `静态资源不存在：${reqPath}`), 404);
     }
 

@@ -60,12 +60,25 @@ export function extractPlanFromMessageContent(content: string): AgentPlanSummary
   try {
     const parsed = JSON.parse(lastRaw) as Partial<AgentPlanSummary>;
     if (parsed && typeof parsed.title === 'string' && typeof parsed.goal === 'string') {
+      const styleSkills = Array.isArray(parsed.styleSkills)
+        ? parsed.styleSkills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      const styleSpecPaths = Array.isArray(parsed.styleSpecPaths)
+        ? parsed.styleSpecPaths.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      const visualDirection =
+        typeof parsed.visualDirection === 'string' && parsed.visualDirection.trim()
+          ? parsed.visualDirection.trim()
+          : undefined;
       return {
         title: parsed.title,
         goal: parsed.goal,
         files: Array.isArray(parsed.files) ? parsed.files : [],
         steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         ...(Array.isArray(parsed.risks) && parsed.risks.length > 0 ? { risks: parsed.risks } : {}),
+        ...(visualDirection ? { visualDirection } : {}),
+        ...(styleSkills.length > 0 ? { styleSkills } : {}),
+        ...(styleSpecPaths.length > 0 ? { styleSpecPaths } : {}),
       };
     }
   } catch {
@@ -268,6 +281,15 @@ export function sanitizeMentionedFilesForApi(files: string[] | undefined): strin
 
 export function formatApprovedPlanText(plan: AgentPlanSummary): string {
   const lines: string[] = [`计划标题：${plan.title}`, `改造目标：${plan.goal}`];
+  if (plan.visualDirection && plan.visualDirection.trim()) {
+    lines.push(`视觉方向：${plan.visualDirection.trim()}`);
+  }
+  if (plan.styleSkills && plan.styleSkills.length > 0) {
+    lines.push(`沿用视觉风格技能：${plan.styleSkills.join(', ')}`);
+  }
+  if (plan.styleSpecPaths && plan.styleSpecPaths.length > 0) {
+    lines.push(`参考风格规范文件：${plan.styleSpecPaths.join(', ')}`);
+  }
   if (plan.files.length > 0) {
     lines.push('涉及文件：');
     for (const f of plan.files) {

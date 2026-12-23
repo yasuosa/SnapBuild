@@ -1,0 +1,223 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { verifyBuild } from '../src/services/verifyBuild.ts';
+
+test('Check 1: blocks minified single-line JSX in agent mode, warns in warn_only mode', async () => {
+  const repeatedCards = Array.from(
+    { length: 28 },
+    (_, i) =>
+      `<div key={${i}} className="p-4 rounded-xl bg-card"><h3 className="text-lg font-semibold">菜品${i}</h3><p className="text-sm text-muted-foreground">现点现做风味浓郁</p></div>`,
+  ).join('');
+  const minifiedApp = [
+    `import React from 'react';`,
+    `export default function App() { const items = [1,2,3]; const label = 'ok'; return <div className="min-h-screen bg-background text-foreground p-6">${repeatedCards}</div>; }`,
+  ].join('\n');
+
+  const agentRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: minifiedApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(agentRes.ok, false);
+  assert.ok(agentRes.errors.some((e) => e.includes('[QUALITY:MINIFIED]')));
+
+  const warnRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: minifiedApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'warn_only',
+  });
+  assert.equal(warnRes.ok, true);
+  assert.ok(warnRes.warnings.some((w) => w.includes('[QUALITY:MINIFIED]')));
+});
+
+test('Check 1 zero-false-positive: well-formatted component with long SVG path passes cleanly', async () => {
+  const longSvgPath = `M 0 0 ${Array.from({ length: 120 }, (_, i) => `L ${i * 3} ${(i % 5) * 10}`).join(' ')} Z`;
+  const cleanApp = `import React from 'react';
+
+export default function App() {
+  return (
+    <main className="min-h-screen bg-background text-foreground p-8">
+      <section className="max-w-3xl mx-auto space-y-6">
+        <h1 className="font-display text-3xl font-semibold tracking-tight">山野咖啡馆</h1>
+        <p className="leading-relaxed text-muted-foreground">
+          精选云南保山小粒咖啡豆，采用浅中度烘焙工艺，保留明亮的柑橘酸质与焦糖尾韵。
+        </p>
+        <div className="aspect-[16/10] rounded-2xl overflow-hidden bg-card p-4">
+          <svg viewBox="0 0 400 240" className="w-full h-full">
+            <path d="${longSvgPath}" fill="#c97b4a" />
+          </svg>
+        </div>
+      </section>
+    </main>
+  );
+}
+`;
+  const res = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: cleanApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
+  assert.equal(res.warnings.length, 0, `unexpected warnings: ${res.warnings.join('; ')}`);
+});
+
+test('Check 2: blocks unguarded fullstack localhost fetch and passes when IS_OFFLINE_SANDBOX guard is present', async () => {
+  const unguardedClient = `const API_BASE = 'http://127.0.0.1:8000';
+export async function listOrders() {
+  try {
+    const res = await fetch(\`\${API_BASE}/api/orders\`);
+    return await res.json();
+  } catch {
+    return [];
+  }
+}
+`;
+  const guardedClient = `const API_BASE = 'http://127.0.0.1:8000';
+const IS_OFFLINE_SANDBOX =
+  typeof window !== 'undefined' &&
+  (window.location.origin === 'null' ||
+    window.location.protocol === 'about:' ||
+    Boolean((window as unknown as Record<string, unknown>).__SNAP_SANDBOX__));
+
+export async function listOrders() {
+  if (IS_OFFLINE_SANDBOX) {
+    return [{ id: '1', title: '手冲耶加雪菲' }];
+  }
+  const res = await fetch(\`\${API_BASE}/api/orders\`);
+  return await res.json();
+}
+`;
+  const appSource = `import React from 'react';
+import { listOrders } from './api/client';
+export default function App() {
+  void listOrders;
+  return <div className="min-h-screen bg-background text-foreground p-6">订单管理</div>;
+}
+`;
+
+  const failRes = await verifyBuild({
+    files: [
+      { path: 'frontend/src/App.tsx', content: appSource },
+      { path: 'frontend/src/api/client.ts', content: unguardedClient },
+    ],
+    frontendStack: 'react-ts',
+    backendStack: 'python-fastapi',
+    qualityMode: 'agent',
+  });
+  assert.equal(failRes.ok, false);
+  assert.ok(failRes.errors.some((e) => e.includes('[QUALITY:CSP_FETCH]')));
+
+  const passRes = await verifyBuild({
+    files: [
+      { path: 'frontend/src/App.tsx', content: appSource },
+      { path: 'frontend/src/api/client.ts', content: guardedClient },
+    ],
+    frontendStack: 'react-ts',
+    backendStack: 'python-fastapi',
+    qualityMode: 'agent',
+  });
+  assert.equal(passRes.ok, true, `unexpected errors: ${passRes.errors.join('; ')}`);
+  assert.ok(!passRes.warnings.some((w) => w.includes('[QUALITY:CSP_FETCH]')));
+});
+
+test('Check 3: flags raw emojis used as large hero/dish visuals without flagging normal UI symbols', async () => {
+  const emojiApp = `import React from 'react';
+const dishes = [
+  { name: '豚骨拉面', image: '🍜' },
+  { name: '三文鱼寿司', image: '🍣' },
+  { name: '天妇罗拼盘', image: '🍤' },
+];
+export default function App() {
+  return (
+    <div className="min-h-screen bg-background text-foreground p-6">
+      <div className="text-5xl">🍜</div>
+      {dishes.map((d) => <div key={d.name}>{d.image}</div>)}
+    </div>
+  );
+}
+`;
+  const res = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: emojiApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(res.ok, true);
+  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:EMOJI_MEDIA]')));
+});
+
+test('Check 4: flags Recharts ResponsiveContainer without explicit height parent and passes with h-72 or numeric height', async () => {
+  const badChart = `import React from 'react';
+import { ResponsiveContainer, LineChart, Line } from 'recharts';
+export default function App() {
+  return (
+    <div className="min-h-screen bg-background p-6">
+      <div className="w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={[{ x: 1, y: 2 }]}><Line dataKey="y" /></LineChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+`;
+  const goodChart = `import React from 'react';
+import { ResponsiveContainer, LineChart, Line } from 'recharts';
+export default function App() {
+  return (
+    <div className="min-h-screen bg-background p-6">
+      <div className="h-72 w-full min-w-0">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={[{ x: 1, y: 2 }]}><Line dataKey="y" /></LineChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+`;
+  const badRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: badChart }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(badRes.ok, true);
+  assert.ok(badRes.warnings.some((w) => w.includes('[QUALITY:RECHARTS_HEIGHT]')));
+
+  const goodRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: goodChart }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(goodRes.ok, true);
+  assert.ok(!goodRes.warnings.some((w) => w.includes('[QUALITY:RECHARTS_HEIGHT]')));
+});
+
+test('Check 5: flags missing root background and excessive box-in-box border density', async () => {
+  const boxedDivs = Array.from(
+    { length: 20 },
+    (_, i) => `<div key={${i}} className="border border-zinc-800 p-3">区块 ${i}</div>`,
+  ).join('\n      ');
+  const wireframeApp = `import React from 'react';
+export default function App() {
+  return (
+    <main className="p-6">
+      ${boxedDivs}
+    </main>
+  );
+}
+`;
+  const res = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: wireframeApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(res.ok, true);
+  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:ROOT_BG]')));
+  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:BORDER_DENSITY]')));
+});

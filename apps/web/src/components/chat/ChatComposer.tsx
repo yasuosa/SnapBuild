@@ -40,6 +40,13 @@ import {
 } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
 import { getFileBadgeInfo } from '../../lib/fileDiff';
+import {
+  getStyleSkillLabel,
+  getStyleSkillVisualMeta,
+  isStyleSkill,
+  isStyleSkillSlug,
+  partitionSkills,
+} from '../../lib/styleSkills';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useStreamStore } from '../../stores/useStreamStore';
 import {
@@ -50,6 +57,7 @@ import {
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { AttachmentTray } from './AttachmentTray';
 import { ComposerModelPill } from './ComposerModelPill';
+import { VisualStylePicker } from './VisualStylePicker';
 import {
   insertTranscriptAtTextareaCursor,
   VoiceInputButton,
@@ -169,6 +177,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const selectedSkillSlugs = useWorkspaceStore((s) => s.selectedSkillSlugs);
   const skillPinScope = useWorkspaceStore((s) => s.skillPinScope);
   const toggleSkillSlug = useWorkspaceStore((s) => s.toggleSkillSlug);
+  const selectStyleSkill = useWorkspaceStore((s) => s.selectStyleSkill);
   const addSkillSlug = useWorkspaceStore((s) => s.addSkillSlug);
   const removeSkillSlug = useWorkspaceStore((s) => s.removeSkillSlug);
   const setSkillPinScope = useWorkspaceStore((s) => s.setSkillPinScope);
@@ -275,6 +284,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const [mentionMatch, setMentionMatch] = useState<TriggerMatch | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [stylePickerOpen, setStylePickerOpen] = useState(false);
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
   const [mcpPickerOpen, setMcpPickerOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -360,6 +370,18 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   }, [liveTasks]);
 
   const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
+  const { styleSkills: enabledStyleSkills, engineeringSkills: enabledEngineeringSkills } = useMemo(
+    () => partitionSkills(enabledSkills),
+    [enabledSkills],
+  );
+  const selectedStyleSlug = useMemo(
+    () => selectedSkillSlugs.find(isStyleSkillSlug) ?? null,
+    [selectedSkillSlugs],
+  );
+  const selectedEngineeringSlugs = useMemo(
+    () => selectedSkillSlugs.filter((slug) => !isStyleSkillSlug(slug)),
+    [selectedSkillSlugs],
+  );
   const enabledMcpServers = useMemo(() => mcpServers.filter((srv) => srv.enabled), [mcpServers]);
   const activeMcpSlugs = useMemo(() => {
     if (mcpSelectionCustomized) return selectedMcpSlugs;
@@ -558,6 +580,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
     setInput('');
     setSlashMatch(null);
     setMentionMatch(null);
+    setStylePickerOpen(false);
     setSkillPickerOpen(false);
     setMcpPickerOpen(false);
     onSubmitted?.();
@@ -906,6 +929,8 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                 {slashCandidates.map((skill, idx) => {
                   const active = idx === slashIndex;
                   const pinned = selectedSkillSlugs.includes(skill.slug);
+                  const styleSkill = isStyleSkill(skill);
+                  const styleMeta = styleSkill ? getStyleSkillVisualMeta(skill) : null;
                   return (
                     <button
                       key={skill.id}
@@ -922,12 +947,28 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
+                          {styleMeta && (
+                            <span className="inline-flex shrink-0 items-center -space-x-1" aria-hidden="true">
+                              {styleMeta.swatches.map((hex, swatchIdx) => (
+                                <span
+                                  key={`${hex}-${swatchIdx}`}
+                                  style={{ backgroundColor: hex }}
+                                  className="h-2.5 w-2.5 rounded-full border border-black/15 ring-1 ring-[var(--bg-surface)]"
+                                />
+                              ))}
+                            </span>
+                          )}
                           <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                             /{skill.slug}
                           </span>
                           <span className="truncate text-[12px] text-[var(--text-secondary)]">
-                            {skill.name}
+                            {styleSkill ? getStyleSkillLabel(skill.slug, skill) : skill.name}
                           </span>
+                          {styleSkill && (
+                            <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[9.5px] leading-none text-[var(--text-muted)]">
+                              风格
+                            </span>
+                          )}
                         </div>
                         <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
                           {skill.description}
@@ -1160,14 +1201,35 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
               <div className="flex flex-wrap items-center gap-1.5">
                 {selectedSkillSlugs.map((slug) => {
                   const info = skillBySlug.get(slug);
+                  const styleSkill = isStyleSkillSlug(slug);
+                  const styleMeta = styleSkill ? getStyleSkillVisualMeta(info ?? slug) : null;
                   return (
                     <span
                       key={slug}
                       title={info ? `${info.name}：${info.description}` : `/${slug}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] pl-2 pr-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full border pl-2 pr-1 py-0.5 text-[11px] text-[var(--text-primary)]',
+                        styleSkill
+                          ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/45 font-medium'
+                          : 'border-[var(--border-default)] bg-[var(--bg-surface)] font-mono',
+                      )}
                     >
-                      <span className="text-[var(--text-secondary)]">✦</span>
-                      <span>/{slug}</span>
+                      {styleMeta ? (
+                        <span className="inline-flex shrink-0 items-center -space-x-1" aria-hidden="true">
+                          {styleMeta.swatches.map((hex, swatchIdx) => (
+                            <span
+                              key={`${hex}-${swatchIdx}`}
+                              style={{ backgroundColor: hex }}
+                              className="h-2.5 w-2.5 rounded-full border border-black/15 ring-1 ring-[var(--bg-surface)]"
+                            />
+                          ))}
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-secondary)]">✦</span>
+                      )}
+                      <span>
+                        {styleSkill ? getStyleSkillLabel(slug, info) : `/${slug}`}
+                      </span>
                       <button
                         type="button"
                         disabled={isGenerating}
@@ -1347,32 +1409,50 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
             <div className="flex items-center justify-between gap-2 pt-0.5">
               <div className="flex min-w-0 items-center gap-1.5">
 
-              {/* Skill 快捷挂载按钮与浮层 */}
+              {/* 视觉风格单选器（与工程 Skill 分区呈现） */}
+              <VisualStylePicker
+                styleSkills={enabledStyleSkills}
+                selectedStyleSlug={selectedStyleSlug}
+                disabled={isGenerating}
+                placement="top"
+                open={stylePickerOpen}
+                onOpenChange={(next) => {
+                  if (next) {
+                    setSkillPickerOpen(false);
+                    setMcpPickerOpen(false);
+                  }
+                  setStylePickerOpen(next);
+                }}
+                onSelect={selectStyleSkill}
+              />
+
+              {/* 工程 Skill 快捷挂载按钮与浮层 */}
               <div ref={pickerRef} className="relative">
                 <button
                   type="button"
                   disabled={isGenerating}
                   onClick={() => {
+                    setStylePickerOpen(false);
                     setMcpPickerOpen(false);
                     setSkillPickerOpen((prev) => !prev);
                   }}
-                  title="挂载精选或自定义 Skill（最多 3 个）"
+                  title="挂载工程与领域 Skill（与视觉风格合计最多 3 个）"
                   className={cn(
                     'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50',
-                    selectedSkillSlugs.length > 0 || skillPickerOpen
+                    selectedEngineeringSlugs.length > 0 || skillPickerOpen
                       ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                       : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
                   )}
                 >
-                  {selectedSkillSlugs.length > 0 ? (
+                  {selectedEngineeringSlugs.length > 0 ? (
                     <Sparkles className="h-3 w-3 text-[var(--text-primary)]" />
                   ) : (
                     <Plus className="h-3 w-3" />
                   )}
                   <span>Skill</span>
-                  {selectedSkillSlugs.length > 0 && (
+                  {selectedEngineeringSlugs.length > 0 && (
                     <span className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-primary)]">
-                      {selectedSkillSlugs.length}
+                      {selectedEngineeringSlugs.length}
                     </span>
                   )}
                 </button>
@@ -1381,7 +1461,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   <div className="fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-30 flex max-h-[calc(100dvh-6rem)] flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-2 sm:w-76">
                     <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
                       <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
-                        选择挂载 Skill
+                        {enabledStyleSkills.length > 0 ? '工程与领域 Skill' : '选择挂载 Skill'}
                       </span>
                       <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
                         {selectedSkillSlugs.length}/3
@@ -1389,12 +1469,12 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                     </div>
 
                     <div className="min-h-0 flex-1 max-h-60 overflow-y-auto p-1.5 space-y-0.5">
-                      {enabledSkills.length === 0 ? (
+                      {enabledEngineeringSkills.length === 0 ? (
                         <div className="px-3 py-5 text-center text-[11.5px] text-[var(--text-muted)]">
-                          暂无已启用的 Skill
+                          暂无已启用的工程 Skill
                         </div>
                       ) : (
-                        enabledSkills.map((skill) => {
+                        enabledEngineeringSkills.map((skill) => {
                           const checked = selectedSkillSlugs.includes(skill.slug);
                           return (
                             <button
@@ -1463,6 +1543,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
                   type="button"
                   disabled={isGenerating}
                   onClick={() => {
+                    setStylePickerOpen(false);
                     setSkillPickerOpen(false);
                     setMcpPickerOpen((prev) => !prev);
                   }}

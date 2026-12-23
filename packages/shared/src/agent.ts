@@ -202,6 +202,9 @@ export interface AgentPlanSummary {
   files: AgentPlanFileItem[];
   steps: string[];
   risks?: string[];
+  visualDirection?: string;
+  styleSkills?: string[];
+  styleSpecPaths?: string[];
 }
 
 export type AgentTaskStatus = 'pending' | 'in_progress' | 'completed';

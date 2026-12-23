@@ -335,3 +335,91 @@ test('fetch_url is registered and allowed in Plan Mode', () => {
   assert.equal(PLAN_MODE_READONLY_TOOLS.has('fetch_url'), true);
   assert.ok(getPlanModeTools().some((t) => t.name === 'fetch_url'));
 });
+
+test('extracts CSS design tokens, fonts, rgb colors and layout sections', () => {
+  const richHtml = `<!doctype html>
+<html>
+<head>
+  <title>山野烘培工坊</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600&family=Plus+Jakarta+Sans:wght@400;600&display=swap" />
+  <style>
+    :root {
+      --bg-canvas: #faf6f0;
+      --accent-crust: #b85d2b;
+      --radius-card: 16px;
+      --counter-step: 1;
+    }
+    body {
+      font-family: "Instrument Serif", "PingFang SC", sans-serif;
+      color: rgb(32, 24, 20);
+      background: rgba(250, 246, 240, 1);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav><a href="/">首页</a><a href="/menu">每日出炉</a><a href="/story">酵种故事</a></nav>
+  </header>
+  <main>
+    <section id="hero"><h1>今日酸种面团与手工可颂</h1><p>每日清晨六点石窑现烤。</p></section>
+    <section aria-label="门店地址"><h2>杭州天目里工坊</h2></section>
+  </main>
+  <footer>© 山野烘培</footer>
+</body>
+</html>`;
+
+  const p = extractHtmlContent(richHtml);
+  assert.ok(p.fonts?.includes('Playfair Display'));
+  assert.ok(p.fonts?.includes('Plus Jakarta Sans'));
+  assert.ok(p.fonts?.includes('Instrument Serif'));
+  assert.ok(p.cssVariables?.some((v) => v.name === '--bg-canvas' && v.value === '#faf6f0'));
+  assert.ok(p.cssVariables?.some((v) => v.name === '--accent-crust' && v.value === '#b85d2b'));
+  assert.ok(!p.cssVariables?.some((v) => v.name === '--counter-step'));
+  assert.ok(p.colors.includes('#201814'));
+  assert.ok(p.layoutSections?.some((s) => s.includes('Nav:') && s.includes('每日出炉')));
+  assert.ok(p.layoutSections?.some((s) => s.includes('Section: 今日酸种面团与手工可颂')));
+  assert.equal(p.isLikelySpaShell, undefined);
+
+  const formatted = formatFetchUrlOutput({
+    ok: true,
+    requestedUrl: 'https://bakery.example.com/',
+    finalUrl: 'https://bakery.example.com/',
+    status: 200,
+    contentType: 'text/html',
+    redirects: [],
+    binary: false,
+    bytes: 512,
+    bodyTruncated: false,
+    page: p,
+    displayTarget: 'bakery.example.com',
+  });
+  assert.match(formatted, /Fonts \(页面声明字体\):.*Playfair Display/);
+  assert.match(formatted, /CSS Design Tokens/);
+  assert.match(formatted, /Layout Structure:/);
+});
+
+test('detects empty JS SPA shell and emits anti-hallucination warning', () => {
+  const spaHtml = `<!doctype html>
+<html>
+<head><title>App Shell</title><script type="module" src="/assets/index.js"></script></head>
+<body><div id="root"></div></body>
+</html>`;
+  const p = extractHtmlContent(spaHtml);
+  assert.equal(p.isLikelySpaShell, true);
+  assert.equal(p.text, '');
+  const formatted = formatFetchUrlOutput({
+    ok: true,
+    requestedUrl: 'https://spa.example.com/',
+    finalUrl: 'https://spa.example.com/',
+    status: 200,
+    contentType: 'text/html',
+    redirects: [],
+    binary: false,
+    bytes: 180,
+    bodyTruncated: false,
+    page: p,
+    displayTarget: 'spa.example.com',
+  });
+  assert.match(formatted, /SPA 空壳/);
+  assert.match(formatted, /严禁假装已经看过/);
+});

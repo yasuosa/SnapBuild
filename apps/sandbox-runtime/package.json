@@ -7,6 +7,11 @@
     "build": "node build.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/playfair-display": "^5.3.1",
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
+    "@fontsource-variable/space-grotesk": "^5.3.1",
+    "@fontsource/instrument-serif": "^5.3.1",
     "@tailwindcss/browser": "^4.3.5",
     "clsx": "^2.1.1",
     "date-fns": "^4.4.0",

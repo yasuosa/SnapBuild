@@ -417,6 +417,20 @@ export const SUBMIT_PLAN_TOOL: LLMToolDefinition = {
         description: '可选：需要注意的边界、依赖或兼容性提示',
         items: { type: 'string' },
       },
+      visualDirection: {
+        type: 'string',
+        description: '可选：1~2 句明确本轮选定的视觉美学方向、主辅色板、字体搭配与材质层次',
+      },
+      styleSkills: {
+        type: 'array',
+        description: '可选：本轮选定并将在构建阶段沿用的技能 slug 列表（如 ui-style-*）',
+        items: { type: 'string' },
+      },
+      styleSpecPaths: {
+        type: 'array',
+        description: '可选：本轮已查阅并将在构建阶段严格执行的技能参考文档路径（如 ui-style-editorial/references/warm.md）',
+        items: { type: 'string' },
+      },
     },
     required: ['title', 'goal', 'files', 'steps'],
     additionalProperties: false,
@@ -702,6 +716,7 @@ export interface AgentToolExecutionContext {
   ownerId?: string | null;
   allowUserSkillScripts?: boolean;
   availableSkillSlugs?: string[];
+  loadedStyleSkills?: Set<string>;
   attachments?: LLMAttachmentTextFile[];
   imageAttachments?: LLMSessionImageAsset[];
   signal?: AbortSignal;
@@ -722,6 +737,7 @@ export interface AgentToolExecutionResult {
   };
   verifyResult?: VerifyBuildResult;
   loadedSkillSlug?: string;
+  loadedSkillResourcePath?: string;
   tasksUpdate?: AgentTaskItem[];
   submittedPlan?: AgentPlanSummary;
 }
@@ -908,22 +924,30 @@ export async function executeAgentTool(
           frontendStack: ctx.frontendStack,
           backendStack: ctx.backendStack,
           entryFile,
+          qualityMode: 'agent',
         });
 
+        const warningCount = result.warnings.length;
         const summary = result.ok
-          ? `编译预检通过（入口：${result.entryFile}，${result.durationMs}ms）`
-          : `编译预检发现 ${result.errors.length} 处错误（${result.durationMs}ms）`;
+          ? warningCount > 0
+            ? `编译预检通过，含 ${warningCount} 条质量提醒（入口：${result.entryFile}，${result.durationMs}ms）`
+            : `编译预检通过（入口：${result.entryFile}，${result.durationMs}ms）`
+          : `编译与质量预检发现 ${result.errors.length} 处阻塞问题（${result.durationMs}ms）`;
+
+        const warningsBlock =
+          warningCount > 0
+            ? `\n质量与构建提醒（建议结合剩余步数优化高价值视觉/图表提醒）：\n${result.warnings
+                .slice(0, 10)
+                .map((w) => `- ${w}`)
+                .join('\n')}`
+            : '';
 
         const llmOutput = result.ok
-          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${
-              result.warnings.length > 0
-                ? `\n警告：\n${result.warnings.map((w) => `- ${w}`).join('\n')}`
-                : ''
-            }`
-          : `verify_build 失败，共 ${result.errors.length} 处错误，请立刻定位修复后重新调用 verify_build：\n${result.errors
+          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${warningsBlock}`
+          : `verify_build 失败，共 ${result.errors.length} 处阻塞错误，请立刻定位修复后重新调用 verify_build：\n${result.errors
               .slice(0, 12)
               .map((e, i) => `${i + 1}. ${e}`)
-              .join('\n')}`;
+              .join('\n')}${warningsBlock}`;
 
         return {
           ok: result.ok,
@@ -958,6 +982,7 @@ export async function executeAgentTool(
         }
 
         const bundledFiles = skill.files ?? [];
+        const referenceFiles = bundledFiles.filter((f) => f.kind === 'reference');
         const bundleSection =
           bundledFiles.length > 0
             ? `\n\n## 技能包附属文件\n${bundledFiles
@@ -965,12 +990,30 @@ export async function executeAgentTool(
                 .join('\n')}\n（可使用 read_skill_resource 读取文档/资源，使用 run_skill_script 运行 scripts/ 下脚本）`
             : '';
 
+        let stylePrecedenceNote = '';
+        if (skill.slug.startsWith('ui-style-')) {
+          const conflictingActive = Array.from(ctx.loadedStyleSkills ?? []).filter(
+            (existing) => existing !== skill.slug,
+          );
+          if (conflictingActive.length > 0) {
+            stylePrecedenceNote = `\n\n> **风格冲突警示**：本轮此前已激活风格包 ${conflictingActive
+              .map((s) => `\`${s}\``)
+              .join('、')}。严禁在同一页面混用两套冲突的 \`ui-style-*\` 视觉体系！请坚定沿用单一风格包，勿将两套配色与排版硬拼在一起。`;
+          } else {
+            const refDirective =
+              referenceFiles.length > 0
+                ? `该风格包包含 ${referenceFiles.length} 份参考规范，请挑选 **1 份**最贴合本轮业务场景的 \`references/*.md\` 调用 \`read_skill_resource\` 查阅后严格落实。`
+                : '请严格按该风格包的配色、字体与材质规范落实界面。';
+            stylePrecedenceNote = `\n\n> **风格优先级说明**：\`${skill.slug}\` 的色板、字体、圆角与表面令牌覆盖 \`ui-design-system\` 等通用默认倾向；${refDirective}切勿再加载其他冲突的 \`ui-style-*\` 风格包。`;
+          }
+        }
+
         return {
           ok: true,
           toolName: call.name,
           toolSource,
           summary: `加载技能「${skill.name}」(${skill.slug})`,
-          llmOutput: `# 已加载技能：${skill.name} (${skill.slug})\n\n${skill.contentMd}${bundleSection}`,
+          llmOutput: `# 已加载技能：${skill.name} (${skill.slug})\n\n${skill.contentMd}${bundleSection}${stylePrecedenceNote}`,
           durationMs: Date.now() - start,
           loadedSkillSlug: skill.slug,
         };
@@ -1012,6 +1055,7 @@ export async function executeAgentTool(
           llmOutput: `# 技能资源：${slug}/${file.path} (${file.kind})\n\n${body}`,
           durationMs: Date.now() - start,
           loadedSkillSlug: skill.slug,
+          loadedSkillResourcePath: `${skill.slug}/${file.path}`,
         };
       }
 
@@ -1382,6 +1426,29 @@ export async function executeAgentTool(
           .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
           .map((s) => s.trim().slice(0, 240))
           .slice(0, 6);
+        const visualDirection = asString(args.visualDirection ?? args.visual_direction)
+          .trim()
+          .slice(0, 400);
+        const rawStyleSkills = Array.isArray(args.styleSkills ?? args.style_skills)
+          ? ((args.styleSkills ?? args.style_skills) as unknown[])
+          : [];
+        const styleSkills = Array.from(
+          new Set(
+            rawStyleSkills
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .map((s) => s.trim().toLowerCase().slice(0, 64)),
+          ),
+        ).slice(0, 6);
+        const rawStyleSpecPaths = Array.isArray(args.styleSpecPaths ?? args.style_spec_paths)
+          ? ((args.styleSpecPaths ?? args.style_spec_paths) as unknown[])
+          : [];
+        const styleSpecPaths = Array.from(
+          new Set(
+            rawStyleSpecPaths
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .map((s) => s.trim().slice(0, 180)),
+          ),
+        ).slice(0, 6);
 
         const plan: AgentPlanSummary = {
           title,
@@ -1389,6 +1456,9 @@ export async function executeAgentTool(
           files,
           steps: steps.length > 0 ? steps : ['按文件清单逐步完成实现并校验编译通过'],
           ...(risks.length > 0 ? { risks } : {}),
+          ...(visualDirection ? { visualDirection } : {}),
+          ...(styleSkills.length > 0 ? { styleSkills } : {}),
+          ...(styleSpecPaths.length > 0 ? { styleSpecPaths } : {}),
         };
         return {
           ok: true,

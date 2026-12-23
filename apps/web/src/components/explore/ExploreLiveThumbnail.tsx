@@ -228,7 +228,7 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
           loading="lazy"
           sandbox="allow-scripts allow-forms allow-modals"
           srcDoc={srcdoc}
-          className="pointer-events-none absolute left-0 top-0 border-0 bg-white"
+          className="pointer-events-none absolute left-0 top-0 border-0 bg-transparent"
           style={{
             width: THUMB_WIDTH,
             height: THUMB_HEIGHT,

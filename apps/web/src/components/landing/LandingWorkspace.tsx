@@ -32,6 +32,12 @@ import {
   prepareFileListForUpload,
 } from '../../lib/attachmentFiles';
 import { cn } from '../../lib/cn';
+import {
+  getStyleSkillLabel,
+  getStyleSkillVisualMeta,
+  isStyleSkillSlug,
+  partitionSkills,
+} from '../../lib/styleSkills';
 import { SCENARIO_TEMPLATES, type ScenarioTemplate } from '../../lib/templates';
 import { formatRelativeTime } from '../../lib/time';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
@@ -44,6 +50,7 @@ import {
 } from '../../stores/useWorkspaceStore';
 import { AttachmentTray } from '../chat/AttachmentTray';
 import { ComposerModelPill } from '../chat/ComposerModelPill';
+import { VisualStylePicker } from '../chat/VisualStylePicker';
 import {
   insertTranscriptAtTextareaCursor,
   VoiceInputButton,
@@ -72,7 +79,9 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const setSettingsOpen = useWorkspaceStore((s) => s.setSettingsOpen);
   const agentMode = useWorkspaceStore((s) => s.agentMode);
   const setAgentMode = useWorkspaceStore((s) => s.setAgentMode);
+  const skills = useWorkspaceStore((s) => s.skills);
   const selectedSkillSlugs = useWorkspaceStore((s) => s.selectedSkillSlugs);
+  const selectStyleSkill = useWorkspaceStore((s) => s.selectStyleSkill);
   const removeSkillSlug = useWorkspaceStore((s) => s.removeSkillSlug);
   const setSkillsModalOpen = useWorkspaceStore((s) => s.setSkillsModalOpen);
   const customTemplates = useWorkspaceStore((s) => s.customTemplates);
@@ -156,6 +165,23 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
       window.dispatchEvent(new PopStateEvent('popstate'));
     }
   };
+
+  const enabledStyleSkills = useMemo(
+    () => partitionSkills(skills.filter((s) => s.enabled)).styleSkills,
+    [skills],
+  );
+  const skillBySlug = useMemo(() => {
+    const map = new Map(skills.map((s) => [s.slug, s]));
+    return map;
+  }, [skills]);
+  const selectedStyleSlug = useMemo(
+    () => selectedSkillSlugs.find(isStyleSkillSlug) ?? null,
+    [selectedSkillSlugs],
+  );
+  const selectedEngineeringSlugs = useMemo(
+    () => selectedSkillSlugs.filter((slug) => !isStyleSkillSlug(slug)),
+    [selectedSkillSlugs],
+  );
 
   const recentSessions = sessions.slice(0, 3);
   const shouldLoadShowcase = recentSessions.length === 0;
@@ -334,6 +360,16 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
     setDraftFrontendStack(tpl.frontendStack);
     setDraftBackendStack(tpl.backendStack);
 
+    // 若用户尚未手动选择视觉风格，且模板推荐的风格技能已启用，则自动为该模板挂载推荐视觉风格
+    const hasRecommendedStyle = Boolean(
+      !selectedStyleSlug &&
+        tpl.recommendedStyleSlug &&
+        enabledStyleSkills.some((s) => s.slug === tpl.recommendedStyleSlug),
+    );
+    const effectiveTemplateSkills = hasRecommendedStyle
+      ? [tpl.recommendedStyleSlug!, ...selectedEngineeringSlugs].slice(0, 3)
+      : [...selectedSkillSlugs];
+
     if (needsLoginForGenerate) {
       setPrompt(tpl.prompt);
       savePendingAction({
@@ -342,7 +378,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
         frontendStack: tpl.frontendStack,
         backendStack: tpl.backendStack,
         mode: agentMode,
-        ...(selectedSkillSlugs.length > 0 ? { skillSlugs: [...selectedSkillSlugs] } : {}),
+        ...(effectiveTemplateSkills.length > 0 ? { skillSlugs: effectiveTemplateSkills } : {}),
         title: tpl.title,
       });
       openAuthModal('login', '登录后将自动为你开始生成');
@@ -364,6 +400,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
         backendStack: tpl.backendStack,
         title: tpl.title,
         ignoreDraftAttachments: true,
+        ...(hasRecommendedStyle ? { skillSlugsOverride: effectiveTemplateSkills } : {}),
       });
     } finally {
       setSubmitting(false);
@@ -500,22 +537,48 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
 
             {selectedSkillSlugs.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
-                <span className="text-[11px] text-[var(--text-muted)]">已挂载 Skill</span>
-                {selectedSkillSlugs.map((slug) => (
-                  <span
-                    key={slug}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--bg-canvas)] pl-2 pr-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
-                  >
-                    <span>✦ /{slug}</span>
-                    <button
-                      type="button"
-                      onClick={() => removeSkillSlug(slug)}
-                      className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                <span className="text-[11px] text-[var(--text-muted)]">已挂载</span>
+                {selectedSkillSlugs.map((slug) => {
+                  const info = skillBySlug.get(slug);
+                  const styleSkill = isStyleSkillSlug(slug);
+                  const styleMeta = styleSkill ? getStyleSkillVisualMeta(info ?? slug) : null;
+                  return (
+                    <span
+                      key={slug}
+                      title={info ? `${info.name}：${info.description}` : `/${slug}`}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full border pl-2 pr-1 py-0.5 text-[11px] text-[var(--text-primary)]',
+                        styleSkill
+                          ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/45 font-medium'
+                          : 'border-[var(--border-default)] bg-[var(--bg-canvas)] font-mono',
+                      )}
                     >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                ))}
+                      {styleMeta ? (
+                        <span className="inline-flex shrink-0 items-center -space-x-1" aria-hidden="true">
+                          {styleMeta.swatches.map((hex, swatchIdx) => (
+                            <span
+                              key={`${hex}-${swatchIdx}`}
+                              style={{ backgroundColor: hex }}
+                              className="h-2.5 w-2.5 rounded-full border border-black/15 ring-1 ring-[var(--bg-surface)]"
+                            />
+                          ))}
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-secondary)]">✦</span>
+                      )}
+                      <span>
+                        {styleSkill ? getStyleSkillLabel(slug, info) : `/${slug}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeSkillSlug(slug)}
+                        className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             )}
 
@@ -675,13 +738,26 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   <span>文件夹</span>
                 </button>
 
+                <VisualStylePicker
+                  styleSkills={enabledStyleSkills}
+                  selectedStyleSlug={selectedStyleSlug}
+                  disabled={submitting}
+                  placement="bottom"
+                  onSelect={selectStyleSkill}
+                />
+
                 <button
                   type="button"
                   onClick={() => setSkillsModalOpen(true)}
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 sm:px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <Sparkles className="h-3 w-3" />
-                  <span>Skill{selectedSkillSlugs.length > 0 ? ` (${selectedSkillSlugs.length})` : ''}</span>
+                  <span>
+                    Skill
+                    {selectedEngineeringSlugs.length > 0
+                      ? ` (${selectedEngineeringSlugs.length})`
+                      : ''}
+                  </span>
                 </button>
 
                 <ComposerModelPill
@@ -758,6 +834,20 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                       <span className="truncate text-[11px] font-medium text-[var(--text-muted)]">
                         {tpl.category}
                       </span>
+                      {tpl.swatches && tpl.aestheticTag && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--text-secondary)]">
+                          <span className="inline-flex items-center -space-x-1" aria-hidden="true">
+                            {tpl.swatches.map((hex, idx) => (
+                              <span
+                                key={`${hex}-${idx}`}
+                                style={{ backgroundColor: hex }}
+                                className="h-2 w-2 rounded-full border border-black/15 ring-1 ring-[var(--bg-canvas)]"
+                              />
+                            ))}
+                          </span>
+                          <span>{tpl.aestheticTag}</span>
+                        </span>
+                      )}
                       {tpl.isMarketplace && (
                         <span className="shrink-0 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-[var(--accent-focus)]">
                           市场模板

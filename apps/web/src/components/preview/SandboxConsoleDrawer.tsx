@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   ChevronDown,
@@ -24,6 +25,7 @@ function formatLogTime(ts: number): string {
 
 export function SandboxConsoleDrawer() {
   const consoleLogs = useWorkspaceStore((s) => s.consoleLogs);
+  const visualHealth = useWorkspaceStore((s) => s.visualHealth);
   const clearConsoleLogs = useWorkspaceStore((s) => s.clearConsoleLogs);
   const autoHealEnabled = useWorkspaceStore((s) => s.autoHealEnabled);
   const setAutoHealEnabled = useWorkspaceStore((s) => s.setAutoHealEnabled);
@@ -34,6 +36,35 @@ export function SandboxConsoleDrawer() {
   const [filter, setFilter] = useState<LogFilter>('all');
   const [height, setHeight] = useState(176);
   const dragStateRef = useRef<{ startY: number; startH: number } | null>(null);
+
+  const healthIssues = useMemo<string[]>(() => {
+    if (!visualHealth) return [];
+    const list: string[] = [];
+    if (visualHealth.isEmptyRoot) {
+      list.push('页面根节点 #root 渲染高度为 0（疑似白屏）');
+    }
+    if (visualHealth.hasHorizontalOverflow) {
+      list.push(`水平溢出 +${visualHealth.horizontalOverflowPx}px（视口宽 ${visualHealth.viewportWidth}px）`);
+    }
+    if (visualHealth.brokenImages.length > 0) {
+      const sample = visualHealth.brokenImages
+        .slice(0, 2)
+        .map((img) => img.src)
+        .join(', ');
+      list.push(`${visualHealth.brokenImages.length} 张图片加载失败（${sample}）`);
+    }
+    if (visualHealth.cspViolationCount > 0) {
+      list.push(
+        `拦截 ${visualHealth.cspViolationCount} 次 CSP 外链请求（${visualHealth.cspViolations[0] || 'policy'}）`,
+      );
+    }
+    if (visualHealth.largeEmojiNodesCount > 0) {
+      list.push(
+        `${visualHealth.largeEmojiNodesCount} 处大号 Emoji（>=28px），建议替换为 Lucide 矢量图标或精致 SVG`,
+      );
+    }
+    return list;
+  }, [visualHealth]);
 
   const errorCount = useMemo(
     () => consoleLogs.filter((l) => l.level === 'error').length,
@@ -83,6 +114,18 @@ export function SandboxConsoleDrawer() {
     });
   };
 
+  const handleFixVisualHealth = () => {
+    if (isGenerating || healthIssues.length === 0) return;
+    const recentLines = consoleLogs
+      .slice(-12)
+      .map((l) => `[${l.level.toUpperCase()}] ${l.args.join(' ')}`);
+    const primaryMsg = `视觉健康巡检发现以下问题，请定向排查并修复：\n- ${healthIssues.join('\n- ')}`;
+    void fixPreviewError({
+      message: primaryMsg,
+      consoleLogs: recentLines,
+    });
+  };
+
   return (
     <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
       {open && (
@@ -122,6 +165,37 @@ export function SandboxConsoleDrawer() {
             )}
             {open ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
           </button>
+
+          {visualHealth && healthIssues.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(true);
+                setFilter('warn');
+              }}
+              title={healthIssues.join('\n')}
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 px-1.5 text-[10px] font-medium text-amber-500 hover:bg-amber-500/18 transition-colors cursor-pointer"
+            >
+              <Activity className="h-2.5 w-2.5" />
+              <span>巡检 {healthIssues.length} 项</span>
+            </button>
+          )}
+
+          {open && visualHealth && healthIssues.length === 0 && (
+            <span
+              title={
+                visualHealth.loadedFontFamilies.length > 0
+                  ? `已加载离线字体：${visualHealth.loadedFontFamilies.join('、')}`
+                  : '视觉健康巡检通过'
+              }
+              className="hidden md:inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500"
+            >
+              <Activity className="h-2.5 w-2.5" />
+              <span>
+                健康{visualHealth.loadedFontsCount > 0 ? ` · ${visualHealth.loadedFontsCount} 字体` : ''}
+              </span>
+            </span>
+          )}
 
           {open && (
             <div className="hidden sm:flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
@@ -198,6 +272,26 @@ export function SandboxConsoleDrawer() {
           style={{ height }}
           className="overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11.5px] select-text"
         >
+          {healthIssues.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-[var(--status-warning-soft)]/70 px-3 py-1.5 font-sans text-[11px] text-[var(--text-primary)]">
+              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                <Activity className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-warning)]" />
+                <span className="min-w-0 flex-1 leading-snug text-[var(--text-secondary)]">
+                  <strong className="font-medium text-[var(--text-primary)]">视觉健康巡检：</strong>
+                  {healthIssues.join(' · ')}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={handleFixVisualHealth}
+                className="inline-flex h-5.5 shrink-0 items-center gap-1 rounded bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-focus)] hover:brightness-110 disabled:opacity-40 transition-all cursor-pointer"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>AI 修复视觉问题</span>
+              </button>
+            </div>
+          )}
           {filtered.length === 0 ? (
             <div className="flex h-full items-center justify-center text-[11.5px] text-[var(--text-muted)]">
               暂无控制台输出
