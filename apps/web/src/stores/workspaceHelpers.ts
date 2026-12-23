@@ -125,6 +125,27 @@ export function persistAutoHealEnabled(enabled: boolean): void {
   }
 }
 
+const SKIP_STYLE_PREVIEW_STORAGE_KEY = 'snapbuild_skip_style_preview_v1';
+
+export function readInitialSkipStylePreview(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = window.localStorage.getItem(SKIP_STYLE_PREVIEW_STORAGE_KEY);
+    return saved === '1' || saved === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function persistSkipStylePreview(skip: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SKIP_STYLE_PREVIEW_STORAGE_KEY, skip ? '1' : '0');
+  } catch {
+    // ignore storage error
+  }
+}
+
 export function readInitialAutoHealedVersionIds(): Record<string, boolean> {
   if (typeof window === 'undefined') return {};
   try {

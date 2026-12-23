@@ -21,6 +21,8 @@ import type {
   QuestionResolutionStatus,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
+import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
+import { StyleDirectionCardDeck } from './StyleDirectionCardDeck';
 
 export interface ArchivedQuestionAnswer {
   questionId: string;
@@ -190,11 +192,32 @@ export function QuestionAnswerDetailList({
                   <span className="break-words">{label}</span>
                 </span>
               ))}
-              {row.customText?.trim() && (
-                <span className="inline-flex items-center rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent-focus)] break-words">
-                  补充：{row.customText.trim()}
-                </span>
-              )}
+              {row.customText?.trim() && (() => {
+                const rawCustom = row.customText.trim();
+                let labelText = `补充：${rawCustom}`;
+                if (rawCustom.startsWith('{') && rawCustom.endsWith('}')) {
+                  try {
+                    const parsed = JSON.parse(rawCustom) as {
+                      themeMode?: string;
+                      primaryColor?: string;
+                      note?: string;
+                    };
+                    const parts: string[] = [];
+                    if (parsed.themeMode === 'dark') parts.push('暗色');
+                    else if (parsed.themeMode === 'light') parts.push('浅色');
+                    if (parsed.primaryColor) parts.push(`主色 ${parsed.primaryColor}`);
+                    if (parsed.note) parts.push(parsed.note);
+                    if (parts.length > 0) labelText = parts.join(' · ');
+                  } catch {
+                    // ignore
+                  }
+                }
+                return (
+                  <span className="inline-flex items-center rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent-focus)] break-words">
+                    {labelText}
+                  </span>
+                );
+              })()}
               {!hasChoice && (
                 <span className="text-[10.5px] text-[var(--text-muted)]">按推荐方案处理</span>
               )}
@@ -842,6 +865,9 @@ function InteractiveQuestionCard({
 }
 
 export function UserQuestionCard(props: UserQuestionCardProps) {
+  const skipStylePreview = useWorkspaceStore((s) => s.skipStylePreview);
+  const setSkipStylePreview = useWorkspaceStore((s) => s.setSkipStylePreview);
+
   if (props.mode === 'archived') {
     return (
       <QuestionSummaryBadge
@@ -857,6 +883,24 @@ export function UserQuestionCard(props: UserQuestionCardProps) {
   }
 
   if (props.mode === 'paused') {
+    if (
+      props.pausedQuestion.styleDirections &&
+      props.pausedQuestion.styleDirections.length > 0
+    ) {
+      return (
+        <StyleDirectionCardDeck
+          title={props.pausedQuestion.title}
+          options={props.pausedQuestion.styleDirections}
+          isPaused
+          submitting={props.submitting}
+          skipPreference={skipStylePreview}
+          onChangeSkipPreference={setSkipStylePreview}
+          onSubmit={(action, answers, freeformReply) =>
+            props.onSubmit(action, answers, freeformReply)
+          }
+        />
+      );
+    }
     return (
       <InteractiveQuestionCard
         mode="paused"
@@ -865,6 +909,22 @@ export function UserQuestionCard(props: UserQuestionCardProps) {
         questions={props.pausedQuestion.questions}
         submitting={props.submitting}
         onSubmit={(action, answers) => props.onSubmit(action, answers)}
+      />
+    );
+  }
+
+  if (props.question.styleDirections && props.question.styleDirections.length > 0) {
+    return (
+      <StyleDirectionCardDeck
+        title={props.question.title}
+        options={props.question.styleDirections}
+        expiresAt={props.question.expiresAt}
+        submitting={props.submitting}
+        skipPreference={skipStylePreview}
+        onChangeSkipPreference={setSkipStylePreview}
+        onSubmit={(action, answers, freeformReply) =>
+          props.onSubmit(action, answers, freeformReply)
+        }
       />
     );
   }

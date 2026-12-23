@@ -130,6 +130,7 @@ const generateRequestSchema = z
       .max(10, '单次最多 @ 引用 10 个文件')
       .optional(),
     approvedPlanText: z.string().max(4000).optional(),
+    skipStylePreview: z.boolean().optional(),
     routingOverride: z
       .object({
         thinkingProviderId: z.string().trim().max(80).nullable().optional(),

@@ -7,6 +7,7 @@ import type {
   QuestionAnswerItem,
   QuestionResolutionStatus,
   QuestionTimeoutAction,
+  StyleDirectionCardOption,
   SubmitQuestionAnswerRequest,
 } from '@snapbuild/shared';
 import { createGenerationStep } from '../db/repositories.js';
@@ -36,6 +37,7 @@ interface PendingQuestionEntry {
   callId: string;
   title?: string;
   questions: AskUserQuestionItem[];
+  styleDirections?: StyleDirectionCardOption[];
   expiresAt: number;
   timeoutAction: QuestionTimeoutAction;
   settle: (outcome: InternalQuestionResolution) => void;
@@ -49,6 +51,7 @@ export interface RequestQuestionParams {
   callId: string;
   title?: string;
   questions: AskUserQuestionItem[];
+  styleDirections?: StyleDirectionCardOption[];
   timeoutSec?: number;
   /** 仅用于测试或精确控制超时毫秒数；未传入时按 timeoutSec 裁剪至 60~600 秒 */
   timeoutMs?: number;
@@ -174,7 +177,30 @@ export function formatQuestionResolutionSummary(
             parts.push(ans.selectedLabels.join('/'));
           }
           if (ans.customText) {
-            parts.push(truncateText(ans.customText, 36));
+            let formattedCustom = truncateText(ans.customText, 36);
+            const rawTrim = ans.customText.trim();
+            if (rawTrim.startsWith('{') && rawTrim.endsWith('}')) {
+              try {
+                const obj = JSON.parse(rawTrim) as {
+                  themeMode?: string;
+                  primaryColor?: string;
+                  note?: string;
+                };
+                const chips: string[] = [];
+                if (obj.themeMode === 'dark') chips.push('暗色');
+                else if (obj.themeMode === 'light') chips.push('浅色');
+                if (typeof obj.primaryColor === 'string' && /^#[0-9a-f]{6}$/i.test(obj.primaryColor)) {
+                  chips.push(obj.primaryColor);
+                }
+                if (typeof obj.note === 'string' && obj.note.trim()) {
+                  chips.push(truncateText(obj.note, 24));
+                }
+                if (chips.length > 0) formattedCustom = chips.join(' / ');
+              } catch {
+                // ignore
+              }
+            }
+            parts.push(formattedCustom);
           }
           return `${tag}：${parts.join('；')}`;
         });
@@ -292,6 +318,9 @@ class QuestionCoordinator {
             ...q,
             options: q.options.map((opt) => ({ ...opt })),
           })),
+          ...(entry.styleDirections && entry.styleDirections.length > 0
+            ? { styleDirections: entry.styleDirections }
+            : {}),
           expiresAt: entry.expiresAt,
           timeoutAction: entry.timeoutAction,
         };
@@ -408,6 +437,9 @@ class QuestionCoordinator {
         callId: params.callId,
         ...(params.title ? { title: params.title } : {}),
         questions: params.questions,
+        ...(params.styleDirections && params.styleDirections.length > 0
+          ? { styleDirections: params.styleDirections }
+          : {}),
         expiresAt,
         timeoutAction,
         settle: cleanupAndResolve,
@@ -428,6 +460,9 @@ class QuestionCoordinator {
           callId: params.callId,
           ...(params.title ? { title: params.title } : {}),
           questions: params.questions,
+          ...(params.styleDirections && params.styleDirections.length > 0
+            ? { styleDirections: params.styleDirections }
+            : {}),
           expiresAt,
           timeoutAction,
         },

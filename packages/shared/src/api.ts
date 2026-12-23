@@ -103,6 +103,8 @@ export interface GenerateRequest {
   inspectAnchors?: VisualInspectAnchor[];
   mentionedFiles?: string[];
   approvedPlanText?: string;
+  /** 为 true 时跳过新会话首版的 3 套视觉风格预选 Demo 卡片，直接进入正式构建 */
+  skipStylePreview?: boolean;
   routingOverride?: SessionModelRoutingOverride;
   errorContext?: {
     message: string;

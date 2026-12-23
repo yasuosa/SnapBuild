@@ -10,6 +10,7 @@ import type {
   AskUserQuestionItem,
   QuestionResolutionStatus,
   QuestionTimeoutAction,
+  StyleDirectionCardOption,
 } from './agent.js';
 import type { TokenUsage, Version, VersionFile } from './models.js';
 import type { ModelExecutionPhase, RunModelRoutingSummary } from './providers.js';
@@ -116,6 +117,7 @@ export type GenerateSSEEvent =
         callId: string;
         title?: string;
         questions: AskUserQuestionItem[];
+        styleDirections?: StyleDirectionCardOption[];
         expiresAt: number;
         timeoutAction: QuestionTimeoutAction;
       };

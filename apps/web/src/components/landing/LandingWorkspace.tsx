@@ -82,6 +82,8 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const skills = useWorkspaceStore((s) => s.skills);
   const selectedSkillSlugs = useWorkspaceStore((s) => s.selectedSkillSlugs);
   const selectStyleSkill = useWorkspaceStore((s) => s.selectStyleSkill);
+  const skipStylePreview = useWorkspaceStore((s) => s.skipStylePreview);
+  const setSkipStylePreview = useWorkspaceStore((s) => s.setSkipStylePreview);
   const removeSkillSlug = useWorkspaceStore((s) => s.removeSkillSlug);
   const setSkillsModalOpen = useWorkspaceStore((s) => s.setSkillsModalOpen);
   const customTemplates = useWorkspaceStore((s) => s.customTemplates);
@@ -745,6 +747,27 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   placement="bottom"
                   onSelect={selectStyleSkill}
                 />
+
+                {!selectedStyleSlug && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setSkipStylePreview(!skipStylePreview)}
+                    title={
+                      skipStylePreview
+                        ? '已开启「记住跳过」直接生成；点击恢复首版先出 3 套视觉 Demo 卡片'
+                        : '新建首版默认先出 3 套风格 Demo 卡片供挑选（支持微调亮暗与主色）；点击可切换直接生成'
+                    }
+                    className={cn(
+                      'hidden sm:inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                      !skipStylePreview
+                        ? 'border-[var(--accent-focus)]/35 bg-[var(--accent-soft)]/70 text-[var(--accent-focus)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <span>{skipStylePreview ? '风格预选:关' : '风格预选:开'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
