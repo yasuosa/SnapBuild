@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Palette, Sparkles } from 'lucide-react';
 import type { SkillItem } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
@@ -49,7 +50,14 @@ export function VisualStylePicker({
 }: VisualStylePickerProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [popoverCoords, setPopoverCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const isControlled = controlledOpen !== undefined;
   const open = isControlled ? controlledOpen : internalOpen;
@@ -62,9 +70,46 @@ export function VisualStylePicker({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPopoverCoords(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const width = vw < 640 ? vw - 24 : Math.min(396, vw - 24);
+      const preferredHeight = Math.min(460, vh - 96);
+      const spaceBelow = vh - rect.bottom - 16;
+      const spaceAbove = rect.top - 16;
+
+      const openBottom =
+        placement === 'bottom'
+          ? spaceBelow >= Math.min(280, preferredHeight) || spaceBelow >= spaceAbove
+          : spaceAbove < Math.min(280, preferredHeight) && spaceBelow > spaceAbove;
+
+      const maxHeight = Math.max(
+        200,
+        Math.min(preferredHeight, openBottom ? spaceBelow : spaceAbove),
+      );
+      const top = openBottom ? rect.bottom + 8 : Math.max(12, rect.top - maxHeight - 8);
+      const left = vw < 640 ? 12 : Math.max(12, Math.min(rect.left, vw - width - 12));
+      setPopoverCoords({ top, left, width, maxHeight });
+    };
+
+    updatePosition();
+
     const onOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        popoverRef.current &&
+        !popoverRef.current.contains(target) &&
+        triggerRef.current &&
+        !triggerRef.current.contains(target)
+      ) {
         setOpen(false);
       }
     };
@@ -73,11 +118,15 @@ export function VisualStylePicker({
     };
     document.addEventListener('mousedown', onOutside);
     document.addEventListener('keydown', onEsc);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
     return () => {
       document.removeEventListener('mousedown', onOutside);
       document.removeEventListener('keydown', onEsc);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
     };
-  }, [open]);
+  }, [open, placement]);
 
   const enriched = useMemo(
     () =>
@@ -119,14 +168,10 @@ export function VisualStylePicker({
     setOpen(false);
   };
 
-  const popoverPositionClass =
-    placement === 'bottom'
-      ? 'fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-40 sm:absolute sm:inset-x-auto sm:bottom-auto sm:top-full sm:left-0 sm:mt-2 sm:w-[396px]'
-      : 'fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-40 sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-2 sm:w-[396px]';
-
   return (
-    <div ref={containerRef} className={cn('relative', className)}>
+    <div className={cn('relative shrink-0', className)}>
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         onClick={() => setOpen(!open)}
@@ -136,7 +181,7 @@ export function VisualStylePicker({
             : '选择界面视觉风格（默认由 AI 自动匹配）'
         }
         className={cn(
-          'inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+          'inline-flex h-7.5 items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50',
           activeEntry || open
             ? 'border-[var(--accent-focus)]/45 bg-[var(--bg-elevated)] text-[var(--text-primary)]'
             : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]',
@@ -155,13 +200,20 @@ export function VisualStylePicker({
         )}
       </button>
 
-      {open && (
-        <div
-          className={cn(
-            popoverPositionClass,
-            'flex max-h-[min(460px,calc(100dvh-6rem))] flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl',
-          )}
-        >
+      {open &&
+        popoverCoords &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              top: popoverCoords.top,
+              left: popoverCoords.left,
+              width: popoverCoords.width,
+              maxHeight: popoverCoords.maxHeight,
+            }}
+            className="fixed z-[80] flex flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+          >
           {/* 顶栏 + 明暗筛选 */}
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
             <div className="flex items-center gap-1.5">
@@ -286,7 +338,8 @@ export function VisualStylePicker({
               })}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

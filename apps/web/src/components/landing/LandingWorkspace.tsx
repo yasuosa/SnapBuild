@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUp,
   ArrowUpRight,
@@ -149,6 +150,11 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   const [submitting, setSubmitting] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [stackPopoverOpen, setStackPopoverOpen] = useState(false);
+  const [stackPopoverCoords, setStackPopoverCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
   const [showcaseItems, setShowcaseItems] = useState<PublicShowcaseItem[]>([]);
   const [showcaseLoading, setShowcaseLoading] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -156,6 +162,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   promptRef.current = prompt;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const stackTriggerRef = useRef<HTMLButtonElement | null>(null);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
 
@@ -186,9 +193,36 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
   }, []);
 
   useEffect(() => {
-    if (!stackPopoverOpen) return;
+    if (!stackPopoverOpen) {
+      setStackPopoverCoords(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const trigger = stackTriggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const width = Math.min(336, window.innerWidth - 24);
+      const estimatedHeight = 256;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const openUpward = spaceBelow < estimatedHeight && rect.top > estimatedHeight + 16;
+      const top = openUpward
+        ? Math.max(12, rect.top - estimatedHeight - 8)
+        : Math.min(window.innerHeight - estimatedHeight - 12, rect.bottom + 8);
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+      setStackPopoverCoords({ top, left, width });
+    };
+
+    updatePosition();
+
     const onOutside = (e: MouseEvent) => {
-      if (stackPopoverRef.current && !stackPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        stackPopoverRef.current &&
+        !stackPopoverRef.current.contains(target) &&
+        stackTriggerRef.current &&
+        !stackTriggerRef.current.contains(target)
+      ) {
         setStackPopoverOpen(false);
       }
     };
@@ -197,9 +231,13 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
     };
     document.addEventListener('mousedown', onOutside);
     document.addEventListener('keydown', onEsc);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
     return () => {
       document.removeEventListener('mousedown', onOutside);
       document.removeEventListener('keydown', onEsc);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
     };
   }, [stackPopoverOpen]);
 
@@ -498,7 +536,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
     <div className="relative h-full w-full overflow-y-auto landing-atmosphere">
       <div className="mx-auto flex w-full max-w-[1040px] flex-col px-4 py-8 pb-[max(3rem,env(safe-area-inset-bottom,0px))] sm:px-6 sm:py-12 md:py-16 space-y-10 sm:space-y-14">
         {/* 首屏主舞台：极简标题 + 标志性悬浮提示词画布 + 快捷灵感胶囊 */}
-        <section className="mx-auto flex w-full max-w-[840px] flex-col items-center space-y-6 sm:space-y-7">
+        <section className="relative z-20 mx-auto flex w-full max-w-[880px] flex-col items-center space-y-6 sm:space-y-7">
           {/* 标题区 */}
           <div className="space-y-3 text-center">
             <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-default)]/80 bg-[var(--bg-surface)]/80 px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] shadow-xs backdrop-blur-sm">
@@ -546,7 +584,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               className={cn(
-                'relative rounded-2xl border bg-[var(--bg-surface)]/95 backdrop-blur-md transition-all composer-elevated',
+                'relative z-20 rounded-2xl border bg-[var(--bg-surface)] transition-all composer-elevated',
                 isDraggingFiles
                   ? 'border-[var(--accent-focus)] ring-4 ring-[var(--accent-soft)]'
                   : 'border-[var(--border-default)] focus-within:border-[var(--accent-focus)]/80 focus-within:ring-4 focus-within:ring-[var(--accent-soft)]',
@@ -696,37 +734,48 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
 
               {/* 底部精简控制条 */}
               <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/45 px-3 py-2.5 sm:px-3.5 rounded-b-2xl">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  {/* 技术栈紧凑选择器（折叠原本冗长的双排 8 按钮） */}
-                  <div ref={stackPopoverRef} className="relative">
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={() => setStackPopoverOpen((prev) => !prev)}
-                      title="选择目标前后端技术栈"
-                      aria-expanded={stackPopoverOpen}
-                      className={cn(
-                        'inline-flex h-7.5 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50',
-                        stackPopoverOpen
-                          ? 'border-[var(--accent-focus)]/50 bg-[var(--accent-soft)]/50 text-[var(--text-primary)]'
-                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)]/60',
-                      )}
-                    >
-                      <Layers className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                      <span className="font-mono text-[11px]">{activeFrontendLabel}</span>
-                      {draftBackendStack !== 'none' && (
-                        <>
-                          <span className="text-[var(--border-strong)]">+</span>
-                          <span className="font-mono text-[11px] text-[var(--accent-focus)]">
-                            {activeBackendLabel}
-                          </span>
-                        </>
-                      )}
-                      <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
-                    </button>
+                <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 min-w-0">
+                  {/* 技术栈紧凑选择器（使用 Portal 挂载到 body，杜绝层叠上下文遮挡） */}
+                  <button
+                    ref={stackTriggerRef}
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setStackPopoverOpen((prev) => !prev)}
+                    title="选择目标前后端技术栈"
+                    aria-expanded={stackPopoverOpen}
+                    className={cn(
+                      'inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50',
+                      stackPopoverOpen
+                        ? 'border-[var(--accent-focus)]/50 bg-[var(--accent-soft)]/50 text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)]/60',
+                    )}
+                  >
+                    <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    <span className="font-mono text-[11px]">{activeFrontendLabel}</span>
+                    {draftBackendStack !== 'none' && (
+                      <>
+                        <span className="text-[var(--border-strong)]">+</span>
+                        <span className="font-mono text-[11px] text-[var(--accent-focus)]">
+                          {activeBackendLabel}
+                        </span>
+                      </>
+                    )}
+                    <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  </button>
 
-                    {stackPopoverOpen && (
-                      <div className="absolute left-0 top-full z-40 mt-2 w-[290px] sm:w-[330px] rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-2xl space-y-3.5">
+                  {stackPopoverOpen &&
+                    stackPopoverCoords &&
+                    typeof document !== 'undefined' &&
+                    createPortal(
+                      <div
+                        ref={stackPopoverRef}
+                        style={{
+                          top: stackPopoverCoords.top,
+                          left: stackPopoverCoords.left,
+                          width: stackPopoverCoords.width,
+                        }}
+                        className="fixed z-[80] rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-2xl space-y-3.5"
+                      >
                         <div className="space-y-1.5">
                           <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                             <Layers className="h-3.5 w-3.5" />
@@ -784,9 +833,9 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                             })}
                           </div>
                         </div>
-                      </div>
+                      </div>,
+                      document.body,
                     )}
-                  </div>
 
                   {/* 执行模式切换 */}
                   <div
@@ -905,9 +954,9 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                     type="button"
                     onClick={() => setSkillsModalOpen(true)}
                     title="选择领域技能包（Skill）"
-                    className="inline-flex h-7.5 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    className="inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] whitespace-nowrap text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
-                    <Sparkles className="h-3 w-3" />
+                    <Sparkles className="h-3 w-3 shrink-0" />
                     <span>
                       Skill
                       {selectedEngineeringSlugs.length > 0
@@ -919,7 +968,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   <ComposerModelPill
                     routingKey={DRAFT_ROUTING_KEY}
                     disabled={submitting}
-                    className="h-7.5 rounded-lg bg-[var(--bg-surface)]"
+                    className="h-7.5 shrink-0 rounded-lg bg-[var(--bg-surface)]"
                   />
                 </div>
 
@@ -967,7 +1016,7 @@ export function LandingWorkspace({ onNavigate }: LandingWorkspaceProps = {}) {
                   type="button"
                   disabled={submitting}
                   onClick={() => handleQuickStarterClick(starter)}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] backdrop-blur-xs hover:border-[var(--border-default)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-all cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] transition-all cursor-pointer disabled:opacity-50"
                 >
                   <span>{starter.label}</span>
                 </button>

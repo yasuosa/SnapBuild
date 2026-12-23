@@ -2,6 +2,13 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.23.1
+
+- **修复首页技术栈浮层与视觉风格浮层被下方胶囊和模板卡片遮挡的问题**：
+  - 根因为主输入画布的 `backdrop-blur-md` 与快捷灵感胶囊各自创建了新的 CSS 层叠上下文，导致内部 `absolute` 浮层被困在低层级。
+  - 现将首页技术栈浮层（`LandingWorkspace.tsx`）与视觉风格选择器浮层（`VisualStylePicker.tsx`）统一改为通过 `createPortal` 挂载到 `document.body` 顶层（`fixed z-[80]`，随窗口滚动/缩放自动重算边界与上下翻转），并移除输入画布与快捷胶囊多余的 `backdrop-blur` 隔离。
+- **修复选中后端技术栈后主输入工具栏折行问题**：将首屏主画布宽度优化至 `880px` 并收紧底部按钮组横向排布，确保在同时选中 `Vue 3 TS + Node TS` 等全栈组合时，模型胶囊与提交按钮仍保持单行对齐。
+
 ## v0.23.0
 
 - **首页工作台视觉全面重构（`LandingWorkspace` + `TemplateThumbnail`）**：
