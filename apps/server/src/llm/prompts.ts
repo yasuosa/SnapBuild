@@ -262,6 +262,7 @@ function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): stri
     mediaGuidance,
     '   - **严禁烂大街占位名**：严禁出现 `Northstar`、`北极星`、`Orbit Studio`、`Acme`、`Nexus`、`Aura`、`Lumina`、`林知夏`、`林予安`、`林晚`、`林澈`、`林晓` 及 `Lorem ipsum` / `Test 123`，请结合业务场景构思自然、地道的中文品牌与人名。',
     '   - **克制硬边框**：优先用表面背景阶梯、留白节奏与柔和阴影建立层次，避免层层嵌套 `border` 盒子堆砌线框感。',
+    '   - **预览浏览器前进/后退兼容**：构建多视图、多页面或列表-详情切换交互时，优先同步更新 `window.location.hash`（如 `#/overview`、`#/detail/1`）并监听 `hashchange`，或调用 `window.history.pushState` 并监听 `popstate`，确保预览工具栏的上一步/下一步按钮可直接后退与前进。',
     '4. **风格包优先级与防混搭**：若本轮显式挂载或按需加载了任意 `ui-style-*` 风格包，**该风格包的配色、字体、圆角与表面规范具有最高优先级**，自动覆盖通用默认视觉建议；若风格包包含多份 `references/` 规范文档，**只挑选 1 份**最契合场景的文档调用 `read_skill_resource` 查阅并贯彻始终，严禁混用两套冲突的 `ui-style-*` 风格包。',
   ];
 

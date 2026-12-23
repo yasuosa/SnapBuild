@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.19.1**
+- 🏷️ 当前版本：**v0.20.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -29,7 +29,7 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
   - **快速**：单轮流式直出，延迟最低。
 - **反问澄清**：在规划 / 构建模式下遇到高歧义需求时，Agent 会弹出内联选项卡片（1~3 题，支持单选 / 多选、推荐标记、「其他」自定义填写与跳过），也可以直接在输入框补充回复。
 - **任务清单与上下文引用**：复杂构建会在输入框上方显示可折叠的任务清单条并实时更新进度；输入 `@` 可精确引用项目文件。
-- **多轮迭代**：生成后可继续用自然语言提出修改（例如「换成浅色风格」），每轮修改都会生成新的版本快照。
+- **多轮迭代与任意节点撤回回溯**：生成后可继续用自然语言提出修改，每轮都会形成版本快照；任意历史用户消息支持一键「撤回」（移除该条及后续对话并回溯代码至发送前状态，原提问自动回填输入框方便微调重发），任意历史助手或保存节点支持「回溯到此」，同时重置滚动上下文摘要防止已撤回记忆泄漏，且不影响已发布的公开分享快照。
 - **长对话压缩**：对话超过 10 轮或上下文占比超过 75% 时自动滚动摘要压缩，也支持手动一键压缩；输入框会显示当前上下文占用。
 - **首版 3 套风格 Demo 预选卡片**：新会话首版自动根据当前业务需求先生成 3 套差异化视觉方向 Demo 卡片（同源离线 WOFF2 字体与精确色板毫秒级渲染），支持放大预览、卡片内实时切换亮/暗底色与微调主强调色、一键跳过或勾选「记住跳过」，选定后自动预置 `src/index.css` 语义令牌并以强视觉契约直接进入正式构建。
 - **视觉风格选择器**：输入框左下角内置 `VisualStylePicker`，支持一键切换精选 `ui-style-*` 视觉风格包（含编辑报刊、暗色工作室、暖感生活、新粗野风、像素 ASCII 工坊等）或交由 AI 自动匹配。
@@ -39,7 +39,7 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 
 ### 2. 实时预览沙箱、设计直调与双层运行态
 
-- **L1 浏览器离线沙箱与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中。内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效与质感组件**（融合 Magic UI、Motion Primitives、Cult UI，经 `@/components/motion/*` 零配置导入），以及 `framer-motion`、`@number-flow/react`、`@formkit/auto-animate`、`recharts`、`@tanstack/react-table`、`sonner`、`cmdk`、`vaul` 等生态包；同时支持 `echarts`、`d3`、`three`、`leaflet` 按需懒加载（零首屏体积膨胀）。
+- **L1 浏览器离线沙箱、浏览器导航栏与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中，顶部内置浏览器风格导航栏（上一步 / 下一步 / 刷新 / 可编辑路径地址栏与历史步数指示），沙箱内接管 `history.pushState` / `replaceState` / `back` / `forward` / `hashchange` 与锚点滚动位置恢复（在 `null` 源 `srcdoc` 中零 `SecurityError` 且不污染宿主标签页历史）。内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效与质感组件**（融合 Magic UI、Motion Primitives、Cult UI，经 `@/components/motion/*` 零配置导入），以及 `framer-motion`、`@number-flow/react`、`@formkit/auto-animate`、`recharts`、`@tanstack/react-table`、`sonner`、`cmdk`、`vaul` 等生态包；同时支持 `echarts`、`d3`、`three`、`leaflet` 按需懒加载（零首屏体积膨胀）。
 - **离线精选字体底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC），后台支持热开关。
 - **Figma 级设计直调与 Theme Studio**：预览顶栏支持切换「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
 - **L2 全栈后端实时运行态**：针对 Node TS（Hono）/ Python（FastAPI）/ Go（Gin）全栈项目，支持一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），通过 128 位临时能力令牌安全反代接入预览沙箱，并提供实时终端日志与 HTTP API 请求追踪抽屉。
