@@ -207,7 +207,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
   };
 
   return (
-    <header className="relative z-[38] flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 sm:gap-3 sm:px-3 select-none">
+    <header className="relative z-[38] flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/88 px-2 backdrop-blur-md sm:gap-3 sm:px-3 select-none">
       {/* 左侧：侧栏开关、品牌标识、会话标题与技术栈切换 */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
         <button
@@ -771,7 +771,7 @@ export function TopHeader({ onNavigate }: TopHeaderProps = {}) {
           <button
             type="button"
             onClick={() => openAuthModal('login')}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-2 sm:px-2.5 text-[12px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+            className="inline-flex h-7.5 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--action-primary-bg)] px-2.5 sm:px-3 text-[12px] font-medium text-[var(--action-primary-fg)] shadow-2xs hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
           >
             <LogIn className="h-3.5 w-3.5" />
             <span className="sm:hidden">登录</span>

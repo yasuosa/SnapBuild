@@ -2,25 +2,50 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* 复用随包离线 WOFF2 字体，零外网依赖提升主工作台与登录页排版质感 */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('/sandbox/fonts/plus-jakarta-sans.woff2') format('woff2');
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Space Grotesk';
+  src: url('/sandbox/fonts/space-grotesk.woff2') format('woff2');
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/sandbox/fonts/jetbrains-mono.woff2') format('woff2');
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
-  --bg-canvas: #F8F8FA;
+  --bg-canvas: #F9F9FB;
   --bg-surface: #FFFFFF;
   --bg-elevated: #FFFFFF;
-  --bg-subtle: #F4F4F5;
-  --bg-hover: #ECECEE;
-  --bg-stage: #F1F1F4;
+  --bg-subtle: #F3F4F6;
+  --bg-hover: #ECEEF2;
+  --bg-stage: #F2F3F6;
   --bg-stage-dot: #D4D4D8;
-  --border-subtle: #E6E6EA;
-  --border-default: #D4D4D8;
-  --border-strong: #A1A1AA;
-  --text-primary: #09090B;
-  --text-secondary: #52525B;
-  --text-muted: #71717A;
-  --text-disabled: #A1A1AA;
-  --action-primary-bg: #18181B;
+  --border-subtle: #E7E8EC;
+  --border-default: #D6D8DF;
+  --border-strong: #A1A6B3;
+  --text-primary: #0B0C0F;
+  --text-secondary: #4B505C;
+  --text-muted: #717684;
+  --text-disabled: #A1A6B3;
+  --action-primary-bg: #111216;
   --action-primary-fg: #FAFAFA;
-  --action-primary-hover: #27272A;
+  --action-primary-hover: #25272F;
   --accent-focus: #2563EB;
   --accent-soft: rgba(37, 99, 235, 0.10);
   --status-success: #16A34A;
@@ -107,6 +132,7 @@ html.dark {
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
     font-family:
+      'Plus Jakarta Sans',
       'Inter',
       -apple-system,
       BlinkMacSystemFont,
@@ -177,6 +203,64 @@ html.dark {
   background-color: var(--bg-stage);
   background-image: radial-gradient(var(--bg-stage-dot) 1px, transparent 1px);
   background-size: 16px 16px;
+}
+
+/* 首页与门户级克制氛围背景（亮/暗双主题精细调优） */
+.landing-atmosphere {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(62% 44% at 50% 0%, rgba(37, 99, 235, 0.085) 0%, rgba(37, 99, 235, 0.02) 45%, transparent 74%),
+    radial-gradient(40% 34% at 82% 8%, rgba(14, 165, 233, 0.055) 0%, transparent 70%),
+    linear-gradient(to right, rgba(15, 23, 42, 0.032) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.032) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+  background-position: 0 0, 0 0, center top, center top;
+}
+
+html.dark .landing-atmosphere {
+  background-color: #09090B;
+  background-image:
+    radial-gradient(58% 42% at 50% -4%, rgba(59, 130, 246, 0.14) 0%, rgba(59, 130, 246, 0.035) 45%, transparent 75%),
+    radial-gradient(36% 28% at 78% 10%, rgba(14, 165, 233, 0.08) 0%, transparent 72%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.032) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.032) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+  background-position: 0 0, 0 0, center top, center top;
+}
+
+/* 首页主输入画布立体质感 */
+.composer-elevated {
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 14px 36px -14px rgba(15, 23, 42, 0.12);
+}
+
+html.dark .composer-elevated {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 20px 48px -18px rgba(0, 0, 0, 0.78);
+}
+
+/* 登录页左侧品牌展陈舞台 */
+.auth-showcase-bg {
+  background-color: #0A0B0F;
+  background-image:
+    radial-gradient(75% 55% at 18% 12%, rgba(59, 130, 246, 0.20) 0%, rgba(59, 130, 246, 0.04) 48%, transparent 76%),
+    radial-gradient(52% 46% at 88% 82%, rgba(16, 185, 129, 0.11) 0%, transparent 72%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 40px 40px, 40px 40px;
+}
+
+.font-display {
+  font-family:
+    'Space Grotesk',
+    'Plus Jakarta Sans',
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Microsoft YaHei',
+    sans-serif;
 }
 
 .tabular-nums {
