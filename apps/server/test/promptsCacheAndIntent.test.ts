@@ -56,6 +56,9 @@ test('Prompt Cache static prefix remains byte-for-byte identical when switching 
 
   assert.equal(splitNone.staticPrefix, splitA.staticPrefix);
   assert.equal(splitA.staticPrefix, splitB.staticPrefix);
+  assert.match(splitNone.staticPrefix, /@\/components\/ui\//);
+  assert.match(splitNone.staticPrefix, /generate_image/);
+  assert.match(splitNone.staticPrefix, /search_stock_image/);
   assert.equal(splitNone.dynamicSuffix, '');
   assert.match(splitA.dynamicSuffix, /ui-style-editorial/);
   assert.match(splitA.dynamicSuffix, /风格包生效提示/);

@@ -1,4 +1,11 @@
-import type { BackendStack, FrontendStack } from '@snapbuild/shared';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  resolveBuiltinUiKitImport,
+  type BackendStack,
+  type FrontendStack,
+} from '@snapbuild/shared';
 
 export interface ExportScaffoldFile {
   path: string;
@@ -10,10 +17,252 @@ const OPTIONAL_PACKAGE_VERSIONS: Record<string, string> = {
   recharts: '^3.11.3',
   clsx: '^2.1.1',
   'tailwind-merge': '^3.3.0',
+  'class-variance-authority': '^0.7.1',
   'framer-motion': '^12.6.0',
   'date-fns': '^4.1.0',
-  zod: '^3.24.4',
+  zod: '^3.25.76',
+  '@tanstack/react-table': '^8.21.3',
+  'canvas-confetti': '^1.9.4',
+  'embla-carousel-react': '^8.6.0',
+  sonner: '^2.0.8',
+  cmdk: '^1.1.1',
+  vaul: '^1.1.2',
+  '@radix-ui/react-accordion': '^1.3.6',
+  '@radix-ui/react-avatar': '^1.3.5',
+  '@radix-ui/react-checkbox': '^1.4.6',
+  '@radix-ui/react-dialog': '^1.3.6',
+  '@radix-ui/react-dropdown-menu': '^2.3.1',
+  '@radix-ui/react-label': '^2.1.21',
+  '@radix-ui/react-popover': '^1.4.1',
+  '@radix-ui/react-progress': '^1.2.5',
+  '@radix-ui/react-scroll-area': '^1.4.5',
+  '@radix-ui/react-select': '^2.5.1',
+  '@radix-ui/react-separator': '^1.2.4',
+  '@radix-ui/react-slider': '^1.7.1',
+  '@radix-ui/react-slot': '^1.5.4',
+  '@radix-ui/react-switch': '^1.4.6',
+  '@radix-ui/react-tabs': '^1.2.6',
+  '@radix-ui/react-tooltip': '^1.5.1',
 };
+
+const DEFAULT_REACT_INDEX_CSS = `@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #ffffff;
+  --foreground: #09090b;
+  --card: #ffffff;
+  --card-foreground: #09090b;
+  --popover: #ffffff;
+  --popover-foreground: #09090b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #ef4444;
+  --destructive-foreground: #fafafa;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #18181b;
+  --radius: 0.625rem;
+}
+
+.dark {
+  --background: #09090b;
+  --foreground: #fafafa;
+  --card: #111113;
+  --card-foreground: #fafafa;
+  --popover: #111113;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #09090b;
+  --secondary: #27272a;
+  --secondary-foreground: #fafafa;
+  --muted: #1f1f23;
+  --muted-foreground: #a1a1aa;
+  --accent: #27272a;
+  --accent-foreground: #fafafa;
+  --destructive: #dc2626;
+  --destructive-foreground: #fafafa;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #d4d4d8;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+}
+`;
+
+const ALIAS_IMPORT_RE =
+  /(?:import\s+[\s\S]*?\s+from\s+|import\s+|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)['"](@\/(?:components\/ui\/[a-z0-9-]+|lib\/utils)(?:\.(?:tsx|ts|jsx|js))?)['"]/gi;
+
+let cachedUiKitSrcRoot: string | null | undefined;
+
+/**
+ * 兼容开发模式（apps/server/src）与生产编译产物（apps/server/dist）的 packages/sandbox-ui-kit/src 定位。
+ */
+function findUiKitSourceRoot(): string | null {
+  if (cachedUiKitSrcRoot !== undefined) {
+    return cachedUiKitSrcRoot;
+  }
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  let cursor = currentDir;
+  for (let depth = 0; depth < 8; depth++) {
+    const candidate = path.join(cursor, 'packages', 'sandbox-ui-kit', 'src');
+    if (fs.existsSync(path.join(candidate, 'lib', 'utils.ts'))) {
+      cachedUiKitSrcRoot = candidate;
+      return candidate;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  cachedUiKitSrcRoot = null;
+  return null;
+}
+
+function readUiKitSourceFile(uiKitRoot: string, key: string): { relPath: string; content: string } | null {
+  if (key === 'lib/utils') {
+    const srcPath = path.join(uiKitRoot, 'lib', 'utils.ts');
+    if (!fs.existsSync(srcPath)) return null;
+    return {
+      relPath: 'src/lib/utils.ts',
+      content: fs.readFileSync(srcPath, 'utf8'),
+    };
+  }
+  if (key.startsWith('components/ui/')) {
+    const slug = key.slice('components/ui/'.length);
+    if (!/^[a-z0-9-]+$/.test(slug)) return null;
+    const srcPath = path.join(uiKitRoot, 'components', 'ui', `${slug}.tsx`);
+    if (!fs.existsSync(srcPath)) return null;
+    return {
+      relPath: `src/components/ui/${slug}.tsx`,
+      content: fs.readFileSync(srcPath, 'utf8'),
+    };
+  }
+  return null;
+}
+
+function extractBuiltinUiKitKeysFromSource(source: string): string[] {
+  const keys: string[] = [];
+  ALIAS_IMPORT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ALIAS_IMPORT_RE.exec(source)) !== null) {
+    const spec = match[1];
+    if (!spec) continue;
+    const key = resolveBuiltinUiKitImport(spec);
+    if (key) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+function hasWorkspaceFileForUiKitKey(
+  normalizedPaths: Set<string>,
+  prefix: string,
+  key: string,
+): boolean {
+  const exts = ['.tsx', '.ts', '.jsx', '.js'];
+  for (const ext of exts) {
+    if (
+      normalizedPaths.has(`${prefix}src/${key}${ext}`) ||
+      normalizedPaths.has(`src/${key}${ext}`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 递归物化导出工程引用到但尚未自定义的内置 shadcn/ui 组件与 @/lib/utils 源码，
+ * 确保解压后无需任何 SnapBuild 私有运行时即可独立完成 Vite 构建。
+ */
+function materializeBuiltinUiKitFiles(
+  files: ExportScaffoldFile[],
+  normalizedPaths: Set<string>,
+  prefix: string,
+): ExportScaffoldFile[] {
+  const uiKitRoot = findUiKitSourceRoot();
+  if (!uiKitRoot) {
+    return [];
+  }
+
+  const queue: string[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const file of files) {
+    if (typeof file.content !== 'string') continue;
+    const lower = file.path.toLowerCase();
+    if (!/\.(?:tsx|ts|jsx|js|mjs)$/i.test(lower)) continue;
+    for (const key of extractBuiltinUiKitKeysFromSource(file.content)) {
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        queue.push(key);
+      }
+    }
+  }
+
+  const materialized: ExportScaffoldFile[] = [];
+  while (queue.length > 0) {
+    const key = queue.shift()!;
+    if (hasWorkspaceFileForUiKitKey(normalizedPaths, prefix, key)) {
+      continue;
+    }
+    const loaded = readUiKitSourceFile(uiKitRoot, key);
+    if (!loaded) {
+      continue;
+    }
+    const fullPath = `${prefix}${loaded.relPath}`;
+    if (!normalizedPaths.has(fullPath)) {
+      normalizedPaths.add(fullPath);
+      materialized.push({ path: fullPath, content: loaded.content });
+    }
+    for (const transitiveKey of extractBuiltinUiKitKeysFromSource(loaded.content)) {
+      if (!seenKeys.has(transitiveKey)) {
+        seenKeys.add(transitiveKey);
+        queue.push(transitiveKey);
+      }
+    }
+  }
+
+  return materialized;
+}
 
 function normalizeRelPath(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
@@ -54,7 +303,7 @@ function resolveImportTargetFromMain(entryRelPath: string): string {
 }
 
 /**
- * 为导出的 ZIP 工程自动补齐缺失的 Vite 脚手架配置，使解压后可直接 `npm install && npm run dev` 运行。
+ * 为导出的 ZIP 工程自动补齐缺失的内置 UI Kit 源码与 Vite 脚手架配置，使解压后可直接 `npm install && npm run dev` 运行。
  * 绝不覆盖用户或 AI 已生成的文件。
  */
 export function augmentExportFilesWithScaffold(params: {
@@ -85,7 +334,13 @@ export function augmentExportFilesWithScaffold(params: {
     }
   };
 
-  const optionalDeps = detectUsedOptionalPackages(files);
+  if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
+    const materializedUiKit = materializeBuiltinUiKitFiles(files, normalizedPaths, prefix);
+    added.push(...materializedUiKit);
+  }
+
+  // 同时扫描工作区源码与刚物化的内置 UI Kit 源码，自动补全 @radix-ui/* / cmdk / sonner 等全部依赖
+  const optionalDeps = detectUsedOptionalPackages([...files, ...added]);
   const pkgName = toSafePackageName(title);
   const safeTitle =
     title.replace(/[\r\n]+/g, ' ').replace(/[<>&"]/g, '').trim() || 'SnapBuild App';
@@ -126,6 +381,7 @@ export function augmentExportFilesWithScaffold(params: {
           ? {
               '@types/react': '^19.1.2',
               '@types/react-dom': '^19.1.2',
+              ...(optionalDeps['canvas-confetti'] ? { '@types/canvas-confetti': '^1.9.0' } : {}),
               typescript: '^5.8.3',
             }
           : {}),
@@ -208,7 +464,7 @@ export default defineConfig({
           : './index.css';
 
     if (cssImportPath === './index.css') {
-      addIfMissing('src/index.css', `@import "tailwindcss";\n`);
+      addIfMissing('src/index.css', DEFAULT_REACT_INDEX_CSS);
     }
 
     const appImport = resolveImportTargetFromMain(
@@ -347,7 +603,7 @@ createApp(App).mount('#root');
       path: 'README.md',
       content: `# ${safeTitle}
 
-由 SnapBuild 导出并自动补齐可运行 Vite 脚手架。
+由 SnapBuild 导出并自动补齐可运行 Vite 脚手架（含使用到的内置 shadcn/ui 组件源码与依赖）。
 
 ## 本地运行
 

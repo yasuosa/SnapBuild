@@ -46,6 +46,7 @@ import {
   type ProviderSubmitPayload,
 } from '../settings/ProviderConfigForm';
 import { formatDateTime } from './adminFormat';
+import { AdminMediaServiceCard } from './AdminMediaServiceCard';
 
 interface AdminModelsPanelProps {
   onUnauthorized: () => void;
@@ -2697,6 +2698,9 @@ export function AdminModelsPanel({
           </div>
         </div>
       </section>
+
+      {/* ==================== 模块 D（独立专区）：AI 图片生成与图库素材服务 ==================== */}
+      <AdminMediaServiceCard onUnauthorized={onUnauthorized} />
     </div>
   );
 }

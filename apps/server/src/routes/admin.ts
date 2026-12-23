@@ -190,6 +190,7 @@ const siteOpsPatchSchema = z.object({
   allowUserCustomSkills: z.boolean().optional(),
   allowUserCustomMcp: z.boolean().optional(),
   allowUserSkillScripts: z.boolean().optional(),
+  enableSandboxCjkFonts: z.boolean().optional(),
 });
 
 const updateAdminUserSchema = z.object({

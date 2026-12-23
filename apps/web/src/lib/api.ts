@@ -39,6 +39,7 @@ import type {
   GenerateRequest,
   GenerateSSEEvent,
   HealthResponse,
+  ImageServiceConfigResponse,
   ImportSkillZipResponse,
   InstalledPluginDetailResponse,
   InstalledPluginListResponse,
@@ -48,6 +49,7 @@ import type {
   McpServerDetailResponse,
   McpServerListResponse,
   McpTestResponse,
+  MediaServiceCapabilities,
   ModelRoutingResponse,
   PluginKind,
   ProviderApiFormat,
@@ -80,9 +82,11 @@ import type {
   SubmitQuestionAnswerRequest,
   SubmitQuestionAnswerResponse,
   TestCustomProviderRequest,
+  TestImageServiceConfigRequest,
   TestProviderResponse,
   TestSpeechServiceConfigRequest,
   ToggleShareLikeResponse,
+  UpdateImageServiceConfigRequest,
   UpdateInstalledPluginRequest,
   UpdateMcpServerRequest,
   UpdateModelRoutingRequest,
@@ -810,6 +814,31 @@ export const api = {
 
   testSpeechConfig(payload?: TestSpeechServiceConfigRequest): Promise<TestProviderResponse> {
     return requestJson<TestProviderResponse>('/api/audio/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  // v0.14.0: 独立 AI 图片生成与图库检索服务配置
+  getMediaCapabilities(): Promise<MediaServiceCapabilities> {
+    return requestJson<MediaServiceCapabilities>('/api/media/capabilities');
+  },
+
+  getMediaConfig(): Promise<ImageServiceConfigResponse> {
+    return requestJson<ImageServiceConfigResponse>('/api/media/config');
+  },
+
+  updateMediaConfig(
+    payload: UpdateImageServiceConfigRequest,
+  ): Promise<ImageServiceConfigResponse> {
+    return requestJson<ImageServiceConfigResponse>('/api/media/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testMediaConfig(payload?: TestImageServiceConfigRequest): Promise<TestProviderResponse> {
+    return requestJson<TestProviderResponse>('/api/media/test', {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     });

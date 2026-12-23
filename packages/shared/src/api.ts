@@ -15,6 +15,8 @@ import type { McpServerItem } from './mcp.js';
 import type { Message, Session, SessionSummary, Version, VersionFile } from './models.js';
 import type {
   AudioTranscriptionCapabilities,
+  ImageServiceConfigView,
+  MediaServiceCapabilities,
   ModelRoleSlotConfig,
   ModelRoutingConfig,
   ProviderApiFormat,
@@ -22,7 +24,9 @@ import type {
   ResolvedModelTargetSummary,
   SessionModelRoutingOverride,
   SpeechServiceConfigView,
+  TestImageServiceConfigRequest,
   TestSpeechServiceConfigRequest,
+  UpdateImageServiceConfigRequest,
   UpdateSpeechServiceConfigRequest,
 } from './providers.js';
 import type { SharedArtifact } from './shares.js';
@@ -152,6 +156,7 @@ export interface ProviderSettingsListResponse {
   allowUserByok?: boolean;
   modelRouting?: ModelRoutingConfig;
   speechCapabilities?: AudioTranscriptionCapabilities;
+  mediaCapabilities?: MediaServiceCapabilities;
 }
 
 export interface ModelRoutingResponse {
@@ -182,7 +187,18 @@ export interface SpeechServiceConfigResponse {
   canEditGlobal: boolean;
 }
 
-export type { TestSpeechServiceConfigRequest, UpdateSpeechServiceConfigRequest };
+export interface ImageServiceConfigResponse {
+  config: ImageServiceConfigView;
+  capabilities: MediaServiceCapabilities;
+  canEditGlobal: boolean;
+}
+
+export type {
+  TestImageServiceConfigRequest,
+  TestSpeechServiceConfigRequest,
+  UpdateImageServiceConfigRequest,
+  UpdateSpeechServiceConfigRequest,
+};
 
 export interface CreateCustomProviderRequest {
   id?: string;

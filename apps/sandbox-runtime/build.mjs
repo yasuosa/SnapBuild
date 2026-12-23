@@ -10,9 +10,16 @@ const require = createRequire(import.meta.url);
 
 const outDir = path.resolve(__dirname, '../web/public/sandbox');
 const fontsOutDir = path.join(outDir, 'fonts');
-fs.mkdirSync(fontsOutDir, { recursive: true });
+const cjkFontsOutDir = path.join(fontsOutDir, 'cjk');
+const uiKitSrcRoot = path.resolve(__dirname, '../../packages/sandbox-ui-kit/src');
+const cjkManifestOutFile = path.resolve(
+  __dirname,
+  '../web/src/components/preview/cjkFontManifest.ts',
+);
 
-// 精选 5 组高质量离线字体（共 7 个 latin WOFF2，约 205 KB），覆盖几何无衬线、科技展示、编辑衬线与代码等宽
+fs.mkdirSync(cjkFontsOutDir, { recursive: true });
+
+// 精选 5 组高质量离线拉丁字体（共 7 个 latin WOFF2，约 205 KB），覆盖几何无衬线、科技展示、编辑衬线与代码等宽
 const BUNDLED_FONTS = [
   {
     pkg: '@fontsource-variable/plus-jakarta-sans',
@@ -51,6 +58,133 @@ const BUNDLED_FONTS = [
   },
 ];
 
+// 离线中文变量字体分片来源（严格按 unicode-range 懒加载，页面仅拉取实际出现的汉字子集）
+const BUNDLED_CJK_FONT_PACKAGES = [
+  {
+    pkg: '@fontsource-variable/noto-sans-sc',
+    family: 'Noto Sans SC',
+    defaultWeight: '100 900',
+  },
+  {
+    pkg: '@fontsource-variable/noto-serif-sc',
+    family: 'Noto Serif SC',
+    defaultWeight: '200 900',
+  },
+];
+
+// ui-kit.js 共享 vendor.js 中的核心依赖，确保全沙箱唯一 React 19 实例并避免重复打包体积
+const UI_KIT_VENDOR_EXTERNALS = new Set([
+  'react',
+  'react/jsx-runtime',
+  'react/jsx-dev-runtime',
+  'react-dom',
+  'react-dom/client',
+  'lucide-react',
+  'clsx',
+  'tailwind-merge',
+  'class-variance-authority',
+  'sonner',
+  'cmdk',
+  'vaul',
+]);
+
+function resolveUiKitSourceFile(subPath) {
+  const candidates = [
+    path.join(uiKitSrcRoot, subPath),
+    path.join(uiKitSrcRoot, `${subPath}.tsx`),
+    path.join(uiKitSrcRoot, `${subPath}.ts`),
+    path.join(uiKitSrcRoot, subPath, 'index.tsx'),
+    path.join(uiKitSrcRoot, subPath, 'index.ts'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).isFile()) ?? null;
+}
+
+function parseFontsourceCjkSlices(pkgName, family, defaultWeight) {
+  const pkgDir = path.dirname(require.resolve(`${pkgName}/package.json`));
+  const cssPath = path.join(pkgDir, 'index.css');
+  if (!fs.existsSync(cssPath)) {
+    throw new Error(`未在 ${pkgDir} 找到 CJK 字体样式清单 index.css`);
+  }
+  const rawCss = fs.readFileSync(cssPath, 'utf8');
+  const faceRe = /@font-face\s*\{([\s\S]*?)\}/gi;
+  const slices = [];
+  let match;
+
+  while ((match = faceRe.exec(rawCss)) !== null) {
+    const body = match[1];
+    const urlMatch = /url\(\s*['"]?\.\/files\/([^'")\s]+\.woff2)['"]?\s*\)/i.exec(body);
+    const rangeMatch = /unicode-range\s*:\s*([^;]+);/i.exec(body);
+    const weightMatch = /font-weight\s*:\s*([^;]+);/i.exec(body);
+    if (!urlMatch || !rangeMatch) continue;
+
+    const file = urlMatch[1].trim();
+    const srcPath = path.join(pkgDir, 'files', file);
+    if (!fs.existsSync(srcPath)) {
+      throw new Error(`未找到 CJK 分片字体文件 ${srcPath}`);
+    }
+    const weight = (weightMatch?.[1] ?? defaultWeight).trim();
+    const unicodeRange = rangeMatch[1].replace(/\s+/g, ' ').trim();
+    slices.push({
+      family,
+      file,
+      srcPath,
+      weight,
+      unicodeRange,
+    });
+  }
+
+  if (slices.length === 0) {
+    throw new Error(`解析 ${cssPath} 未提取到任何 @font-face 分片规则`);
+  }
+
+  return slices;
+}
+
+function writeCjkFontManifestTs(slices) {
+  // 对 Noto Sans SC / Noto Serif SC 共享的 unicode-range 字符串去重，显著缩小前端 TS 模块体积
+  const uniqueRanges = [];
+  const rangeIndexByValue = new Map();
+  const compactEntries = [];
+
+  for (const slice of slices) {
+    let idx = rangeIndexByValue.get(slice.unicodeRange);
+    if (idx === undefined) {
+      idx = uniqueRanges.length;
+      rangeIndexByValue.set(slice.unicodeRange, idx);
+      uniqueRanges.push(slice.unicodeRange);
+    }
+    compactEntries.push([slice.family, slice.file, slice.weight, idx]);
+  }
+
+  const lines = [
+    '// 此文件由 apps/sandbox-runtime/build.mjs 自动生成，请勿手动编辑。',
+    '',
+    'export interface CjkFontSliceEntry {',
+    "  family: 'Noto Sans SC' | 'Noto Serif SC';",
+    '  file: string;',
+    '  weight: string;',
+    '  unicodeRange: string;',
+    '}',
+    '',
+    `const CJK_UNICODE_RANGES: readonly string[] = ${JSON.stringify(uniqueRanges)};`,
+    '',
+    `const CJK_SLICE_TUPLES: ReadonlyArray<readonly ['Noto Sans SC' | 'Noto Serif SC', string, string, number]> = ${JSON.stringify(compactEntries)};`,
+    '',
+    'export const CJK_FONT_SLICES: readonly CjkFontSliceEntry[] = CJK_SLICE_TUPLES.map(',
+    '  ([family, file, weight, rangeIndex]) => ({',
+    '    family,',
+    '    file,',
+    '    weight,',
+    '    unicodeRange: CJK_UNICODE_RANGES[rangeIndex] ?? \'\',',
+    '  }),',
+    ');',
+    '',
+  ];
+
+  fs.mkdirSync(path.dirname(cjkManifestOutFile), { recursive: true });
+  fs.writeFileSync(cjkManifestOutFile, lines.join('\n'), 'utf8');
+}
+
 async function main() {
   const startTime = Date.now();
 
@@ -72,13 +206,75 @@ async function main() {
     outfile: vendorOutFile,
   });
 
-  // 2. 复制同版本 esbuild.wasm 到离线静态目录（必须与前端 esbuild-wasm 包版本严格一致）
+  // 2. 预打包内置 26 个标准 shadcn/ui + Radix UI 组件底座为 ui-kit.js（共享 window.__SNAP_VENDOR__ 的唯一 React 19 实例）
+  const uiKitOutFile = path.join(outDir, 'ui-kit.js');
+  const uiKitExternalPlugin = {
+    name: 'snap-ui-kit-externals',
+    setup(build) {
+      build.onResolve({ filter: /^@\// }, (args) => {
+        const subPath = args.path.slice(2);
+        const resolved = resolveUiKitSourceFile(subPath);
+        if (!resolved) {
+          return {
+            errors: [{ text: `无法解析 UI Kit 别名模块 "${args.path}"（查找根目录：${uiKitSrcRoot}）` }],
+          };
+        }
+        return { path: resolved };
+      });
+
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (UI_KIT_VENDOR_EXTERNALS.has(args.path)) {
+          return {
+            path: args.path,
+            namespace: 'snap-vendor-bridge',
+          };
+        }
+        return null;
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'snap-vendor-bridge' }, (args) => {
+        if (args.path === 'clsx') {
+          return {
+            contents: `
+const m = window.__SNAP_VENDOR__["clsx"];
+const fn = (m && (m.clsx || m.default)) || m;
+module.exports = fn;
+module.exports.clsx = fn;
+module.exports.default = fn;
+`,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `module.exports = window.__SNAP_VENDOR__[${JSON.stringify(args.path)}];`,
+          loader: 'js',
+        };
+      });
+    },
+  };
+
+  await esbuild.build({
+    entryPoints: [path.join(__dirname, 'ui-kit-entry.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['es2022'],
+    jsx: 'automatic',
+    minify: true,
+    define: {
+      'process.env.NODE_ENV': '"production"',
+    },
+    plugins: [uiKitExternalPlugin],
+    outfile: uiKitOutFile,
+  });
+
+  // 3. 复制同版本 esbuild.wasm 到离线静态目录（必须与前端 esbuild-wasm 包版本严格一致）
   const esbuildWasmPkgDir = path.dirname(require.resolve('esbuild-wasm/package.json'));
   const wasmSrc = path.join(esbuildWasmPkgDir, 'esbuild.wasm');
   const wasmDest = path.join(outDir, 'esbuild.wasm');
   fs.copyFileSync(wasmSrc, wasmDest);
 
-  // 3. 复制 @tailwindcss/browser 离线运行时
+  // 4. 复制 @tailwindcss/browser 离线运行时
   const twPkgDir = path.dirname(require.resolve('@tailwindcss/browser/package.json'));
   const twCandidates = [
     path.join(twPkgDir, 'dist', 'index.global.js'),
@@ -91,7 +287,7 @@ async function main() {
   const twDest = path.join(outDir, 'tailwindcss-browser.js');
   fs.copyFileSync(twSrc, twDest);
 
-  // 4. 复制离线 WOFF2 字体族到 apps/web/public/sandbox/fonts/
+  // 5. 复制离线拉丁 WOFF2 字体族到 apps/web/public/sandbox/fonts/
   let totalFontBytes = 0;
   for (const font of BUNDLED_FONTS) {
     const pkgDir = path.dirname(require.resolve(`${font.pkg}/package.json`));
@@ -104,11 +300,26 @@ async function main() {
     totalFontBytes += fs.statSync(dest).size;
   }
 
-  const report = [vendorOutFile, wasmDest, twDest].map((file) => {
+  // 6. 解析并复制分片 CJK 变量字体（Noto Sans SC / Noto Serif SC）到 apps/web/public/sandbox/fonts/cjk/，并生成前端分片清单
+  const allCjkSlices = [];
+  let totalCjkBytes = 0;
+  for (const cjkPkg of BUNDLED_CJK_FONT_PACKAGES) {
+    const slices = parseFontsourceCjkSlices(cjkPkg.pkg, cjkPkg.family, cjkPkg.defaultWeight);
+    for (const slice of slices) {
+      const dest = path.join(cjkFontsOutDir, slice.file);
+      fs.copyFileSync(slice.srcPath, dest);
+      totalCjkBytes += fs.statSync(dest).size;
+      allCjkSlices.push(slice);
+    }
+  }
+  writeCjkFontManifestTs(allCjkSlices);
+
+  const report = [vendorOutFile, uiKitOutFile, wasmDest, twDest].map((file) => {
     const stat = fs.statSync(file);
     return `${path.basename(file)} (${(stat.size / 1024).toFixed(1)} KB)`;
   });
-  report.push(`fonts/${BUNDLED_FONTS.length} woff2 (${(totalFontBytes / 1024).toFixed(1)} KB)`);
+  report.push(`fonts/${BUNDLED_FONTS.length} latin woff2 (${(totalFontBytes / 1024).toFixed(1)} KB)`);
+  report.push(`fonts/cjk/${allCjkSlices.length} slices (${(totalCjkBytes / 1024 / 1024).toFixed(2)} MB)`);
 
   console.log(`[sandbox-runtime] 离线底座构建完成 (${Date.now() - startTime}ms): ${report.join(', ')}`);
 }

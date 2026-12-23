@@ -4,6 +4,8 @@
  * 并在 Vite 与 Hono 生产静态服务中配置 Access-Control-Allow-Origin: *，确保 null 源 srcdoc iframe 100% 离线加载且零 CSP 报错。
  */
 
+import { CJK_FONT_SLICES } from './cjkFontManifest';
+
 const LATIN_UNICODE_RANGE =
   'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD';
 
@@ -149,11 +151,19 @@ function sanitizeOrigin(origin: string): string {
   return origin && origin !== 'null' ? origin.replace(/\/+$/, '') : '';
 }
 
+export interface SandboxFontFacesOptions {
+  enableCjkFonts?: boolean;
+}
+
 /**
  * 生成离线 @font-face 声明，浏览器仅按需下载页面实际引用的 WOFF2，并复用同源缓存；
- * Latin unicode-range 保证中文字符直接命中高质量系统 CJK 回退栈，避免 FOIT。
+ * 拉丁字体采用 Latin unicode-range，中文启用分片 Noto Sans SC / Noto Serif SC 变量字体（按需拉取出现汉字的分片）。
  */
-export function buildSandboxFontFacesCss(origin: string): string {
+export function buildSandboxFontFacesCss(
+  origin: string,
+  options: SandboxFontFacesOptions = {},
+): string {
+  const enableCjkFonts = options.enableCjkFonts ?? true;
   const base = `${sanitizeOrigin(origin)}/sandbox/fonts`;
   const rules: string[] = [];
 
@@ -162,6 +172,15 @@ export function buildSandboxFontFacesCss(origin: string): string {
     for (const family of group.families) {
       rules.push(
         `@font-face{font-family:"${family}";font-style:${group.style};font-weight:${group.weight};font-display:swap;src:url("${url}") format("woff2");unicode-range:${LATIN_UNICODE_RANGE};}`,
+      );
+    }
+  }
+
+  if (enableCjkFonts) {
+    const cjkBase = `${base}/cjk`;
+    for (const slice of CJK_FONT_SLICES) {
+      rules.push(
+        `@font-face{font-family:"${slice.family}";font-style:normal;font-weight:${slice.weight};font-display:swap;src:url("${cjkBase}/${slice.file}") format("woff2");unicode-range:${slice.unicodeRange};}`,
       );
     }
   }
@@ -235,10 +254,20 @@ export function buildSandboxBaseStyleCss(theme: 'dark' | 'light'): string {
   }
 
   body {
-    font-family: var(--font-sans, "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif);
+    font-family: var(--font-sans, "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
     background-color: var(--background);
     color: var(--foreground);
   }
+}
+
+@keyframes snap-accordion-down {
+  from { height: 0; }
+  to { height: var(--radix-accordion-content-height); }
+}
+
+@keyframes snap-accordion-up {
+  from { height: var(--radix-accordion-content-height); }
+  to { height: 0; }
 }`;
 }
 
@@ -246,7 +275,7 @@ export function buildSandboxBaseStyleCss(theme: 'dark' | 'light'): string {
  * 注入到 <style type="text/tailwindcss"> 的 Tailwind v4 核心配置：
  * - 显式 @import "tailwindcss" 保证与用户后续 text/tailwindcss 合并时永不丢失底座
  * - @custom-variant dark 对齐宿主 .dark 类切换
- * - @theme 声明 5 组高质量字体变量（含中文回退栈）
+ * - @theme 声明 5 组高质量字体变量（含分片离线中文回退栈）
  * - @theme inline 将 v0/shadcn 语义色与圆角动态映射到 CSS 变量，用户覆写 :root / .dark 即时生效
  */
 export function buildSandboxTailwindConfigCss(): string {
@@ -254,10 +283,10 @@ export function buildSandboxTailwindConfigCss(): string {
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --font-serif: "Playfair Display", "Instrument Serif", "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
-  --font-display: "Space Grotesk", "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", sans-serif;
-  --font-editorial: "Instrument Serif", "Playfair Display", "Songti SC", "Noto Serif SC", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-serif: "Playfair Display", "Instrument Serif", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --font-display: "Space Grotesk", "Plus Jakarta Sans", "Noto Sans SC", "PingFang SC", sans-serif;
+  --font-editorial: "Instrument Serif", "Playfair Display", "Noto Serif SC", "Songti SC", Georgia, serif;
   --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 

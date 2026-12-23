@@ -12,11 +12,76 @@ export const SANDBOX_VENDOR_PACKAGES = [
   'recharts',
   'clsx',
   'tailwind-merge',
+  'class-variance-authority',
   'vue',
   'framer-motion',
   'date-fns',
   'zod',
+  '@tanstack/react-table',
+  'canvas-confetti',
+  'embla-carousel-react',
+  'sonner',
+  'cmdk',
+  'vaul',
 ] as const;
+
+// 内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）组件模块标识，前后端沙箱与 ZIP 导出共用同一清单
+export const SANDBOX_UI_KIT_COMPONENTS = [
+  'accordion',
+  'avatar',
+  'badge',
+  'button',
+  'card',
+  'checkbox',
+  'command',
+  'dialog',
+  'drawer',
+  'dropdown-menu',
+  'input',
+  'label',
+  'popover',
+  'progress',
+  'scroll-area',
+  'select',
+  'separator',
+  'sheet',
+  'skeleton',
+  'slider',
+  'sonner',
+  'switch',
+  'table',
+  'tabs',
+  'textarea',
+  'tooltip',
+] as const;
+
+export type SandboxUiKitComponent = (typeof SANDBOX_UI_KIT_COMPONENTS)[number];
+
+export const SANDBOX_UI_KIT_UTILS_KEY = 'lib/utils' as const;
+
+const SANDBOX_UI_KIT_COMPONENT_SET = new Set<string>(SANDBOX_UI_KIT_COMPONENTS);
+
+/**
+ * 将 `@/components/ui/<name>` 或 `@/lib/utils` 归一化为内置 UI Kit 模块键（工作区同名文件始终优先生效）。
+ * 未命中内置模块时返回 null。
+ */
+export function resolveBuiltinUiKitImport(specifier: string): string | null {
+  const trimmed = specifier.trim();
+  if (!trimmed.startsWith('@/')) {
+    return null;
+  }
+  const withoutAlias = trimmed.slice(2).replace(/\.(tsx|ts|jsx|js)$/, '');
+  if (withoutAlias === SANDBOX_UI_KIT_UTILS_KEY) {
+    return SANDBOX_UI_KIT_UTILS_KEY;
+  }
+  if (withoutAlias.startsWith('components/ui/')) {
+    const slug = withoutAlias.slice('components/ui/'.length);
+    if (SANDBOX_UI_KIT_COMPONENT_SET.has(slug)) {
+      return `components/ui/${slug}`;
+    }
+  }
+  return null;
+}
 
 export interface StackOption<T extends string> {
   id: T;

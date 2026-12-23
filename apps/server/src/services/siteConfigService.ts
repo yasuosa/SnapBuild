@@ -59,6 +59,7 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   allowUserCustomSkills: true,
   allowUserCustomMcp: true,
   allowUserSkillScripts: false,
+  enableSandboxCjkFonts: true,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -90,6 +91,7 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     allowUserCustomSkills: cfg.allowUserCustomSkills,
     allowUserCustomMcp: cfg.allowUserCustomMcp,
     allowUserSkillScripts: cfg.allowUserSkillScripts,
+    enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
   };
 }
 
@@ -238,6 +240,9 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   if (typeof obj.allowUserSkillScripts === 'boolean') {
     base.allowUserSkillScripts = obj.allowUserSkillScripts;
   }
+  if (typeof obj.enableSandboxCjkFonts === 'boolean') {
+    base.enableSandboxCjkFonts = obj.enableSandboxCjkFonts;
+  }
 
   return base;
 }
@@ -270,6 +275,7 @@ export interface SiteOpsConfigPatch {
   allowUserCustomSkills?: boolean;
   allowUserCustomMcp?: boolean;
   allowUserSkillScripts?: boolean;
+  enableSandboxCjkFonts?: boolean;
 }
 
 class SiteConfigService {
@@ -301,6 +307,7 @@ class SiteConfigService {
       allowUserCustomSkills: cfg.allowUserCustomSkills,
       allowUserCustomMcp: cfg.allowUserCustomMcp,
       allowUserSkillScripts: cfg.allowUserSkillScripts,
+      enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
     };
   }
 
@@ -548,6 +555,9 @@ class SiteConfigService {
     }
     if (patch.allowUserSkillScripts !== undefined) {
       next.allowUserSkillScripts = Boolean(patch.allowUserSkillScripts);
+    }
+    if (patch.enableSandboxCjkFonts !== undefined) {
+      next.enableSandboxCjkFonts = Boolean(patch.enableSandboxCjkFonts);
     }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);

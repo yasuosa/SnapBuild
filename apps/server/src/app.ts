@@ -10,6 +10,7 @@ import { createAuthRoutes } from './routes/auth.js';
 import { createHealthRoutes } from './routes/health.js';
 import { createMarketplaceRoutes } from './routes/marketplace.js';
 import { createMcpRoutes } from './routes/mcp.js';
+import { createMediaRoutes } from './routes/media.js';
 import { createProfileRoutes } from './routes/profile.js';
 import { createSessionRoutes } from './routes/sessions.js';
 import { createSettingsRoutes } from './routes/settings.js';
@@ -207,6 +208,7 @@ export function createApp(): Hono {
   app.route('/api', createSessionRoutes());
   app.route('/api', createAttachmentRoutes());
   app.route('/api', createAudioRoutes());
+  app.route('/api', createMediaRoutes());
   app.route('/api', createSettingsRoutes());
   app.route('/api', createSkillRoutes());
   app.route('/api', createShareRoutes());

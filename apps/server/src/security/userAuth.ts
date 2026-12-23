@@ -286,6 +286,7 @@ function isPublicWhitelistedRoute(method: string, normalizedPath: string): boole
       normalizedPath === '/api/stacks' ||
       normalizedPath === '/api/site/config' ||
       normalizedPath === '/api/audio/capabilities' ||
+      normalizedPath === '/api/media/capabilities' ||
       normalizedPath === '/api/public/showcase' ||
       normalizedPath === '/api/public/explore'
     ) {
@@ -321,6 +322,8 @@ function isGlobalAdminConfigRoute(normalizedPath: string): boolean {
     normalizedPath.startsWith('/api/settings/') ||
     normalizedPath === '/api/audio/config' ||
     normalizedPath === '/api/audio/test' ||
+    normalizedPath === '/api/media/config' ||
+    normalizedPath === '/api/media/test' ||
     normalizedPath === '/api/mcp' ||
     normalizedPath.startsWith('/api/mcp/') ||
     normalizedPath === '/api/skills' ||

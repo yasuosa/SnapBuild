@@ -221,3 +221,96 @@ export default function App() {
   assert.ok(res.warnings.some((w) => w.includes('[QUALITY:ROOT_BG]')));
   assert.ok(res.warnings.some((w) => w.includes('[QUALITY:BORDER_DENSITY]')));
 });
+
+test('Builtin UI Kit (@/components/ui/* & @/lib/utils) and extended M1 vendor packages resolve cleanly, with workspace override precedence', async () => {
+  const uiKitApp = `import React from 'react';
+import { cva } from 'class-variance-authority';
+import { useReactTable, getCoreRowModel } from '@tanstack/react-table';
+import confetti from 'canvas-confetti';
+import useEmblaCarousel from 'embla-carousel-react';
+import { cn } from '@/lib/utils';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog';
+import { Select, SelectTrigger, SelectContent, SelectItem } from '@/components/ui/select';
+import { Command, CommandInput, CommandList } from '@/components/ui/command';
+import { Toaster, toast } from '@/components/ui/sonner';
+
+const pill = cva('rounded-full px-2 py-0.5 text-xs');
+
+export default function App() {
+  void useReactTable;
+  void getCoreRowModel;
+  void confetti;
+  void useEmblaCarousel;
+  void toast;
+  return (
+    <main className={cn('min-h-screen bg-background text-foreground p-8')}>
+      <span className={pill()}>Built-in UI Kit</span>
+      <Dialog>
+        <DialogTrigger asChild><Button>打开弹窗</Button></DialogTrigger>
+        <DialogContent>
+          <Select>
+            <SelectTrigger>选择项</SelectTrigger>
+            <SelectContent><SelectItem value="a">选项 A</SelectItem></SelectContent>
+          </Select>
+          <Command><CommandInput /><CommandList /></Command>
+        </DialogContent>
+      </Dialog>
+      <Toaster />
+    </main>
+  );
+}
+`;
+
+  const res = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: uiKitApp }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
+
+  // 工作区覆盖同名 UI Kit 组件时优先使用工作区文件（若自定义导出缺失则应被 esbuild 捕获）
+  const overrideRes = await verifyBuild({
+    files: [
+      {
+        path: 'src/App.tsx',
+        content: `import React from 'react';
+import { CustomWorkspaceOnlyButton } from '@/components/ui/button';
+export default function App() {
+  return <div className="min-h-screen bg-background"><CustomWorkspaceOnlyButton /></div>;
+}
+`,
+      },
+      {
+        path: 'src/components/ui/button.tsx',
+        content: `import React from 'react';
+export function CustomWorkspaceOnlyButton() {
+  return <button type="button">OK</button>;
+}
+`,
+      },
+    ],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(overrideRes.ok, true, `workspace override failed: ${overrideRes.errors.join('; ')}`);
+
+  // 不存在的组件名仍应明确报错
+  const missingUiRes = await verifyBuild({
+    files: [
+      {
+        path: 'src/App.tsx',
+        content: `import React from 'react';
+import { Foo } from '@/components/ui/nonexistent-widget';
+export default function App() { return <div className="bg-background"><Foo /></div>; }
+`,
+      },
+    ],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(missingUiRes.ok, false);
+});

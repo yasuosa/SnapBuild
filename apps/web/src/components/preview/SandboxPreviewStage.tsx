@@ -72,6 +72,9 @@ function GeneratingOverlayPill() {
 
 export function SandboxPreviewStage() {
   const currentSession = useWorkspaceStore((s) => s.currentSession);
+  const enableSandboxCjkFonts = useWorkspaceStore(
+    (s) => s.siteConfig?.enableSandboxCjkFonts ?? true,
+  );
   const versions = useWorkspaceStore((s) => s.versions);
   const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
   const viewingVersionId = useWorkspaceStore((s) => s.viewingVersionId);
@@ -582,7 +585,7 @@ export function SandboxPreviewStage() {
       return;
     }
 
-    const immediateKey = `${currentSession.id}|${viewingVersionId}|${sandboxRestartKey}|${theme}|${viewingFiles.length}`;
+    const immediateKey = `${currentSession.id}|${viewingVersionId}|${sandboxRestartKey}|${theme}|${enableSandboxCjkFonts ? 1 : 0}|${viewingFiles.length}`;
     const shouldDebounce =
       unsavedFileCount > 0 && immediateKey === prevImmediateCompileKeyRef.current;
     prevImmediateCompileKeyRef.current = immediateKey;
@@ -609,6 +612,7 @@ export function SandboxPreviewStage() {
         theme,
         enableInspect: true,
         enableTelemetry: true,
+        enableCjkFonts: enableSandboxCjkFonts,
       })
         .then((result) => {
           if (cancelled) return;
@@ -655,6 +659,7 @@ export function SandboxPreviewStage() {
     clearConsoleLogs,
     currentSession?.id,
     effectiveFiles,
+    enableSandboxCjkFonts,
     isViewingHistory,
     sandboxRestartKey,
     setPreviewError,

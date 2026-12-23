@@ -19,6 +19,13 @@ import type {
 import { sanitizeFilePath } from '../security/pathSanitizer.js';
 import { cleanParsedFileContent } from '../services/protocolParser.js';
 import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
+import {
+  MediaRunBudget,
+  generateImageAsset,
+  searchStockImages,
+  type MediaAspectRatio,
+  type StockOrientation,
+} from '../services/mediaAssetService.js';
 import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
 import { runSkillScript } from './skillScriptRunner.js';
 import type { VirtualWorkspace } from './virtualWorkspace.js';
@@ -382,6 +389,57 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'generate_image',
+    description:
+      '调用站点配置的 AI 生图服务生成高质感实景/插画/产品主图并落盘为会话签名图片（返回可直接写入 `<img src="/__snap_asset__/..." />` 的离线可用路径；若站点未配置生图服务则平滑返回 `/placeholder.svg?...` 降级路径）。单次运行最多生成 6 张图片，支持单步并发调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description:
+            '清晰具体的画面描述（建议英文或中英结合，描述主体、构图、光线、材质与背景氛围）',
+        },
+        aspect_ratio: {
+          type: 'string',
+          enum: ['1:1', '16:9', '4:3', '3:4'],
+          description: '目标画幅比例，默认 1:1；Hero 横幅推荐 16:9，卡片推荐 4:3，人物/竖卡推荐 3:4',
+        },
+        style: {
+          type: 'string',
+          description: '可选视觉风格补充，如 editorial photography、minimalist studio、warm watercolor',
+        },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_stock_image',
+    description:
+      '调用站点配置的 Unsplash/Pexels 图库检索真实摄影照片并自动下载落盘为会话签名图片（返回 `/__snap_asset__/...` 离线可用路径；若未配置图库服务则平滑返回降级建议）。单次最多返回 3 张，与 generate_image 共享单次运行 6 张配额，支持单步并发调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '检索关键词（推荐使用简洁英文摄影关键词以获得更高命中率，如 artisan coffee pour over）',
+        },
+        orientation: {
+          type: 'string',
+          enum: ['landscape', 'portrait', 'squarish'],
+          description: '照片构图方向：landscape 横图、portrait 竖图、squarish 方图',
+        },
+        count: {
+          type: 'integer',
+          description: '期望返回照片张数，范围 1~3，默认 1',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const SUBMIT_PLAN_TOOL: LLMToolDefinition = {
@@ -713,10 +771,13 @@ export interface AgentToolExecutionContext {
   workspace: VirtualWorkspace;
   frontendStack: FrontendStack;
   backendStack: BackendStack;
+  sessionId?: string | null;
+  messageId?: string | null;
   ownerId?: string | null;
   allowUserSkillScripts?: boolean;
   availableSkillSlugs?: string[];
   loadedStyleSkills?: Set<string>;
+  mediaBudget?: MediaRunBudget;
   attachments?: LLMAttachmentTextFile[];
   imageAttachments?: LLMSessionImageAsset[];
   signal?: AbortSignal;
@@ -738,6 +799,7 @@ export interface AgentToolExecutionResult {
   verifyResult?: VerifyBuildResult;
   loadedSkillSlug?: string;
   loadedSkillResourcePath?: string;
+  generatedImageAssets?: LLMSessionImageAsset[];
   tasksUpdate?: AgentTaskItem[];
   submittedPlan?: AgentPlanSummary;
 }
@@ -1469,6 +1531,178 @@ export async function executeAgentTool(
             '结构化执行计划已呈递给用户审阅。现在请停止调用任何工具，用 1~2 句简洁中文请用户确认或提出调整意见。',
           durationMs: Date.now() - start,
           submittedPlan: plan,
+        };
+      }
+
+      case 'generate_image': {
+        const prompt = asString(args.prompt).trim();
+        if (!prompt) {
+          throw new Error('缺少必填参数 prompt');
+        }
+        const rawAspect = asString(args.aspect_ratio ?? args.aspectRatio).trim();
+        const aspectRatio: MediaAspectRatio | undefined =
+          rawAspect === '1:1' || rawAspect === '16:9' || rawAspect === '4:3' || rawAspect === '3:4'
+            ? rawAspect
+            : undefined;
+        const style = asString(args.style).trim() || undefined;
+
+        const res = await generateImageAsset(ctx.db, {
+          sessionId: ctx.sessionId ?? null,
+          ownerId: ctx.ownerId ?? null,
+          messageId: ctx.messageId ?? null,
+          prompt,
+          aspectRatio,
+          style,
+          signal: ctx.signal,
+          budget: ctx.mediaBudget,
+        });
+
+        if (res.ok && res.virtualUrl && res.attachmentId) {
+          const asset: LLMSessionImageAsset = {
+            id: res.attachmentId,
+            name: res.name || `generated-${res.attachmentId.slice(0, 8)}.png`,
+            relativePath: res.relativePath || `generated-media/${res.attachmentId}.png`,
+            mimeType: res.mimeType || 'image/png',
+            sizeBytes: res.sizeBytes ?? 0,
+            width: res.width ?? null,
+            height: res.height ?? null,
+            assetUrl: res.virtualUrl,
+            isCurrentTurn: true,
+          };
+          const dims = asset.width && asset.height ? ` (${asset.width}x${asset.height})` : '';
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `已生成图片素材${dims}`,
+            llmOutput: JSON.stringify(
+              {
+                ok: true,
+                virtualUrl: res.virtualUrl,
+                attachmentId: res.attachmentId,
+                width: res.width ?? null,
+                height: res.height ?? null,
+                alt: res.alt ?? prompt.slice(0, 120),
+                usage: `请直接将 "${res.virtualUrl}" 写入 <img src="${res.virtualUrl}" alt="..." />，离线预览、公开分享与导出 ZIP 均会自动展示原图。`,
+              },
+              null,
+              2,
+            ),
+            durationMs: Date.now() - start,
+            generatedImageAssets: [asset],
+          };
+        }
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: !res.configured
+            ? '未配置 AI 生图服务，已返回占位图降级地址'
+            : res.budgetExceeded
+              ? '已达本轮生图数量上限，已返回降级建议'
+              : `生图未成功，已提供占位图降级地址`,
+          llmOutput: JSON.stringify(
+            {
+              ok: false,
+              configured: res.configured,
+              ...(res.budgetExceeded ? { budgetExceeded: true } : {}),
+              fallbackUrl: res.fallbackUrl,
+              hint: res.hint,
+              ...(res.error ? { error: res.error } : {}),
+            },
+            null,
+            2,
+          ),
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'search_stock_image': {
+        const query = asString(args.query).trim();
+        if (!query) {
+          throw new Error('缺少必填参数 query');
+        }
+        const rawOrient = asString(args.orientation).trim().toLowerCase();
+        const orientation: StockOrientation | undefined =
+          rawOrient === 'landscape' || rawOrient === 'portrait' || rawOrient === 'squarish'
+            ? rawOrient
+            : undefined;
+        const count = asOptionalInt(args.count);
+
+        const res = await searchStockImages(ctx.db, {
+          sessionId: ctx.sessionId ?? null,
+          ownerId: ctx.ownerId ?? null,
+          messageId: ctx.messageId ?? null,
+          query,
+          orientation,
+          count,
+          signal: ctx.signal,
+          budget: ctx.mediaBudget,
+        });
+
+        if (res.ok && res.items.length > 0) {
+          const generatedImageAssets: LLMSessionImageAsset[] = res.items.map((item) => ({
+            id: item.attachmentId,
+            name: item.name,
+            relativePath: item.relativePath,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+            width: item.width,
+            height: item.height,
+            assetUrl: item.virtualUrl,
+            isCurrentTurn: true,
+          }));
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `检索并落盘 ${res.items.length} 张实景图库照片（${res.provider}）`,
+            llmOutput: JSON.stringify(
+              {
+                ok: true,
+                provider: res.provider,
+                items: res.items.map((item) => ({
+                  virtualUrl: item.virtualUrl,
+                  attachmentId: item.attachmentId,
+                  width: item.width,
+                  height: item.height,
+                  alt: item.alt,
+                  credit: item.credit,
+                })),
+                usage: '请直接将每项的 virtualUrl 写入 <img src="..." alt="..." />，离线预览、公开分享与导出 ZIP 均会自动展示原图。',
+              },
+              null,
+              2,
+            ),
+            durationMs: Date.now() - start,
+            generatedImageAssets,
+          };
+        }
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: !res.configured
+            ? '未配置图库检索服务，已返回降级建议'
+            : res.budgetExceeded
+              ? '已达本轮图片落盘上限，已返回降级建议'
+              : '图库未检索到可用图片，已返回占位图降级地址',
+          llmOutput: JSON.stringify(
+            {
+              ok: false,
+              configured: res.configured,
+              ...(res.budgetExceeded ? { budgetExceeded: true } : {}),
+              items: [],
+              fallbackUrl: res.fallbackUrl,
+              fallbackHint: res.fallbackHint,
+              ...(res.error ? { error: res.error } : {}),
+            },
+            null,
+            2,
+          ),
+          durationMs: Date.now() - start,
         };
       }
 

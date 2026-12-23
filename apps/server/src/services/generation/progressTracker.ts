@@ -34,6 +34,8 @@ export interface StepProgressSignals {
   verifyPassed?: boolean;
   /** 本步是否执行了需求澄清反问（ask_user_question） */
   executedQuestion?: boolean;
+  /** 本步是否成功生成或检索落盘了新的图片素材 */
+  generatedMedia?: boolean;
 }
 
 function getTaskStatusRank(status: AgentTaskItem['status']): number {
@@ -189,7 +191,8 @@ export class ProgressTracker {
       taskStateAdvanced ||
       Boolean(signals.loadedNewSkill) ||
       Boolean(signals.verifyPassed) ||
-      Boolean(signals.executedQuestion);
+      Boolean(signals.executedQuestion) ||
+      Boolean(signals.generatedMedia);
 
     if (madeProgress) {
       this.noProgressSteps = 0;

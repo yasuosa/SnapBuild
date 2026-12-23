@@ -76,6 +76,7 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   allowUserCustomSkills: true,
   allowUserCustomMcp: true,
   allowUserSkillScripts: false,
+  enableSandboxCjkFonts: true,
 };
 
 const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
@@ -281,6 +282,8 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
     allowUserCustomSkills: Boolean(merged.allowUserCustomSkills),
     allowUserCustomMcp: Boolean(merged.allowUserCustomMcp),
     allowUserSkillScripts: Boolean(merged.allowUserSkillScripts),
+    enableSandboxCjkFonts:
+      merged.enableSandboxCjkFonts === undefined ? true : Boolean(merged.enableSandboxCjkFonts),
   };
 }
 
@@ -310,7 +313,8 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.questionTimeoutAction === b.questionTimeoutAction &&
     a.allowUserCustomSkills === b.allowUserCustomSkills &&
     a.allowUserCustomMcp === b.allowUserCustomMcp &&
-    a.allowUserSkillScripts === b.allowUserSkillScripts
+    a.allowUserSkillScripts === b.allowUserSkillScripts &&
+    a.enableSandboxCjkFonts === b.enableSandboxCjkFonts
   );
 }
 
@@ -789,6 +793,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       allowUserCustomSkills: Boolean(draft.allowUserCustomSkills),
       allowUserCustomMcp: Boolean(draft.allowUserCustomMcp),
       allowUserSkillScripts: Boolean(draft.allowUserSkillScripts),
+      enableSandboxCjkFonts: Boolean(draft.enableSandboxCjkFonts),
     };
 
     setSavingSettings(true);
@@ -1778,6 +1783,27 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                       公网主机执行风险提示：用户上传的脚本将在服务端宿主机隔离进程运行，公网多租户部署强烈建议保持关闭。
                     </span>
                   </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      离线中文精选字体（Noto Sans SC / Serif SC 分片）
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      默认开启。预览沙箱按页面实际出现的汉字子集懒加载本地 WOFF2 分片字体，消除 Windows 下微软雅黑/宋体回退观感；若追求极致内网带宽节约可随时关闭。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关预览沙箱离线分片中文字体"
+                    checked={draft.enableSandboxCjkFonts}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableSandboxCjkFonts: !prev.enableSandboxCjkFonts,
+                      }))
+                    }
+                  />
                 </div>
               </div>
             </div>
