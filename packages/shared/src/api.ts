@@ -151,6 +151,26 @@ export interface RestoreVersionResponse {
   systemMessage: Message;
 }
 
+export type RewindSessionMode = 'before' | 'after';
+
+export interface RewindSessionRequest {
+  messageId: string;
+  /** 'before'：撤回目标消息及其之后全部对话并回溯至其发送前版本（用户消息默认）；'after'：保留目标节点并清除其后全部对话与后续版本（助手/系统节点默认） */
+  mode?: RewindSessionMode;
+}
+
+export interface RewindSessionResponse {
+  session: Session;
+  messages: Message[];
+  versions: Version[];
+  activeVersionFiles: VersionFile[];
+  runs: GenerationRun[];
+  contextStatus: ContextCompactionStatus;
+  restoredPrompt: string | null;
+  removedMessageCount: number;
+  removedVersionCount: number;
+}
+
 export interface ProviderSettingsListResponse {
   providers: ProviderSettingsItem[];
   activeProviderId: string;

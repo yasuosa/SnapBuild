@@ -168,6 +168,7 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
   const clearInspectAnchors = useWorkspaceStore((s) => s.clearInspectAnchors);
   const setHoveredInspectAnchor = useWorkspaceStore((s) => s.setHoveredInspectAnchor);
   const focusComposerSignal = useWorkspaceStore((s) => s.focusComposerSignal);
+  const composerPrefill = useWorkspaceStore((s) => s.composerPrefill);
   const liveTasks = useStreamStore((s) => s.liveTasks);
   const contextStatus = useWorkspaceStore((s) => s.contextStatus);
   const compactingContext = useWorkspaceStore((s) => s.compactingContext);
@@ -313,6 +314,23 @@ export function ChatComposer({ onSubmitted }: ChatComposerProps) {
       textareaRef.current?.focus();
     }
   }, [focusComposerSignal]);
+
+  // 响应撤回用户消息后的原文回填，自动定位光标至末尾方便立即微调重发
+  useEffect(() => {
+    if (!composerPrefill) return;
+    setInput(composerPrefill.text);
+    setSlashMatch(null);
+    setMentionMatch(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    });
+  }, [composerPrefill]);
 
   // 任务清单清空时收拢展开状态，避免下次复用残留
   useEffect(() => {

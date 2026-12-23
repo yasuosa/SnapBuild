@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Code2,
   Crosshair,
+  Home,
   Loader2,
   Minimize2,
   PencilLine,
+  RotateCw,
   Save,
   Sparkles,
   Undo2,
@@ -160,6 +164,21 @@ export function SandboxPreviewStage({
   const [selectedDesignEl, setSelectedDesignEl] = useState<SelectedDesignElement | null>(null);
   const [activeRuntimeProxyUrl, setActiveRuntimeProxyUrl] = useState<string | null>(null);
   const [internalRuntimeDrawerOpen, setInternalRuntimeDrawerOpen] = useState<boolean>(false);
+  const [navState, setNavState] = useState<{
+    canGoBack: boolean;
+    canGoForward: boolean;
+    currentPath: string;
+    index: number;
+    length: number;
+  }>({
+    canGoBack: false,
+    canGoForward: false,
+    currentPath: '/',
+    index: 0,
+    length: 1,
+  });
+  const [addressInput, setAddressInput] = useState<string>('/');
+  const addressFocusedRef = useRef<boolean>(false);
 
   const isRuntimeDrawerOpen = runtimeDrawerOpen ?? internalRuntimeDrawerOpen;
   const setRuntimeDrawerOpen = onRuntimeDrawerOpenChange ?? setInternalRuntimeDrawerOpen;
@@ -370,6 +389,7 @@ export function SandboxPreviewStage({
             renderToken?: string;
             type?:
               | 'ready'
+              | 'nav_state'
               | 'runtime_error'
               | 'console'
               | 'visual_health'
@@ -388,6 +408,27 @@ export function SandboxPreviewStage({
 
       if (data.type === 'ready') {
         setPreviewStatus('ready');
+        return;
+      }
+
+      if (data.type === 'nav_state') {
+        const p = data.payload ?? {};
+        const currentPath =
+          typeof p.currentPath === 'string' && p.currentPath.trim()
+            ? p.currentPath.trim()
+            : '/';
+        const nextIndex = typeof p.index === 'number' && p.index >= 0 ? p.index : 0;
+        const nextLength = typeof p.length === 'number' && p.length >= 1 ? p.length : 1;
+        setNavState({
+          canGoBack: Boolean(p.canGoBack),
+          canGoForward: Boolean(p.canGoForward),
+          currentPath,
+          index: nextIndex,
+          length: nextLength,
+        });
+        if (!addressFocusedRef.current) {
+          setAddressInput(currentPath);
+        }
         return;
       }
 
@@ -788,6 +829,14 @@ export function SandboxPreviewStage({
       renderStartedAtRef.current = null;
       clearConsoleLogs();
       setVisualHealth(null);
+      setNavState({
+        canGoBack: false,
+        canGoForward: false,
+        currentPath: '/',
+        index: 0,
+        length: 1,
+      });
+      setAddressInput('/');
       setPreviewStatus('compiling');
       setPreviewError(null);
 
@@ -993,6 +1042,31 @@ export function SandboxPreviewStage({
     [effectiveFiles, setDraftFile],
   );
 
+  const handleNavBack = useCallback(() => {
+    if (!navState.canGoBack || previewStatus !== 'ready') return;
+    postToSandbox('nav_back', {});
+  }, [navState.canGoBack, postToSandbox, previewStatus]);
+
+  const handleNavForward = useCallback(() => {
+    if (!navState.canGoForward || previewStatus !== 'ready') return;
+    postToSandbox('nav_forward', {});
+  }, [navState.canGoForward, postToSandbox, previewStatus]);
+
+  const handleNavHome = useCallback(() => {
+    if (previewStatus !== 'ready') return;
+    postToSandbox('nav_go', { path: '/' });
+  }, [postToSandbox, previewStatus]);
+
+  const handleNavAddressSubmit = useCallback(
+    (e: FormEvent) => {
+      e.preventDefault();
+      if (previewStatus !== 'ready') return;
+      const target = addressInput.trim() || '/';
+      postToSandbox('nav_go', { path: target });
+    },
+    [addressInput, postToSandbox, previewStatus],
+  );
+
   const handleCommitDraft = async () => {
     if (committingDraft || isGenerating) return;
     setCommittingDraft(true);
@@ -1030,6 +1104,115 @@ export function SandboxPreviewStage({
         </div>
       ) : (
         <>
+          {/* 浏览器风格导航栏：上一步 / 下一步 / 刷新 / 路径地址栏（全屏与普通预览均可用） */}
+          {viewingVersion && !showEmptyPlaceholder && (
+            <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 select-none">
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  disabled={!navState.canGoBack || previewStatus !== 'ready'}
+                  onClick={handleNavBack}
+                  title="上一步（预览后退）"
+                  aria-label="上一步（预览后退）"
+                  className="flex h-6.5 w-6.5 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!navState.canGoForward || previewStatus !== 'ready'}
+                  onClick={handleNavForward}
+                  title="下一步（预览前进）"
+                  aria-label="下一步（预览前进）"
+                  className="flex h-6.5 w-6.5 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!viewingVersionId}
+                  onClick={restartSandbox}
+                  title="刷新预览（重新编译沙箱）"
+                  aria-label="刷新预览"
+                  className="flex h-6.5 w-6.5 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  <RotateCw
+                    className={cn(
+                      'h-3.5 w-3.5',
+                      previewStatus === 'compiling' && 'animate-spin text-[var(--accent-focus)]',
+                    )}
+                  />
+                </button>
+              </div>
+
+              <form
+                onSubmit={handleNavAddressSubmit}
+                className="flex h-6.5 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 focus-within:border-[var(--accent-focus)] transition-colors"
+              >
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                    previewStatus === 'ready'
+                      ? 'bg-emerald-500'
+                      : previewStatus === 'error'
+                        ? 'bg-[var(--status-danger)]'
+                        : 'bg-amber-500 animate-pulse',
+                  )}
+                />
+                <span className="hidden sm:inline shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                  preview
+                </span>
+                <input
+                  type="text"
+                  value={addressInput}
+                  onChange={(e) => setAddressInput(e.target.value)}
+                  onFocus={() => {
+                    addressFocusedRef.current = true;
+                  }}
+                  onBlur={() => {
+                    addressFocusedRef.current = false;
+                    setAddressInput(navState.currentPath);
+                  }}
+                  aria-label="预览路由地址"
+                  title="当前预览路径，可输入 #锚点 或 /路由 按回车跳转"
+                  spellCheck={false}
+                  className="min-w-0 flex-1 bg-transparent font-mono text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                  placeholder="/"
+                />
+                {navState.currentPath !== '/' && previewStatus === 'ready' && (
+                  <button
+                    type="button"
+                    onClick={handleNavHome}
+                    title="回到首页 /"
+                    aria-label="回到首页"
+                    className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Home className="h-3 w-3" />
+                  </button>
+                )}
+                {navState.length > 1 && (
+                  <span
+                    title={`预览浏览历史：第 ${navState.index + 1} 步 / 共 ${navState.length} 步`}
+                    className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]"
+                  >
+                    {navState.index + 1}/{navState.length}
+                  </span>
+                )}
+              </form>
+
+              {isFullscreenPreview && (
+                <button
+                  type="button"
+                  onClick={() => setFullscreenPreview(false)}
+                  className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Minimize2 className="h-3 w-3" />
+                  <span>退出全屏</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* 未保存草稿琥珀色热预览横幅（与 HistoryReadonlyBanner 视觉一致） */}
           {unsavedFileCount > 0 && !isFullscreenPreview && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-[var(--status-warning-soft)] px-4 py-2 text-[12px]">
@@ -1080,8 +1263,8 @@ export function SandboxPreviewStage({
               viewport === 'desktop' ? 'p-0' : 'p-0 sm:p-6',
             )}
           >
-            {/* 全屏退出悬浮条 */}
-            {isFullscreenPreview && (
+            {/* 全屏退出悬浮条（仅当无顶部浏览器导航栏时兜底展示） */}
+            {isFullscreenPreview && (!viewingVersion || showEmptyPlaceholder) && (
               <div className="absolute right-4 top-3 z-40 flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 shadow-lg backdrop-blur">
                 <span className="text-[11.5px] text-[var(--text-secondary)]">
                   全屏预览 · 按{' '}

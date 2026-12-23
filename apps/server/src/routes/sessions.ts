@@ -8,6 +8,7 @@ import type {
   ContinueRunRequest,
   CreateSessionResponse,
   RestoreVersionResponse,
+  RewindSessionResponse,
   RunStepsResponse,
   SaveManualVersionResponse,
   SessionDetailResponse,
@@ -34,9 +35,11 @@ import {
   listSessions,
   listVersions,
   restoreVersionAtomic,
+  rewindSessionToMessageAtomic,
   saveManualVersionAtomic,
   updateSession,
 } from '../db/repositories.js';
+import { fullstackRuntimeManager } from '../services/runtime/runtimeManager.js';
 import { providerRegistry } from '../llm/registry.js';
 import { getCurrentUser, getEffectiveOwnerId } from '../security/userAuth.js';
 import { getClientIp, hashIp } from '../security/clientIp.js';
@@ -183,6 +186,11 @@ const continueRunSchema = z.object({
   userHint: z.string().trim().max(2000, '补充指示不能超过 2000 字符').optional(),
   questionAction: z.enum(['submit', 'skip']).optional(),
   questionAnswers: z.array(questionAnswerItemSchema).max(10).optional(),
+});
+
+const rewindSessionSchema = z.object({
+  messageId: z.string().trim().min(1, '请指定要撤回或回溯的对话节点').max(80),
+  mode: z.enum(['before', 'after']).optional(),
 });
 
 const saveManualVersionSchema = z.object({
@@ -784,6 +792,43 @@ export function createSessionRoutes(): Hono {
     const restored = restoreVersionAtomic(db, sessionId, versionId, ownerId, strictOwner);
     const body: RestoreVersionResponse = restored;
     return c.json(body, 201);
+  });
+
+  router.post('/sessions/:id/rewind', async (c) => {
+    const db = getDb();
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const input = await parseBody(c, rewindSessionSchema);
+
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，请先停止生成后再撤回或回溯');
+    }
+
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+    const rewound = rewindSessionToMessageAtomic(db, sessionId, input, ownerId, strictOwner);
+    if (rewound.removableAttachmentPaths.length > 0) {
+      removeDiskAttachmentFiles(rewound.removableAttachmentPaths);
+    }
+    questionCoordinator.clearSessionPending(sessionId);
+    // 若该会话启动过 L2 后端实例且版本已回溯，顺带停掉旧版本实例防止运行代码与当前快照错位
+    if (rewound.removedVersionCount > 0) {
+      void fullstackRuntimeManager.stopInstance(sessionId, ownerId).catch(() => {});
+    }
+
+    const runs = listGenerationRuns(db, sessionId, 30, true);
+    const contextStatus = computeSessionContextStatus(db, sessionId);
+    const body: RewindSessionResponse = {
+      session: rewound.session,
+      messages: rewound.messages,
+      versions: rewound.versions,
+      activeVersionFiles: rewound.activeVersionFiles,
+      runs,
+      contextStatus,
+      restoredPrompt: rewound.restoredPrompt,
+      removedMessageCount: rewound.removedMessageCount,
+      removedVersionCount: rewound.removedVersionCount,
+    };
+    return c.json(body);
   });
 
   router.post('/sessions/:id/versions', async (c) => {

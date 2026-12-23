@@ -16,6 +16,7 @@ import { ProfileView } from './components/profile/ProfileView';
 import { ModelSettingsModal } from './components/settings/ModelSettingsModal';
 import { SkillManagerModal } from './components/skills/SkillManagerModal';
 import { RestoreConfirmModal } from './components/version/RestoreConfirmModal';
+import { RewindConfirmModal } from './components/version/RewindConfirmModal';
 import { api } from './lib/api';
 import { cn } from './lib/cn';
 import {
@@ -586,6 +587,7 @@ function WorkspaceApp({ onNavigate }: { onNavigate: (path: string) => void }) {
       <ModelSettingsModal />
       <SkillManagerModal />
       <RestoreConfirmModal />
+      <RewindConfirmModal />
       <ToastContainer />
     </div>
   );

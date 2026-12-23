@@ -63,6 +63,8 @@ import type {
   RegistrySyncResponse,
   ReportShareRequest,
   RestoreVersionResponse,
+  RewindSessionRequest,
+  RewindSessionResponse,
   RunStepsResponse,
   RuntimeCapabilitiesResponse,
   RuntimeStatusResponse,
@@ -232,6 +234,20 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}/restore`,
       {
         method: 'POST',
+      },
+    );
+  },
+
+  rewindSession(
+    sessionId: string,
+    body: RewindSessionRequest,
+  ): Promise<RewindSessionResponse> {
+    return requestJson<RewindSessionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/rewind`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
       },
     );
   },

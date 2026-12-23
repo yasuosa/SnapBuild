@@ -1378,9 +1378,313 @@ function buildBridgeScript(
       stack: err.stack ? String(err.stack) : ''
     };
   }
+
+  // 虚拟浏览器历史栈：避免 srcdoc(null origin) 下 history.pushState 抛 SecurityError，
+  // 且隔离原生 history.back/forward，防止越界回退污染宿主浏览器标签页。
+  function normalizeNavPath(raw) {
+    if (raw === null || raw === undefined) return '/';
+    var str = String(raw).trim();
+    if (!str || str === '#' || str === 'about:srcdoc') return '/';
+    if (str.indexOf('about:srcdoc') === 0) {
+      str = str.slice('about:srcdoc'.length) || '/';
+    }
+    if (/^https?:\\/\\//i.test(str)) {
+      try {
+        var u = new URL(str);
+        str = (u.pathname || '/') + (u.search || '') + (u.hash || '');
+      } catch (_) {}
+    }
+    if (str.charAt(0) === '#') {
+      return str.charAt(1) === '/' ? str.slice(1) : '/' + str;
+    }
+    if (str.charAt(0) !== '/') {
+      str = '/' + str;
+    }
+    return str;
+  }
+
+  function extractHashFromRaw(raw) {
+    if (raw === null || raw === undefined) return '';
+    var str = String(raw).trim();
+    var idx = str.indexOf('#');
+    return idx >= 0 ? str.slice(idx) : '';
+  }
+
+  var __snapInitialHash = window.location.hash || '';
+  var __snapNavStack = [{
+    path: normalizeNavPath(__snapInitialHash || '/'),
+    hash: __snapInitialHash,
+    state: null,
+    scrollY: 0
+  }];
+  var __snapNavIndex = 0;
+  var __snapExpectedHash = null;
+  window.__SNAP_VIRTUAL_PATH__ = __snapNavStack[0].path;
+
+  function postNavState() {
+    var cur = __snapNavStack[__snapNavIndex] || { path: '/' };
+    post('nav_state', {
+      canGoBack: __snapNavIndex > 0,
+      canGoForward: __snapNavIndex < __snapNavStack.length - 1,
+      currentPath: cur.path || '/',
+      index: __snapNavIndex,
+      length: __snapNavStack.length
+    });
+  }
+
+  function dispatchSyntheticPopState(state) {
+    try {
+      window.dispatchEvent(new PopStateEvent('popstate', { state: state }));
+    } catch (_) {
+      try {
+        var ev = document.createEvent('Event');
+        ev.initEvent('popstate', false, false);
+        ev.state = state;
+        window.dispatchEvent(ev);
+      } catch (_) {}
+    }
+  }
+
+  function dispatchSyntheticHashChange(oldHash, newHash) {
+    try {
+      window.dispatchEvent(new HashChangeEvent('hashchange', {
+        oldURL: 'about:srcdoc' + (oldHash || ''),
+        newURL: 'about:srcdoc' + (newHash || '')
+      }));
+    } catch (_) {
+      try {
+        window.dispatchEvent(new Event('hashchange'));
+      } catch (_) {}
+    }
+  }
+
+  function applyHashSilently(nextHash) {
+    var curHash = window.location.hash || '';
+    var targetHash = nextHash && nextHash !== '#' ? nextHash : '';
+    if (curHash === targetHash) return false;
+    __snapExpectedHash = targetHash;
+    try {
+      // 在 about:srcdoc 沙箱内绝不能调用 location.replace('#...')，Chromium 会尝试重导航并销毁 srcdoc 文档；
+      // 仅更新 location.hash 即可在当前文档内安全切换锚点并触发原生 hashchange。
+      window.location.hash = targetHash;
+      return true;
+    } catch (_) {
+      __snapExpectedHash = null;
+      return false;
+    }
+  }
+
+  function pushVirtualNavEntry(nextPath, nextHash, stateVal) {
+    var prevEntry = __snapNavStack[__snapNavIndex];
+    if (prevEntry) {
+      prevEntry.scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    }
+    __snapNavStack = __snapNavStack.slice(0, __snapNavIndex + 1);
+    __snapNavStack.push({
+      path: nextPath || '/',
+      hash: nextHash || '',
+      state: stateVal === undefined ? null : stateVal,
+      scrollY: 0
+    });
+    if (__snapNavStack.length > 100) {
+      __snapNavStack.shift();
+    }
+    __snapNavIndex = __snapNavStack.length - 1;
+    window.__SNAP_VIRTUAL_PATH__ = __snapNavStack[__snapNavIndex].path;
+    postNavState();
+  }
+
+  function stepNav(delta) {
+    var d = Number(delta) || 0;
+    if (d === 0) return;
+    var nextIndex = __snapNavIndex + d;
+    if (nextIndex < 0 || nextIndex >= __snapNavStack.length) return;
+    var prevEntry = __snapNavStack[__snapNavIndex];
+    if (prevEntry) {
+      prevEntry.scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    }
+    __snapNavIndex = nextIndex;
+    var target = __snapNavStack[__snapNavIndex];
+    window.__SNAP_VIRTUAL_PATH__ = target.path;
+
+    var oldHash = prevEntry ? (prevEntry.hash || '') : '';
+    var newHash = target.hash || '';
+    var hashApplied = false;
+    if (oldHash !== newHash) {
+      hashApplied = applyHashSilently(newHash);
+      if (!hashApplied) {
+        dispatchSyntheticHashChange(oldHash, newHash);
+      }
+    }
+    if (!hashApplied || target.state !== null) {
+      dispatchSyntheticPopState(target.state);
+    }
+
+    try {
+      if (typeof target.scrollY === 'number') {
+        window.scrollTo(0, target.scrollY);
+      }
+    } catch (_) {}
+    postNavState();
+  }
+
+  function navigateToPath(rawInput) {
+    var raw = String(rawInput || '/').trim();
+    if (!raw) raw = '/';
+    var nextPath = normalizeNavPath(raw);
+    var nextHash = raw.charAt(0) === '#'
+      ? (raw === '#' ? '' : raw)
+      : (raw.indexOf('#') >= 0
+          ? raw.slice(raw.indexOf('#'))
+          : (nextPath === '/' ? '' : '#' + nextPath));
+    var prevEntry = __snapNavStack[__snapNavIndex];
+    var oldHash = prevEntry ? (prevEntry.hash || '') : '';
+    if (prevEntry && prevEntry.path === nextPath && oldHash === nextHash) {
+      postNavState();
+      return;
+    }
+    pushVirtualNavEntry(nextPath, nextHash, null);
+    var hashApplied = false;
+    if (oldHash !== nextHash) {
+      hashApplied = applyHashSilently(nextHash);
+      if (!hashApplied) {
+        dispatchSyntheticHashChange(oldHash, nextHash);
+      }
+    }
+    if (!hashApplied) {
+      dispatchSyntheticPopState(null);
+    }
+    if (nextHash && nextHash.length > 1 && nextHash.charAt(1) !== '/') {
+      try {
+        var anchorEl = document.getElementById(decodeURIComponent(nextHash.slice(1)));
+        if (anchorEl && typeof anchorEl.scrollIntoView === 'function') {
+          anchorEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      } catch (_) {}
+    } else if (nextPath === '/') {
+      try { window.scrollTo(0, 0); } catch (_) {}
+    }
+  }
+
+  (function installVirtualHistory() {
+    var hist = window.history;
+    if (!hist) return;
+    try {
+      Object.defineProperty(hist, 'state', {
+        configurable: true,
+        get: function() {
+          var cur = __snapNavStack[__snapNavIndex];
+          return cur ? cur.state : null;
+        }
+      });
+    } catch (_) {}
+    try {
+      Object.defineProperty(hist, 'length', {
+        configurable: true,
+        get: function() {
+          return __snapNavStack.length;
+        }
+      });
+    } catch (_) {}
+
+    hist.pushState = function(state, unused, url) {
+      var cur = __snapNavStack[__snapNavIndex] || { path: '/', hash: '' };
+      var hasUrl = url !== undefined && url !== null && String(url).trim() !== '';
+      var nextPath = hasUrl ? normalizeNavPath(url) : cur.path;
+      var nextHash = hasUrl ? extractHashFromRaw(url) : cur.hash;
+      pushVirtualNavEntry(nextPath, nextHash, state);
+      if (hasUrl && String(url).trim().charAt(0) === '#') {
+        applyHashSilently(nextHash);
+      }
+    };
+
+    hist.replaceState = function(state, unused, url) {
+      var cur = __snapNavStack[__snapNavIndex];
+      if (!cur) return;
+      var hasUrl = url !== undefined && url !== null && String(url).trim() !== '';
+      if (hasUrl) {
+        cur.path = normalizeNavPath(url);
+        cur.hash = extractHashFromRaw(url);
+        window.__SNAP_VIRTUAL_PATH__ = cur.path;
+        if (String(url).trim().charAt(0) === '#') {
+          applyHashSilently(cur.hash);
+        }
+      }
+      cur.state = state === undefined ? null : state;
+      postNavState();
+    };
+
+    hist.back = function() { stepNav(-1); };
+    hist.forward = function() { stepNav(1); };
+    hist.go = function(delta) {
+      var d = Number(delta);
+      if (!d) {
+        postNavState();
+        return;
+      }
+      stepNav(d);
+    };
+  })();
+
+  window.addEventListener('hashchange', function() {
+    var curHash = window.location.hash || '';
+    if (__snapExpectedHash !== null && curHash === __snapExpectedHash) {
+      __snapExpectedHash = null;
+      return;
+    }
+    __snapExpectedHash = null;
+    var nextPath = normalizeNavPath(curHash || '/');
+    var curEntry = __snapNavStack[__snapNavIndex];
+    if (curEntry && curEntry.hash === curHash && curEntry.path === nextPath) {
+      postNavState();
+      return;
+    }
+    pushVirtualNavEntry(nextPath, curHash, null);
+  });
+
+  // 冒泡阶段监听链接点击：不干扰 React/Vue onClick(preventDefault)，
+  // 为锚点跳转保留回退前滚动位置，并拦截会破坏 about:srcdoc 的站内相对路径跳转。
+  document.addEventListener('click', function(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    var target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    var link = target.closest('a[href]');
+    if (!link) return;
+    var href = (link.getAttribute('href') || '').trim();
+    if (!href) return;
+    if (href.charAt(0) === '#') {
+      e.preventDefault();
+      navigateToPath(href);
+      return;
+    }
+    var targetAttr = (link.getAttribute('target') || '').toLowerCase();
+    if (targetAttr === '_blank' || /^(https?:|mailto:|tel:|javascript:|data:|blob:)/i.test(href)) {
+      return;
+    }
+    e.preventDefault();
+    navigateToPath(href);
+  }, false);
+
+  window.addEventListener('message', function(event) {
+    if (event.source !== window.parent) return;
+    if (TARGET_ORIGIN !== '*' && event.origin !== TARGET_ORIGIN) return;
+    var d = event.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.source !== 'snapbuild-host' || d.renderToken !== TOKEN) return;
+    if (d.type === 'nav_back') {
+      stepNav(-1);
+    } else if (d.type === 'nav_forward') {
+      stepNav(1);
+    } else if (d.type === 'nav_go') {
+      navigateToPath(d.payload && d.payload.path ? d.payload.path : '/');
+    }
+  });
 ${telemetryBlock}
   window.__SNAP_REPORT_READY__ = function() {
     post('ready', { timestamp: Date.now() });
+    postNavState();
     scheduleVisualHealthCheck();
   };
 

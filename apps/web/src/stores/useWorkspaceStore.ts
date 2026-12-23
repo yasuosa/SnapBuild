@@ -22,6 +22,7 @@ import type {
   ProviderSettingsItem,
   PublicSiteConfigResponse,
   QuestionAnswerItem,
+  RewindSessionMode,
   Session,
   SessionModelRoutingOverride,
   SessionSummary,
@@ -652,6 +653,7 @@ export interface WorkspaceState {
   isResizingPane: boolean;
   selectedFilePath: string | null;
   restoreTargetVersionId: string | null;
+  rewindTarget: { messageId: string; mode?: RewindSessionMode } | null;
 
   // 生成控制与持久化结果（高频流式 delta 已隔离至 useStreamStore）
   isGenerating: boolean;
@@ -672,6 +674,7 @@ export interface WorkspaceState {
   inspectAnchors: VisualInspectAnchor[];
   hoveredInspectAnchor: VisualInspectAnchor | null;
   focusComposerSignal: number;
+  composerPrefill: { text: string; seq: number } | null;
   consoleLogs: SandboxConsoleEntry[];
   autoHealEnabled: boolean;
   skipStylePreview: boolean;
@@ -777,6 +780,8 @@ export interface WorkspaceState {
   restartSandbox: () => void;
   openRestoreModal: (versionId: string) => void;
   closeRestoreModal: () => void;
+  openRewindModal: (messageId: string, mode?: RewindSessionMode) => void;
+  closeRewindModal: () => void;
 
   goHome: () => void;
   selectSession: (sessionId: string) => Promise<void>;
@@ -801,6 +806,7 @@ export interface WorkspaceState {
   selectViewingVersion: (versionId: string) => Promise<void>;
   returnToLatestVersion: () => Promise<void>;
   confirmRestoreVersion: (versionId: string) => Promise<void>;
+  confirmRewindSession: () => Promise<void>;
 
   sendPrompt: (prompt: string, options?: SendPromptOptions) => Promise<void>;
   continueFromRun: (
@@ -946,6 +952,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   isResizingPane: false,
   selectedFilePath: null,
   restoreTargetVersionId: null,
+  rewindTarget: null,
 
   isGenerating: false,
   abortController: null,
@@ -963,6 +970,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   inspectAnchors: [],
   hoveredInspectAnchor: null,
   focusComposerSignal: 0,
+  composerPrefill: null,
   consoleLogs: [],
   autoHealEnabled: readInitialAutoHealEnabled(),
   skipStylePreview: readInitialSkipStylePreview(),
@@ -1056,6 +1064,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       attachmentNotice: null,
       selectedFilePath: null,
       restoreTargetVersionId: null,
+      rewindTarget: null,
       isFullscreenPreview: false,
       previewStatus: 'idle',
       previewError: null,
@@ -1946,6 +1955,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })),
   openRestoreModal: (versionId) => set({ restoreTargetVersionId: versionId }),
   closeRestoreModal: () => set({ restoreTargetVersionId: null }),
+  openRewindModal: (messageId, mode) => set({ rewindTarget: { messageId, mode } }),
+  closeRewindModal: () => set({ rewindTarget: null }),
 
   goHome: () => {
     sessionLoadSeq += 1;
@@ -1966,6 +1977,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       previewStatus: 'idle',
       isFullscreenPreview: false,
       restoreTargetVersionId: null,
+      rewindTarget: null,
       runsByMessageId: {},
       runOutcomeByRunId: {},
       activeRunId: null,
@@ -2006,6 +2018,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       visualHealth: null,
       isFullscreenPreview: false,
       restoreTargetVersionId: null,
+      rewindTarget: null,
       sharePopoverOpen: false,
       sessionShares: [],
       draftAttachments: [],
@@ -2662,6 +2675,134 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (useAuthStore.getState().handleAuthError(err)) return;
       const msg = err instanceof Error ? err.message : '版本恢复失败';
       toast.error('恢复历史版本失败', msg);
+    }
+  },
+
+  confirmRewindSession: async () => {
+    const current = get().currentSession;
+    const target = get().rewindTarget;
+    if (!current || !target) return;
+    if (get().isGenerating) {
+      toast.warning('当前正在生成中', '请先停止生成后再执行撤回与回溯');
+      return;
+    }
+
+    try {
+      const res = await api.rewindSession(current.id, {
+        messageId: target.messageId,
+        mode: target.mode,
+      });
+
+      const sortedVersions = sortVersionsAsc(res.versions);
+      const activeId = res.session.activeVersionId;
+      const activeVersion = sortedVersions.find((v) => v.id === activeId) ?? null;
+      const remainingVersionIds = new Set(sortedVersions.map((v) => v.id));
+      const remainingMessageIds = new Set(res.messages.map((m) => m.id));
+      const remainingRunIds = new Set(res.runs.map((r) => r.id));
+
+      set((state) => {
+        const nextCache: Record<string, VersionFile[]> = {};
+        for (const [verId, files] of Object.entries(state.versionFilesCache)) {
+          if (remainingVersionIds.has(verId)) {
+            nextCache[verId] = files;
+          }
+        }
+        if (activeId) {
+          nextCache[activeId] = res.activeVersionFiles;
+        }
+
+        const nextReasoning: Record<string, string> = {};
+        for (const [msgId, text] of Object.entries(state.reasoningByMessage)) {
+          if (remainingMessageIds.has(msgId)) {
+            nextReasoning[msgId] = text;
+          }
+        }
+        const nextFileChanges: Record<string, FileDiffSummary[]> = {};
+        for (const [msgId, changes] of Object.entries(state.fileChangesByMessage)) {
+          if (remainingMessageIds.has(msgId)) {
+            nextFileChanges[msgId] = changes;
+          }
+        }
+        const nextCompletedTasks: Record<string, AgentTaskItem[]> = {};
+        for (const [runId, tasks] of Object.entries(state.completedTasksByRunId)) {
+          if (remainingRunIds.has(runId)) {
+            nextCompletedTasks[runId] = tasks;
+          }
+        }
+
+        const nextSessions = upsertSessionSummary(
+          state.sessions,
+          toSessionSummary(res.session, activeVersion?.versionNumber ?? null),
+        );
+
+        if (state.currentSession?.id !== current.id) {
+          return { sessions: nextSessions, rewindTarget: null };
+        }
+
+        const runsMap = indexRunsByMessage(res.runs, res.messages);
+        const runOutcomesMap = extractRunOutcomes(res.runs);
+        const plansMap = extractPlansByMessage(res.messages);
+
+        return {
+          currentSession: res.session,
+          messages: res.messages,
+          versions: sortedVersions,
+          activeVersionId: activeId,
+          viewingVersionId: activeId,
+          versionFilesCache: nextCache,
+          runsByMessageId: runsMap,
+          runOutcomeByRunId: runOutcomesMap,
+          planByMessageId: plansMap,
+          reasoningByMessage: nextReasoning,
+          fileChangesByMessage: nextFileChanges,
+          completedTasksByRunId: nextCompletedTasks,
+          contextStatus: res.contextStatus,
+          selectedFilePath:
+            res.activeVersionFiles.length > 0
+              ? pickInitialFilePath(res.activeVersionFiles, activeVersion?.entryFile)
+              : null,
+          sessions: nextSessions,
+          restoreTargetVersionId: null,
+          rewindTarget: null,
+          previewStatus: res.activeVersionFiles.length > 0 ? 'compiling' : 'idle',
+          previewError: null,
+          visualHealth: null,
+          draftFiles: {},
+          draftDeletedPaths: [],
+          consoleLogs: [],
+          inspectMode: false,
+          designMode: false,
+          inspectAnchors: [],
+          hoveredInspectAnchor: null,
+          pendingApproval: null,
+          submittingApprovalId: null,
+          pendingQuestion: null,
+          submittingQuestion: false,
+          ...(res.restoredPrompt
+            ? {
+                composerPrefill: { text: res.restoredPrompt, seq: Date.now() },
+                focusComposerSignal: state.focusComposerSignal + 1,
+                mobilePane: 'chat' as const,
+              }
+            : {}),
+        };
+      });
+
+      const versionDesc = activeVersion
+        ? `代码已回溯至 v${activeVersion.versionNumber}`
+        : '工作区已回到初始空状态';
+      if (res.restoredPrompt) {
+        toast.success(
+          `已撤回 ${res.removedMessageCount} 条对话，${versionDesc}`,
+          '原提问已回填至输入框，可直接修改后重新发送',
+        );
+      } else {
+        toast.success(`已回溯至此节点（移除 ${res.removedMessageCount} 条后续对话），${versionDesc}`);
+      }
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) return;
+      const msg = err instanceof Error ? err.message : '撤回并回溯会话失败';
+      toast.error('回溯会话失败', msg);
     }
   },
 

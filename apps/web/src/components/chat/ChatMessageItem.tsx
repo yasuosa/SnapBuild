@@ -16,6 +16,7 @@ import {
   Play,
   RotateCcw,
   Square,
+  Undo2,
   User,
   Wrench,
 } from 'lucide-react';
@@ -687,6 +688,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const pauseAndSaveContinuation = useWorkspaceStore((s) => s.pauseAndSaveContinuation);
   const continueFromRun = useWorkspaceStore((s) => s.continueFromRun);
   const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
+  const openRewindModal = useWorkspaceStore((s) => s.openRewindModal);
   const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
 
   const isCurrentStreaming = isGenerating && isStreamingTarget;
@@ -917,7 +919,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     }
 
     return (
-      <div className="my-3 flex items-center gap-3 px-1">
+      <div className="group my-3 flex items-center gap-3 px-1">
         <div className="h-px flex-1 bg-[var(--border-subtle)]" />
         <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
           <History className="h-3 w-3 text-[var(--status-warning)]" />
@@ -925,6 +927,17 @@ export const ChatMessageItem = memo(function ChatMessageItem({
           <span className="font-mono tabular-nums text-[10px] text-[var(--text-muted)]">
             {formatClockTime(message.createdAt)}
           </span>
+          {!isLatestMessage && !isGenerating && Boolean(message.resultVersionId) && (
+            <button
+              type="button"
+              onClick={() => openRewindModal(message.id, 'after')}
+              title="回溯会话与代码至此节点（清除此后的对话与版本）"
+              className="ml-0.5 inline-flex items-center gap-0.5 rounded-full border border-transparent px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] opacity-80 hover:opacity-100 hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-all cursor-pointer"
+            >
+              <RotateCcw className="h-2.5 w-2.5" />
+              <span>回溯到此</span>
+            </button>
+          )}
         </div>
         <div className="h-px flex-1 bg-[var(--border-subtle)]" />
       </div>
@@ -942,7 +955,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     const hasText = message.content.trim().length > 0;
 
     return (
-      <div className="space-y-1.5">
+      <div className="group space-y-1.5">
         <div className="flex items-center justify-between gap-2 px-0.5">
           <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
             <span className="flex h-4 w-4 items-center justify-center rounded bg-[var(--bg-subtle)] text-[var(--text-primary)]">
@@ -955,9 +968,22 @@ export const ChatMessageItem = memo(function ChatMessageItem({
               </span>
             )}
           </div>
-          <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
-            {formatClockTime(message.createdAt)}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!isGenerating && (
+              <button
+                type="button"
+                onClick={() => openRewindModal(message.id, 'before')}
+                title="撤回此条提问及后续对话，回溯代码至发送前并回填输入框"
+                className="inline-flex items-center gap-1 rounded border border-transparent px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] opacity-75 group-hover:opacity-100 hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-all cursor-pointer"
+              >
+                <Undo2 className="h-3 w-3" />
+                <span>撤回</span>
+              </button>
+            )}
+            <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
+              {formatClockTime(message.createdAt)}
+            </span>
+          </div>
         </div>
 
         <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-[13.5px] leading-[1.6] text-[var(--text-primary)]">
@@ -1131,7 +1157,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   };
 
   return (
-    <div className="space-y-1.5">
+    <div className="group space-y-1.5">
       <div className="flex items-center justify-between gap-2 px-0.5">
         <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
           <span className="flex h-4 w-4 items-center justify-center rounded bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] font-mono text-[9px] font-bold">
@@ -1186,6 +1212,21 @@ export const ChatMessageItem = memo(function ChatMessageItem({
                 </span>
               )}
             </>
+          )}
+          {!isCurrentStreaming && !isGenerating && !isLatestMessage && (
+            <button
+              type="button"
+              onClick={() => openRewindModal(message.id, 'after')}
+              title={
+                resultVersion
+                  ? `回溯至此节点并同步代码至 v${resultVersion.versionNumber}（清除之后的对话与版本）`
+                  : '回溯会话与代码至此节点（清除之后的对话与版本）'
+              }
+              className="inline-flex items-center gap-1 rounded border border-transparent px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] opacity-75 group-hover:opacity-100 hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-all cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>回溯到此</span>
+            </button>
           )}
           <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-muted)]">
             {formatClockTime(message.createdAt)}

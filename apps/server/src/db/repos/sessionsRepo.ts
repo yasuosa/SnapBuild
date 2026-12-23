@@ -773,3 +773,196 @@ export function saveManualVersionAtomic(
     };
   });
 }
+
+/**
+ * 会话任意节点撤回与代码回溯：
+ * - mode='before'（用户消息默认）：撤回目标消息及其后续全部对话与衍生版本，回溯到该消息发送前代码状态，并返回原提问文本用于回填输入框。
+ * - mode='after'（助手/系统消息默认）：保留目标节点及其代码快照，移除其后全部对话、运行记录与后续版本。
+ * 事务内同步清理滚动上下文摘要，防止已撤回轮次的记忆污染后续生成；已发布的公开分享使用独立快照不受影响。
+ */
+export function rewindSessionToMessageAtomic(
+  db: DatabaseSync,
+  sessionId: string,
+  input: {
+    messageId: string;
+    mode?: 'before' | 'after';
+  },
+  ownerId?: string,
+  strictOwnerMatch?: boolean,
+): {
+  session: Session;
+  messages: Message[];
+  versions: Version[];
+  activeVersionFiles: VersionFile[];
+  restoredPrompt: string | null;
+  removedMessageCount: number;
+  removedVersionCount: number;
+  removableAttachmentPaths: string[];
+} {
+  return withTransaction(db, () => {
+    const session = getSession(db, sessionId, ownerId, strictOwnerMatch);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+
+    const orderedMessages = listMessages(db, sessionId);
+    const targetIndex = orderedMessages.findIndex((m) => m.id === input.messageId);
+    if (targetIndex < 0) {
+      throw new AppError(404, 'MESSAGE_NOT_FOUND', '目标对话节点不存在或不属于当前会话');
+    }
+
+    const targetMessage = orderedMessages[targetIndex];
+    const effectiveMode: 'before' | 'after' =
+      input.mode ?? (targetMessage.role === 'user' ? 'before' : 'after');
+    const cutoffIndex = effectiveMode === 'before' ? targetIndex : targetIndex + 1;
+
+    const removedMessages = orderedMessages.slice(cutoffIndex);
+    const removedMessageIds = new Set(removedMessages.map((m) => m.id));
+    const removedRunIds = new Set(
+      removedMessages
+        .map((m) => m.runId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const removedResultVersionIds = new Set(
+      removedMessages
+        .map((m) => m.resultVersionId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+
+    const allVersions = listVersions(db, sessionId);
+    let minRemovedVersionNumber: number | null = null;
+    for (const v of allVersions) {
+      const triggeredByRemoved = Boolean(
+        v.triggerMessageId && removedMessageIds.has(v.triggerMessageId),
+      );
+      if (removedResultVersionIds.has(v.id) || triggeredByRemoved) {
+        if (minRemovedVersionNumber === null || v.versionNumber < minRemovedVersionNumber) {
+          minRemovedVersionNumber = v.versionNumber;
+        }
+      }
+    }
+
+    const removedVersions =
+      minRemovedVersionNumber === null
+        ? []
+        : allVersions.filter((v) => v.versionNumber >= minRemovedVersionNumber);
+    const removedVersionIds = new Set(removedVersions.map((v) => v.id));
+    const remainingVersions = allVersions.filter((v) => !removedVersionIds.has(v.id));
+    // listVersions 已按 version_number DESC 排序，首项即为回溯后最新有效版本
+    const nextActiveVersion = remainingVersions[0] ?? null;
+
+    // 收集被删除消息的本地附件路径；若残留版本源码中仍引用某附件 ID，则保留磁盘文件不误删
+    const removableAttachmentPaths: string[] = [];
+    if (removedMessages.length > 0) {
+      const placeholders = removedMessages.map(() => '?').join(', ');
+      const attRows = db
+        .prepare(
+          `SELECT id, storage_path FROM message_attachments
+           WHERE session_id = ? AND message_id IN (${placeholders})`,
+        )
+        .all(sessionId, ...removedMessages.map((m) => m.id)) as Array<{
+        id: string;
+        storage_path: string | null;
+      }>;
+
+      if (attRows.length > 0) {
+        let remainingFilesBlob = '';
+        if (remainingVersions.length > 0) {
+          for (const rv of remainingVersions) {
+            for (const f of getVersionFiles(db, rv.id)) {
+              if (f.content.includes('/__snap_asset__/')) {
+                remainingFilesBlob += `\n${f.content}`;
+              }
+            }
+          }
+        }
+        for (const att of attRows) {
+          if (!att.storage_path) continue;
+          if (remainingFilesBlob.includes(att.id)) continue;
+          removableAttachmentPaths.push(att.storage_path);
+        }
+      }
+    }
+
+    // 清理被撤回消息及被删除版本关联的生成运行记录（ON DELETE CASCADE 自动清理 generation_steps）
+    if (removedRunIds.size > 0) {
+      const ids = Array.from(removedRunIds);
+      const placeholders = ids.map(() => '?').join(', ');
+      db.prepare(
+        `DELETE FROM generation_runs WHERE session_id = ? AND id IN (${placeholders})`,
+      ).run(sessionId, ...ids);
+    }
+    if (removedMessages.length > 0) {
+      const ids = removedMessages.map((m) => m.id);
+      const placeholders = ids.map(() => '?').join(', ');
+      db.prepare(
+        `DELETE FROM generation_runs WHERE session_id = ? AND message_id IN (${placeholders})`,
+      ).run(sessionId, ...ids);
+      db.prepare(
+        `DELETE FROM messages WHERE session_id = ? AND id IN (${placeholders})`,
+      ).run(sessionId, ...ids);
+    }
+    if (removedVersions.length > 0) {
+      const ids = removedVersions.map((v) => v.id);
+      const placeholders = ids.map(() => '?').join(', ');
+      db.prepare(
+        `DELETE FROM generation_runs WHERE session_id = ? AND result_version_id IN (${placeholders})`,
+      ).run(sessionId, ...ids);
+      db.prepare(
+        `DELETE FROM versions WHERE session_id = ? AND id IN (${placeholders})`,
+      ).run(sessionId, ...ids);
+    }
+
+    const now = Date.now();
+    const nextLatestVersionNumber = nextActiveVersion ? nextActiveVersion.versionNumber : 0;
+    const nextFrontendStack = nextActiveVersion
+      ? nextActiveVersion.frontendStack
+      : session.frontendStack;
+    const nextBackendStack = nextActiveVersion
+      ? nextActiveVersion.backendStack
+      : session.backendStack;
+
+    db.prepare(
+      `UPDATE sessions
+       SET active_version_id = ?,
+           latest_version_number = ?,
+           frontend_stack = ?,
+           backend_stack = ?,
+           context_summary = '',
+           context_compacted_count = 0,
+           context_summary_updated_at = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextActiveVersion?.id ?? null,
+      nextLatestVersionNumber,
+      nextFrontendStack,
+      nextBackendStack,
+      now,
+      sessionId,
+    );
+
+    const updatedSession = getSession(db, sessionId)!;
+    const remainingMessages = listMessages(db, sessionId);
+    const updatedVersions = listVersions(db, sessionId);
+    const activeVersionFiles = nextActiveVersion
+      ? getVersionFiles(db, nextActiveVersion.id)
+      : [];
+
+    const restoredPrompt =
+      effectiveMode === 'before' && targetMessage.role === 'user'
+        ? targetMessage.content
+        : null;
+
+    return {
+      session: updatedSession,
+      messages: remainingMessages,
+      versions: updatedVersions,
+      activeVersionFiles,
+      restoredPrompt,
+      removedMessageCount: removedMessages.length,
+      removedVersionCount: removedVersions.length,
+      removableAttachmentPaths,
+    };
+  });
+}
