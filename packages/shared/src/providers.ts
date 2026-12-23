@@ -71,7 +71,7 @@ export interface UpdateUserByokRequest {
 }
 
 export type ModelRole = 'thinking' | 'execution' | 'vision' | 'speech';
-export type ModelExecutionPhase = 'vision' | 'thinking' | 'execution' | 'consult';
+export type ModelExecutionPhase = 'vision' | 'thinking' | 'execution' | 'consult' | 'critic';
 
 export interface ModelRoleSlotConfig {
   /** 指向已配置的 providerId；为空或 null 表示回落到默认激活模型 */

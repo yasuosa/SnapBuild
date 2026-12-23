@@ -90,6 +90,73 @@ function findLineNumberAtOffset(content: string, offset: number): number {
   return line;
 }
 
+function findUniqueTrimmedLineMatch(
+  normalizedContent: string,
+  normalizedSearch: string,
+): { startOffset: number; endOffset: number; matchedLine: number } | null {
+  const searchLines = normalizedSearch.split('\n');
+  if (searchLines.length === 0) return null;
+  const trimmedSearch = searchLines.map((l) => l.trim());
+  // 至少包含一个非空有效行，避免全空片段误匹配
+  if (!trimmedSearch.some((l) => l.length > 0)) return null;
+
+  const contentLines = normalizedContent.split('\n');
+  if (searchLines.length > contentLines.length) return null;
+
+  const lineStartOffsets: number[] = [];
+  let acc = 0;
+  for (let i = 0; i < contentLines.length; i++) {
+    lineStartOffsets.push(acc);
+    acc += contentLines[i].length + 1;
+  }
+
+  const hits: Array<{ startOffset: number; endOffset: number; matchedLine: number }> = [];
+  for (let i = 0; i <= contentLines.length - searchLines.length; i++) {
+    let allMatch = true;
+    for (let j = 0; j < searchLines.length; j++) {
+      if (contentLines[i + j].trim() !== trimmedSearch[j]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      const startOffset = lineStartOffsets[i];
+      const lastLineIdx = i + searchLines.length - 1;
+      const endOffset = lineStartOffsets[lastLineIdx] + contentLines[lastLineIdx].length;
+      hits.push({ startOffset, endOffset, matchedLine: i + 1 });
+      if (hits.length > 1) {
+        return null;
+      }
+    }
+  }
+
+  return hits.length === 1 ? hits[0] : null;
+}
+
+export interface MultiPatchEditInput {
+  search: string;
+  replace: string;
+}
+
+export interface MultiPatchResult {
+  path: string;
+  appliedCount: number;
+  matchedLines: number[];
+  sizeBytes: number;
+  lineCount: number;
+  newContent: string;
+}
+
+export interface ReplaceLinesResult {
+  path: string;
+  startLine: number;
+  endLine: number;
+  replacedLineCount: number;
+  sizeBytes: number;
+  lineCount: number;
+  newContent: string;
+}
+
 /**
  * 内存虚拟工作区：从基准版本拷贝文件集，支持 Agent 多步读/搜/写/局部修补/删除，
  * 所有写操作均经过安全路径清洗与单文件 200KB / 40 文件上限校验，全程零宿主落盘。
@@ -306,6 +373,29 @@ export class VirtualWorkspace {
     const lines = normalizedContent.split('\n');
 
     if (matchOffsets.length === 0) {
+      // 精确匹配 0 命中时，尝试安全行级空白归一化唯一匹配（仅在全文件严格唯一命中 1 次时生效）
+      const fuzzyHit = findUniqueTrimmedLineMatch(normalizedContent, normalizedSearch);
+      if (fuzzyHit) {
+        const updatedContent =
+          normalizedContent.slice(0, fuzzyHit.startOffset) +
+          normalizedReplace +
+          normalizedContent.slice(fuzzyHit.endOffset);
+        const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
+        if (sizeBytes > MAX_FILE_BYTES) {
+          throw new Error(
+            `patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+          );
+        }
+        this.files.set(cleanPath, updatedContent);
+        return {
+          path: cleanPath,
+          matchedLine: fuzzyHit.matchedLine,
+          sizeBytes,
+          lineCount: countLines(updatedContent),
+          newContent: updatedContent,
+        };
+      }
+
       const firstAnchorLine =
         normalizedSearch
           .split('\n')
@@ -324,7 +414,7 @@ export class VirtualWorkspace {
       const hintBlock =
         hints.length > 0
           ? `\n文件 ${cleanPath} 中与首行片段相近的上下文：\n${hints.join('\n---\n')}`
-          : `\n建议先调用 read_file({ path: "${cleanPath}" }) 查看最新准确源码，或直接使用 write_file 全量更新。`;
+          : `\n建议先调用 read_file({ path: "${cleanPath}" }) 查看最新准确源码，或改用 replace_lines 按行号替换。`;
       throw new Error(
         `patch_file 失败：在 ${cleanPath} 中未找到完全匹配的 search 片段（命中 0 次）。${hintBlock}`,
       );
@@ -358,6 +448,190 @@ export class VirtualWorkspace {
     return {
       path: cleanPath,
       matchedLine,
+      sizeBytes,
+      lineCount: countLines(updatedContent),
+      newContent: updatedContent,
+    };
+  }
+
+  /**
+   * 原子多块局部替换（Fast Apply）：单次工具调用同时修改同一文件的多处独立片段，
+   * 先对变更前快照校验所有块唯一且互不重叠，任一失败则整体不落盘并返回清晰纠错明细。
+   */
+  patchFileMulti(rawPath: string, edits: MultiPatchEditInput[]): MultiPatchResult {
+    const cleanPath = sanitizeFilePath(rawPath);
+    const existing = this.files.get(cleanPath);
+    if (existing === undefined) {
+      throw new Error(
+        `文件不存在，无法 multi_patch_file：${cleanPath}。请先调用 list_files 核对路径，或使用 write_file 创建新文件。`,
+      );
+    }
+    if (!Array.isArray(edits) || edits.length === 0) {
+      throw new Error('multi_patch_file 至少需要提供 1 项 edits');
+    }
+    if (edits.length > 20) {
+      throw new Error('multi_patch_file 单次最多支持 20 处编辑，请分批提交');
+    }
+
+    const normalizedContent = existing.replace(/\r\n/g, '\n');
+    const resolved: Array<{
+      index: number;
+      startOffset: number;
+      endOffset: number;
+      matchedLine: number;
+      replace: string;
+    }> = [];
+    const errors: string[] = [];
+
+    for (let i = 0; i < edits.length; i++) {
+      const edit = edits[i];
+      const normalizedSearch = (edit?.search ?? '').replace(/\r\n/g, '\n');
+      const normalizedReplace = (edit?.replace ?? '').replace(/\r\n/g, '\n');
+      if (!normalizedSearch) {
+        errors.push(`第 ${i + 1} 项编辑缺少 search 文本`);
+        continue;
+      }
+
+      const exactOffsets: number[] = [];
+      let cursor = 0;
+      while (cursor <= normalizedContent.length) {
+        const idx = normalizedContent.indexOf(normalizedSearch, cursor);
+        if (idx === -1) break;
+        exactOffsets.push(idx);
+        cursor = idx + Math.max(1, normalizedSearch.length);
+      }
+
+      if (exactOffsets.length === 1) {
+        const startOffset = exactOffsets[0];
+        resolved.push({
+          index: i + 1,
+          startOffset,
+          endOffset: startOffset + normalizedSearch.length,
+          matchedLine: findLineNumberAtOffset(normalizedContent, startOffset),
+          replace: normalizedReplace,
+        });
+      } else if (exactOffsets.length > 1) {
+        errors.push(
+          `第 ${i + 1} 项编辑在 ${cleanPath} 中命中 ${exactOffsets.length} 次（须唯一命中 1 次），请补充前后上下文`,
+        );
+      } else {
+        const fuzzyHit = findUniqueTrimmedLineMatch(normalizedContent, normalizedSearch);
+        if (fuzzyHit) {
+          resolved.push({
+            index: i + 1,
+            startOffset: fuzzyHit.startOffset,
+            endOffset: fuzzyHit.endOffset,
+            matchedLine: fuzzyHit.matchedLine,
+            replace: normalizedReplace,
+          });
+        } else {
+          errors.push(`第 ${i + 1} 项编辑在 ${cleanPath} 中未匹配到目标片段（命中 0 次）`);
+        }
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new Error(`multi_patch_file 原子校验失败（文件未修改）：\n- ${errors.join('\n- ')}`);
+    }
+
+    // 校验各替换区间互不重叠
+    const byStart = [...resolved].sort((a, b) => a.startOffset - b.startOffset);
+    for (let i = 1; i < byStart.length; i++) {
+      const prev = byStart[i - 1];
+      const curr = byStart[i];
+      if (curr.startOffset < prev.endOffset) {
+        throw new Error(
+          `multi_patch_file 失败：第 ${prev.index} 项（第 ${prev.matchedLine} 行）与第 ${curr.index} 项（第 ${curr.matchedLine} 行）的匹配区间发生重叠，请合并为同一块编辑`,
+        );
+      }
+    }
+
+    // 从后往前应用偏移替换，保证偏移量稳定
+    let updatedContent = normalizedContent;
+    for (let i = byStart.length - 1; i >= 0; i--) {
+      const item = byStart[i];
+      updatedContent =
+        updatedContent.slice(0, item.startOffset) +
+        item.replace +
+        updatedContent.slice(item.endOffset);
+    }
+
+    const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
+    if (sizeBytes > MAX_FILE_BYTES) {
+      throw new Error(
+        `multi_patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+      );
+    }
+
+    this.files.set(cleanPath, updatedContent);
+    return {
+      path: cleanPath,
+      appliedCount: byStart.length,
+      matchedLines: byStart.map((x) => x.matchedLine),
+      sizeBytes,
+      lineCount: countLines(updatedContent),
+      newContent: updatedContent,
+    };
+  }
+
+  /**
+   * 行区间精准替换（1-indexed 闭区间 [startLine, endLine]），
+   * 专为配合 read_file 或画布视觉点选 path:line 快速局部修改而设计，免去空格/缩进脆弱匹配失败。
+   */
+  replaceLines(
+    rawPath: string,
+    startLine: number,
+    endLine: number,
+    replacement: string,
+  ): ReplaceLinesResult {
+    const cleanPath = sanitizeFilePath(rawPath);
+    const existing = this.files.get(cleanPath);
+    if (existing === undefined) {
+      throw new Error(
+        `文件不存在，无法 replace_lines：${cleanPath}。请先调用 list_files 核对路径。`,
+      );
+    }
+
+    const normalizedContent = existing.replace(/\r\n/g, '\n');
+    const lines = normalizedContent.split('\n');
+    const totalLines = lines.length;
+
+    const start = Math.floor(startLine);
+    const end = Math.floor(endLine);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < start) {
+      throw new Error(
+        `replace_lines 行号无效（start_line=${startLine}, end_line=${endLine}），需满足 1 <= start_line <= end_line <= ${totalLines}`,
+      );
+    }
+    if (start > totalLines || end > totalLines) {
+      throw new Error(
+        `replace_lines 越界：${cleanPath} 当前共 ${totalLines} 行，请求区间为 ${start}-${end}。请先 read_file 核对最新行号。`,
+      );
+    }
+
+    const normalizedReplacement = replacement.replace(/\r\n/g, '\n');
+    const replacementLines =
+      normalizedReplacement === '' ? [] : normalizedReplacement.split('\n');
+    const nextLines = [
+      ...lines.slice(0, start - 1),
+      ...replacementLines,
+      ...lines.slice(end),
+    ];
+    const updatedContent = nextLines.join('\n');
+
+    const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
+    if (sizeBytes > MAX_FILE_BYTES) {
+      throw new Error(
+        `replace_lines 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+      );
+    }
+
+    this.files.set(cleanPath, updatedContent);
+    return {
+      path: cleanPath,
+      startLine: start,
+      endLine: end,
+      replacedLineCount: end - start + 1,
       sizeBytes,
       lineCount: countLines(updatedContent),
       newContent: updatedContent,

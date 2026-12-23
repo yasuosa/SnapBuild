@@ -68,6 +68,49 @@ export function isLikelyConversationalOnlyPrompt(prompt: string): boolean {
   return CONVERSATIONAL_ONLY_PROMPT_RE.test(trimmed);
 }
 
+const FULL_REBUILD_INTENT_RE =
+  /(?:从零|重新做|全部重写|彻底重构|整体改版|换一套风格|全新制作|新建一个|做一个完整|rebuild from scratch|redesign everything)/i;
+
+/**
+ * 识别针对已有工程的局部微调意图（Fast Apply 极速通道）：
+ * - 工作区已有代码且满足以下条件之一时跳过耗时的思考简报预研，直接进入执行模型局部修补：
+ *   1. 用户携带画布视觉点选锚点（inspectAnchors）或 @ 指定文件，且不包含整站重做诉求；
+ *   2. 简短局部调整指令（<= 140 字）包含改文案/改色/改间距/修复/调整等明确微调信号且不涉及整站重做。
+ */
+export function isTargetedLocalEditPrompt(params: {
+  prompt: string;
+  hasExistingFiles: boolean;
+  inspectAnchorsCount?: number;
+  mentionedFilesCount?: number;
+  hasAttachments?: boolean;
+}): boolean {
+  if (!params.hasExistingFiles) {
+    return false;
+  }
+  const trimmed = params.prompt.trim();
+  if (!trimmed || FULL_REBUILD_INTENT_RE.test(trimmed)) {
+    return false;
+  }
+  if ((params.inspectAnchorsCount ?? 0) > 0) {
+    return true;
+  }
+  if ((params.mentionedFilesCount ?? 0) > 0 && trimmed.length <= 260) {
+    return true;
+  }
+  if (params.hasAttachments) {
+    return false;
+  }
+  if (
+    trimmed.length <= 140 &&
+    /(?:把|将|修改|改成|换成|调整|调大|调小|加一个|删掉|去掉|隐藏|显示|修复|改下|微调|颜色|字体|文案|标题|间距|圆角|对齐|按钮|change|update|fix|tweak|adjust|rename|remove|hide)/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
 export const READ_ONLY_TOOLS = new Set([
   'list_files',
@@ -840,11 +883,15 @@ export function buildThinkerBriefRequest(params: {
     '## 输出规范（严格遵守）',
     '1. 仅输出清晰简洁的结构化中文架构简报，总字数控制在 600~1800 字（绝不超过 3200 字）。',
     '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（写码将由下游执行模型接力完成）。',
-    '3. 请按以下 4 个小节精炼输出：',
+    '3. 请按以下 4 个小节精炼输出，并在末尾附带 1 块结构化 `snap-design-brief` JSON 蓝图：',
     '   - **一、核心产品目标与主流程**：界定需求范围、关键用户路径与交互亮点。',
     '   - **二、文件拆分与模块契约**：列出需新增/修改/删除的文件路径、核心组件/数据接口与职责边界。',
     '   - **三、状态管理与交互细节**：明确核心数据结构、筛选/表单/边界状态处理及接地气中文初始数据要点（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓）。',
-    '   - **四、视觉美学方向、媒体策略与编译避坑**：明确贴合品类的主/次/强调色板（消费类应用拒绝默认冷灰 1px 线框）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`）、表面阶梯层次、图片或定制多层 SVG 插画方案（严禁 Emoji 充当大图/头像，若有 `/__snap_asset__/...` 须直接使用）、全栈沙箱 `IS_OFFLINE_SANDBOX` 免 CSP 报错守卫，以及需要规避的依赖白名单或类型隐患。',
+    '   - **四、视觉美学方向、媒体策略与编译避坑**：明确贴合品类的主/次/强调色板（消费类应用拒绝默认冷灰 1px 线框）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono` + 离线分片 `Noto Sans SC`/`Noto Serif SC`）、内置 26 个 `@/components/ui/*` 原语选型、图片或定制多层 SVG 插画方案（严禁 Emoji 充当大图/头像，若有 `/__snap_asset__/...` 须直接使用）、全栈沙箱 `IS_OFFLINE_SANDBOX` 免 CSP 报错守卫，以及需要规避的依赖白名单或类型隐患。',
+    '4. 末尾附带一段紧凑的 ` ```snap-design-brief ` JSON（仅包含高层设计令牌、组件选型与最多 3 条高价值配图规划 `mediaPlan`，供下游自动并行预生成真实图片；无配图需求时 `mediaPlan` 留空数组 `[]`）：',
+    '```snap-design-brief',
+    '{"archetype":"dark_dashboard|editorial|consumer_lifestyle|playful_interactive|minimal_workspace|luxury_brand","themeMode":"dark|light","visualDirection":"一句话定调","tokens":{"--background":"#09090b","--primary":"#..."},"typography":{"display":"Space Grotesk","body":"Plus Jakarta Sans","mono":"JetBrains Mono"},"uiKitComponents":["button","card","tabs","dialog"],"componentTree":["src/data/mock.ts","src/components/Header.tsx","src/App.tsx"],"mediaPlan":[{"slot":"hero","mode":"generate","promptOrQuery":"editorial studio photography ...","aspectRatio":"16:9"}]}',
+    '```',
   ].join('\n');
 
   const sections: string[] = [];

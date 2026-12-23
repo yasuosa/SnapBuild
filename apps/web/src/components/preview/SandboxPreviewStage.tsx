@@ -389,6 +389,69 @@ export function SandboxPreviewStage() {
             timestamp: report.timestamp,
           });
         }
+
+        // 前端零成本视觉硬伤受控自愈（作为无头 Render Critic 未部署时的实时兜底，同一版本最多触发 1 次且不级联）
+        const severeVisualIssues: string[] = [];
+        if (report.isEmptyRoot) {
+          severeVisualIssues.push('页面根节点 #root 高度为 0（渲染白屏）');
+        }
+        if (report.brokenImages.length > 0) {
+          severeVisualIssues.push(
+            `存在 ${report.brokenImages.length} 张破损图片（${report.brokenImages[0].src}）`,
+          );
+        }
+        if (report.horizontalOverflowPx > 24) {
+          severeVisualIssues.push(
+            `页面存在明显横向溢出 (+${report.horizontalOverflowPx}px，视口宽 ${report.viewportWidth}px)`,
+          );
+        }
+
+        if (severeVisualIssues.length > 0) {
+          const state = useWorkspaceStore.getState();
+          const currentVer = state.versions.find((v) => v.id === state.viewingVersionId);
+          const now = Date.now();
+          const hasUnsavedDraft =
+            unsavedFileCountRef.current > 0 ||
+            Object.keys(state.draftFiles).length > 0 ||
+            state.draftDeletedPaths.length > 0;
+          const isLatestAiVersion = Boolean(
+            currentVer &&
+              state.activeVersionId &&
+              currentVer.id === state.activeVersionId &&
+              currentVer.source === 'ai',
+          );
+          const receivedAt = currentVer
+            ? state.freshAiVersionAtById[currentVer.id]
+            : undefined;
+          const isWithinFreshVersionWindow =
+            typeof receivedAt === 'number' &&
+            now - receivedAt >= 0 &&
+            now - receivedAt <= AUTO_HEAL_VERSION_FRESH_MS;
+          const parentAlreadyAutoHealed = Boolean(
+            currentVer?.parentVersionId && state.autoHealedVersionIds[currentVer.parentVersionId],
+          );
+
+          if (
+            currentVer &&
+            isLatestAiVersion &&
+            !hasUnsavedDraft &&
+            isWithinFreshVersionWindow &&
+            state.autoHealEnabled &&
+            !state.isGenerating &&
+            !state.autoHealedVersionIds[currentVer.id] &&
+            !parentAlreadyAutoHealed &&
+            !autoHealDispatchedRef.current.has(currentVer.id)
+          ) {
+            autoHealDispatchedRef.current.add(currentVer.id);
+            state.markVersionAutoHealed(currentVer.id);
+            const visualMsg = `首渲视觉巡检发现严重问题：${severeVisualIssues.join('；')}。请精准定位修复（确保根容器可见、图片路径有效或改用 /placeholder.svg、消除横向溢出）。`;
+            toast.info('检测到首渲视觉硬伤，正在自动交由 AI 修复…', severeVisualIssues[0]);
+            void state.fixPreviewError({
+              message: visualMsg,
+              autoHeal: true,
+            });
+          }
+        }
         return;
       }
 

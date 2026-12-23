@@ -1163,6 +1163,7 @@ const KNOWN_SSE_EVENTS = new Set<GenerateSSEEvent['event']>([
   'question_required',
   'question_resolved',
   'verify_result',
+  'render_critic_result',
   'step_end',
   'file_start',
   'file_delta',
@@ -1349,6 +1350,7 @@ function createSSETracker(
           evt.event === 'question_required' ||
           evt.event === 'question_resolved' ||
           evt.event === 'verify_result' ||
+          evt.event === 'render_critic_result' ||
           evt.event === 'step_end' ||
           evt.event === 'plan_ready' ||
           evt.event === 'task_list_update' ||

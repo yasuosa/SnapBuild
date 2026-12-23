@@ -191,6 +191,8 @@ const siteOpsPatchSchema = z.object({
   allowUserCustomMcp: z.boolean().optional(),
   allowUserSkillScripts: z.boolean().optional(),
   enableSandboxCjkFonts: z.boolean().optional(),
+  enableRenderCritic: z.boolean().optional(),
+  enableRenderCriticVision: z.boolean().optional(),
 });
 
 const updateAdminUserSchema = z.object({

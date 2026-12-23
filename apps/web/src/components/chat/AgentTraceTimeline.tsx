@@ -118,7 +118,13 @@ interface ParsedPhaseSwitchMeta {
 }
 
 function isModelPhase(val: unknown): val is ModelExecutionPhase {
-  return val === 'vision' || val === 'thinking' || val === 'execution' || val === 'consult';
+  return (
+    val === 'vision' ||
+    val === 'thinking' ||
+    val === 'execution' ||
+    val === 'consult' ||
+    val === 'critic'
+  );
 }
 
 function parsePhaseSwitchMeta(step: GenerationStep): ParsedPhaseSwitchMeta {
@@ -1581,7 +1587,9 @@ export function AgentTraceTimeline({
                 ? `架构思考中${liveCurrentModel ? ` · ${liveCurrentModel}` : ''}…`
                 : liveCurrentPhase === 'consult'
                   ? `卡壳会诊中${liveCurrentModel ? ` · ${liveCurrentModel}` : ''}…`
-                  : liveContinuation
+                  : liveCurrentPhase === 'critic'
+                    ? `双视口视觉自审中${liveCurrentModel ? ` · ${liveCurrentModel}` : ''}…`
+                    : liveContinuation
                     ? `第 ${liveContinuation.continuationIndex + 1} 阶段自动续跑中 · 第 ${Math.max(stepIndex, liveContinuation.nextStepIndex)}/${liveContinuation.maxTotalSteps || maxSteps} 轮`
                     : stepIndex > 0 && maxSteps > 0
                       ? `${isPlanMode ? '只读规划中' : 'Agent 执行中'} · 第 ${stepIndex}/${maxSteps} 轮`
@@ -1884,7 +1892,9 @@ export function AgentTraceTimeline({
                   ? `思考模型（${liveCurrentModel || liveRouting?.thinking?.model || '思考模型'}）正在分析项目并输出架构简报…`
                   : liveCurrentPhase === 'consult'
                     ? `思考模型（${liveCurrentModel || liveRouting?.thinking?.model || '思考模型'}）正在会诊定位根因…`
-                    : activeRunningCount > 0
+                    : liveCurrentPhase === 'critic'
+                      ? `双视口真机渲染与视觉验收模型（${liveCurrentModel || 'Render Critic'}）正在评审桌面与移动画面…`
+                      : activeRunningCount > 0
                       ? `第 ${stepIndex || 1} 轮 · 已生成 ${activeRunningCount} 个文件，模型正在继续编写下一个文件…`
                       : stepIndex > 1
                         ? `第 ${stepIndex} 轮 · 模型正在构思并生成下一组代码与操作…`
