@@ -2,6 +2,10 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.18.1
+
+- **修复 `verify_build` 对正常多行 Tailwind JSX 的 `[QUALITY:MINIFIED]` 误拦并补齐精确行号**：将单行压缩长行阻断阈值从 500 字符上调至 900 字符（且要求包含多条语句或 3 组以上相邻 JSX 闭合标签，整文件均行阈值调至 180 字符），避免正常 100+ 行页面因偶发 2 条带长 `className` 的 JSX 行被反复阻断和整文件重写；同时在命中 `[QUALITY:MINIFIED]` 时精确输出前 5 个超长行的行号与长度（如 `L42(1180字符)`），并引导 Agent 使用 `replace_lines` / `patch_file` 定点拆行而非全文重写。
+
 ## v0.18.0
 
 - **融合开源 MIT 动效与质感组件底座（`@/components/motion/*`）**：直接集成来自 **Magic UI**（`Marquee`、`BorderBeam`、`MagicCard`、`BentoGrid`、`ShimmerButton`、`BlurFade`、`Dock`、`DotPattern`、`GridPattern`、`NumberTicker`）、**Motion Primitives**（`TextEffect`、`AnimatedBackground`、`Tilt`）与 **Cult UI**（`TextureCard`）的 14 个纯 MIT 开源组件至 `packages/sandbox-ui-kit/src/components/motion/`，打包进 `ui-kit.js` 并共享 `vendor.js` 唯一 `react` / `framer-motion` 实例；同步在沙箱与导出样式中补齐 `marquee` / `shimmer-slide` / `spin-around` 关键帧动画，并在 ZIP / GitHub 导出时自动递归物化源码与依赖。
