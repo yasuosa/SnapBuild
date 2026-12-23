@@ -1737,6 +1737,7 @@ export async function executeAgentTool(
           };
         }
 
+        const shortErr = res.error ? res.error.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
         return {
           ok: true,
           toolName: call.name,
@@ -1745,7 +1746,9 @@ export async function executeAgentTool(
             ? '未配置 AI 生图服务，已返回占位图降级地址'
             : res.budgetExceeded
               ? '已达本轮生图数量上限，已返回降级建议'
-              : `生图未成功，已提供占位图降级地址`,
+              : shortErr
+                ? `生图未成功（${shortErr}），已提供占位图降级地址`
+                : '生图未成功，已提供占位图降级地址',
           llmOutput: JSON.stringify(
             {
               ok: false,
@@ -1824,6 +1827,7 @@ export async function executeAgentTool(
           };
         }
 
+        const shortErr = res.error ? res.error.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
         return {
           ok: true,
           toolName: call.name,
@@ -1832,7 +1836,9 @@ export async function executeAgentTool(
             ? '未配置图库检索服务，已返回降级建议'
             : res.budgetExceeded
               ? '已达本轮图片落盘上限，已返回降级建议'
-              : '图库未检索到可用图片，已返回占位图降级地址',
+              : shortErr
+                ? `图库检索失败（${shortErr}），已返回占位图降级地址`
+                : '图库未检索到可用图片，已返回占位图降级地址',
           llmOutput: JSON.stringify(
             {
               ok: false,

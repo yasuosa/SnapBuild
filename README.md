@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.21.0**
+- 🏷️ 当前版本：**v0.21.1**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。

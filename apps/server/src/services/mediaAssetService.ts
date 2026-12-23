@@ -14,7 +14,7 @@ import {
 
 export { MAX_MEDIA_IMAGES_PER_RUN };
 export const MAX_MEDIA_IMAGE_BYTES = 10 * 1024 * 1024;
-export const MEDIA_GENERATION_TIMEOUT_MS = 60_000;
+export const MEDIA_GENERATION_TIMEOUT_MS = 90_000;
 export const MEDIA_DOWNLOAD_TIMEOUT_MS = 25_000;
 export const MEDIA_TEST_TIMEOUT_MS = 15_000;
 
@@ -276,6 +276,52 @@ async function readResponseBufferBounded(
   return Buffer.concat(chunks, totalBytes);
 }
 
+function extractFetchFailureDetail(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return String(err);
+  }
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const rec = cause as { code?: unknown; message?: unknown };
+    const code = typeof rec.code === 'string' && rec.code.trim() ? rec.code.trim() : '';
+    const msg = typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : '';
+    if (code && msg && !msg.includes(code)) {
+      return `${code}: ${msg}`;
+    }
+    if (msg) return msg;
+    if (code) return code;
+  }
+  return err.message || '网络请求异常';
+}
+
+function shouldPreferB64JsonFormat(preset: string, model: string): boolean {
+  const m = model.trim().toLowerCase();
+  // OpenAI gpt-image-* 原生默认返回 b64_json，显式传 response_format 会被官方接口 400 拒绝
+  if (/^(?:openai\/)?gpt-image-/.test(m)) {
+    return false;
+  }
+  // 硅基流动生图接口固定返回临时 URL，不接受 OpenAI response_format 字段
+  if (preset === 'siliconflow') {
+    return false;
+  }
+  return true;
+}
+
+function isResponseFormatParamRejected(status: number, detail: string): boolean {
+  if (status !== 400 && status !== 422) {
+    return false;
+  }
+  if (/safety|content_policy|moderation|nsfw|quota|balance|billing|insufficient/i.test(detail)) {
+    return false;
+  }
+  if (!detail) {
+    return true;
+  }
+  return /response_format|unknown parameter|unrecognized|extra inputs|unexpected keyword|unsupported.*format|invalid.*parameter/i.test(
+    detail,
+  );
+}
+
 /**
  * SSRF 安全图片二进制下载器：禁用自动跳转，每跳重走 validateExternalUrl 校验（最多 3 跳），
  * 流式限制体积 <= MAX_MEDIA_IMAGE_BYTES。
@@ -301,14 +347,24 @@ async function safeDownloadImageBytes(
       strictNoLoopback: !options.allowLoopback,
     });
 
-    const response = await fetch(validated.href, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        Accept: 'image/png, image/jpeg, image/webp, image/gif, image/*;q=0.8',
-      },
-      signal: combinedSignal,
-    });
+    let response: Response;
+    try {
+      response = await fetch(validated.href, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'image/png, image/jpeg, image/webp, image/gif, image/*;q=0.8',
+        },
+        signal: combinedSignal,
+      });
+    } catch (err) {
+      const reason = extractFetchFailureDetail(err);
+      throw new AppError(
+        502,
+        'MEDIA_DOWNLOAD_FAILED',
+        `下载结果图片失败（${validated.hostname}）：${reason}`,
+      );
+    }
 
     if (
       response.status === 301 ||
@@ -320,10 +376,18 @@ async function safeDownloadImageBytes(
       const location = response.headers.get('location');
       void response.body?.cancel().catch(() => {});
       if (!location) {
-        throw new AppError(502, 'MEDIA_DOWNLOAD_FAILED', '图片下载重定向缺少 Location 头');
+        throw new AppError(
+          502,
+          'MEDIA_DOWNLOAD_FAILED',
+          `下载结果图片失败（${validated.hostname}）：重定向缺少 Location 头`,
+        );
       }
       if (hop >= MAX_REDIRECT_HOPS) {
-        throw new AppError(502, 'MEDIA_DOWNLOAD_FAILED', '图片下载重定向次数超限');
+        throw new AppError(
+          502,
+          'MEDIA_DOWNLOAD_FAILED',
+          `下载结果图片失败（${validated.hostname}）：重定向次数超限`,
+        );
       }
       currentUrl = new URL(location, validated.href).href;
       continue;
@@ -331,7 +395,11 @@ async function safeDownloadImageBytes(
 
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      throw new AppError(502, 'MEDIA_DOWNLOAD_FAILED', `图片下载失败（HTTP ${response.status}）`);
+      throw new AppError(
+        502,
+        'MEDIA_DOWNLOAD_FAILED',
+        `下载结果图片失败（${validated.hostname}，HTTP ${response.status}）`,
+      );
     }
 
     return readResponseBufferBounded(
@@ -341,7 +409,7 @@ async function safeDownloadImageBytes(
     );
   }
 
-  throw new AppError(502, 'MEDIA_DOWNLOAD_FAILED', '图片下载重定向次数超限');
+  throw new AppError(502, 'MEDIA_DOWNLOAD_FAILED', '下载结果图片失败：重定向次数超限');
 }
 
 function decodeBase64Image(rawB64: string): Buffer {
@@ -440,18 +508,38 @@ export async function generateImageAsset(
       ? AbortSignal.any([input.signal, timeoutSignal])
       : timeoutSignal;
 
-    const response = await fetch(validatedEndpoint.href, {
-      method: 'POST',
-      redirect: 'error',
-      headers,
-      body: JSON.stringify({
-        model: runtime.model,
-        prompt: styledPrompt,
-        n: 1,
-        size,
-      }),
-      signal: combinedSignal,
-    });
+    // 优先请求 b64_json 由中转网关直接内联返回图片字节，避免国内服务器二次直连海外临时图床（如 imgen.x.ai）遇阻；
+    // 若个别上游网关返回 400/422 拒绝 response_format 参数，自动剥离该字段重试一次。
+    const basePayload: Record<string, unknown> = {
+      model: runtime.model,
+      prompt: styledPrompt,
+      n: 1,
+      size,
+    };
+    const preferB64 = shouldPreferB64JsonFormat(runtime.preset, runtime.model);
+    const postGeneration = async (withB64Format: boolean): Promise<Response> => {
+      const payload = withB64Format
+        ? { ...basePayload, response_format: 'b64_json' }
+        : basePayload;
+      try {
+        return await fetch(validatedEndpoint.href, {
+          method: 'POST',
+          redirect: 'error',
+          headers,
+          body: JSON.stringify(payload),
+          signal: combinedSignal,
+        });
+      } catch (err) {
+        const reason = extractFetchFailureDetail(err);
+        throw new AppError(
+          502,
+          'MEDIA_GENERATION_NETWORK_ERROR',
+          `请求生图接口失败（${validatedEndpoint.hostname}）：${reason}`,
+        );
+      }
+    };
+
+    let response = await postGeneration(preferB64);
 
     if (!response.ok) {
       const errBuf = await readResponseBufferBounded(
@@ -460,13 +548,35 @@ export async function generateImageAsset(
         '上游错误响应过大',
       ).catch(() => Buffer.alloc(0));
       const detail = sanitizeMediaErrorDetail(errBuf.toString('utf8'), [runtime.apiKey]);
-      return {
-        ok: false,
-        configured: true,
-        fallbackUrl,
-        error: `生图上游请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
-        hint: `生图接口暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
-      };
+
+      if (preferB64 && isResponseFormatParamRejected(response.status, detail)) {
+        response = await postGeneration(false);
+        if (!response.ok) {
+          const retryErrBuf = await readResponseBufferBounded(
+            response,
+            MAX_ERROR_BODY_BYTES,
+            '上游错误响应过大',
+          ).catch(() => Buffer.alloc(0));
+          const retryDetail = sanitizeMediaErrorDetail(retryErrBuf.toString('utf8'), [
+            runtime.apiKey,
+          ]);
+          return {
+            ok: false,
+            configured: true,
+            fallbackUrl,
+            error: `生图上游请求失败（HTTP ${response.status}）${retryDetail ? `：${retryDetail}` : ''}`,
+            hint: `生图接口暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          configured: true,
+          fallbackUrl,
+          error: `生图上游请求失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`,
+          hint: `生图接口暂不可用，请平滑降级使用 "${fallbackUrl}" 或定制多层 SVG 插画组件。`,
+        };
+      }
     }
 
     const bodyBuf = await readResponseBufferBounded(
@@ -527,10 +637,9 @@ export async function generateImageAsset(
       alt: rawPrompt.slice(0, 120),
     };
   } catch (err) {
-    const msg = sanitizeMediaErrorDetail(
-      err instanceof Error ? err.message : String(err),
-      [runtime.apiKey],
-    );
+    const rawDetail =
+      err instanceof AppError ? err.message : extractFetchFailureDetail(err);
+    const msg = sanitizeMediaErrorDetail(rawDetail, [runtime.apiKey]);
     return {
       ok: false,
       configured: true,

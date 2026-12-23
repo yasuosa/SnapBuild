@@ -26,11 +26,14 @@ const {
   searchStockImages,
   testMediaServiceConnection,
 } = await import('../src/services/mediaAssetService.ts');
+const { executeAgentTool } = await import('../src/agent/tools.ts');
+const { VirtualWorkspace } = await import('../src/agent/virtualWorkspace.ts');
 
 let db: DatabaseSync;
 let sessionId: string;
 let mockServer: http.Server;
 let mockBaseUrl = '';
+const capturedImageRequests: Array<{ model?: string; response_format?: string; prompt?: string }> = [];
 
 before(async () => {
   db = initDatabase(path.join(tempDataDir, 'snapbuild.db'));
@@ -58,8 +61,31 @@ before(async () => {
         body += chunk;
       });
       req.on('end', () => {
-        const parsed = JSON.parse(body || '{}') as { prompt?: string };
+        const parsed = JSON.parse(body || '{}') as {
+          prompt?: string;
+          model?: string;
+          response_format?: string;
+        };
+        capturedImageRequests.push({
+          model: parsed.model,
+          response_format: parsed.response_format,
+          prompt: parsed.prompt,
+        });
         const prompt = parsed.prompt ?? '';
+        if (prompt.includes('REJECT_RESPONSE_FORMAT') && parsed.response_format) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: "Unknown parameter: 'response_format'." },
+            }),
+          );
+          return;
+        }
+        if (prompt.includes('RETURN_BROKEN_URL')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ url: `${mockBaseUrl}/assets/broken.png` }] }));
+          return;
+        }
         if (prompt.includes('RETURN_URL')) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ data: [{ url: `${mockBaseUrl}/assets/good.png` }] }));
@@ -77,6 +103,12 @@ before(async () => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ data: [{ b64_json: VALID_PNG_BYTES.toString('base64') }] }));
       });
+      return;
+    }
+
+    if (pathname === '/assets/broken.png' && req.method === 'GET') {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('bad gateway');
       return;
     }
 
@@ -317,4 +349,80 @@ test('searchStockImages persists Unsplash & Pexels photos and testMediaServiceCo
     { pexelsBaseUrl: `${mockBaseUrl}/pexels`, allowLoopback: true },
   );
   assert.equal(testStock.ok, true, testStock.message);
+});
+
+test('generateImageAsset prefers b64_json, auto-retries on 400 parameter rejection, skips for gpt-image-1, and records failure summary in agent tool', async () => {
+  // 1) 自定义中转模型默认发送 response_format: 'b64_json'
+  capturedImageRequests.length = 0;
+  imageConfigService.updateConfig(db, {
+    enabled: true,
+    preset: 'custom',
+    baseUrl: `${mockBaseUrl}/v1`,
+    model: 'grok-imagine-image-2.0',
+    apiKey: 'sk-secret-image-key-123456',
+  });
+  const okRes = await generateImageAsset(db, {
+    sessionId,
+    ownerId: 'test-owner',
+    prompt: 'Festival stage lights dusk photo',
+    aspectRatio: '4:3',
+  });
+  assert.equal(okRes.ok, true, okRes.error);
+  assert.equal(capturedImageRequests.length, 1);
+  assert.equal(capturedImageRequests[0]?.response_format, 'b64_json');
+
+  // 2) 若上游返回 HTTP 400 拒绝 response_format，自动去掉该参数重试一次并成功
+  capturedImageRequests.length = 0;
+  const retryRes = await generateImageAsset(db, {
+    sessionId,
+    ownerId: 'test-owner',
+    prompt: 'REJECT_RESPONSE_FORMAT fallback check',
+    aspectRatio: '1:1',
+  });
+  assert.equal(retryRes.ok, true, retryRes.error);
+  assert.equal(capturedImageRequests.length, 2);
+  assert.equal(capturedImageRequests[0]?.response_format, 'b64_json');
+  assert.equal(capturedImageRequests[1]?.response_format, undefined);
+
+  // 3) gpt-image-1 直接跳过 response_format（单次请求即成功）
+  capturedImageRequests.length = 0;
+  imageConfigService.updateConfig(db, {
+    preset: 'openai',
+    baseUrl: `${mockBaseUrl}/v1`,
+    model: 'gpt-image-1',
+  });
+  const gptImgRes = await generateImageAsset(db, {
+    sessionId,
+    ownerId: 'test-owner',
+    prompt: 'Minimal ceramic mug on warm oak desk',
+  });
+  assert.equal(gptImgRes.ok, true, gptImgRes.error);
+  assert.equal(capturedImageRequests.length, 1);
+  assert.equal(capturedImageRequests[0]?.response_format, undefined);
+
+  // 4) 第二步下载图片失败时，Agent 工具 summary 明确记录失败阶段与主机名，不再丢失根因
+  const workspace = new VirtualWorkspace();
+  const toolRes = await executeAgentTool(
+    {
+      id: 'call-broken-img',
+      name: 'generate_image',
+      arguments: {
+        prompt: 'RETURN_BROKEN_URL stage download error check',
+        aspect_ratio: '16:9',
+      },
+    },
+    {
+      db,
+      workspace,
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      sessionId,
+      ownerId: 'test-owner',
+      mediaBudget: new MediaRunBudget(MAX_MEDIA_IMAGES_PER_RUN),
+    },
+  );
+  assert.equal(toolRes.ok, true);
+  assert.match(toolRes.summary, /下载结果图片失败/);
+  assert.match(toolRes.summary, /127\.0\.0\.1/);
+  assert.match(toolRes.summary, /502/);
 });
