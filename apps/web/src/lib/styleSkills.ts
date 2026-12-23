@@ -90,6 +90,18 @@ const CURATED_STYLE_META: Record<string, StyleVisualMeta> = {
     moodLabel: '暖调品牌',
     shortName: '暖感生活',
   },
+  'ui-style-neo-brutalist': {
+    swatches: ['#FFFDF7', '#FFE500', '#111111'],
+    modeTag: 'light',
+    moodLabel: '硬边撞色',
+    shortName: '新粗野风',
+  },
+  'ui-style-pixel-ascii-lab': {
+    swatches: ['#0C0D10', '#14161B', '#A3E635'],
+    modeTag: 'adaptive',
+    moodLabel: '像素工坊',
+    shortName: '像素ASCII',
+  },
 };
 
 const FALLBACK_META: StyleVisualMeta = {

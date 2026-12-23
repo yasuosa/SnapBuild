@@ -19,6 +19,10 @@ import useEmblaCarousel from 'embla-carousel-react';
 import * as Sonner from 'sonner';
 import * as Cmdk from 'cmdk';
 import * as Vaul from 'vaul';
+import * as NumberFlowReact from '@number-flow/react';
+import * as AutoAnimateCore from '@formkit/auto-animate';
+import * as AutoAnimateReact from '@formkit/auto-animate/react';
+import * as AutoAnimateVue from '@formkit/auto-animate/vue';
 
 declare global {
   interface Window {
@@ -47,4 +51,9 @@ window.__SNAP_VENDOR__ = {
   sonner: Sonner,
   cmdk: Cmdk,
   vaul: Vaul,
+  // 标注 __esModule: true 确保 esbuild CJS 互操作同时正确解析 default 导入（如 import NumberFlow from '@number-flow/react'）与命名导出
+  '@number-flow/react': Object.assign({ __esModule: true }, NumberFlowReact),
+  '@formkit/auto-animate': Object.assign({ __esModule: true }, AutoAnimateCore),
+  '@formkit/auto-animate/react': Object.assign({ __esModule: true }, AutoAnimateReact),
+  '@formkit/auto-animate/vue': Object.assign({ __esModule: true }, AutoAnimateVue),
 };

@@ -1,4 +1,5 @@
 import {
+  SANDBOX_MOTION_COMPONENTS,
   SANDBOX_UI_KIT_COMPONENTS,
   getBackendStackOption,
   getDefaultEntryFile,
@@ -164,10 +165,11 @@ function buildAttachmentPromptSections(
 }
 
 const REACT_WHITELIST_LABEL =
-  '`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`class-variance-authority`、`framer-motion`、`date-fns`、`zod`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`';
+  '`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`class-variance-authority`、`framer-motion`、`date-fns`、`zod`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@number-flow/react`、`@formkit/auto-animate/react`';
 const SECONDARY_LIBS_LABEL =
   '`echarts`（高阶商业图表与热力/雷达/K线图）、`d3`（力导图、树图与自定义 SVG 数据可视化）、`three`（3D WebGL 场景与产品展台）、`leaflet`（交互式地理地图，自动注入配套样式）';
 const BUILTIN_UI_KIT_LIST = SANDBOX_UI_KIT_COMPONENTS.map((name) => `\`${name}\``).join('、');
+const BUILTIN_MOTION_KIT_LIST = SANDBOX_MOTION_COMPONENTS.map((name) => `\`${name}\``).join('、');
 
 function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string): string {
   switch (frontendStack) {
@@ -176,6 +178,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
         `- 前端栈：React 19 + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件（\`export default function App()\`）。`,
         `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载的扩展可视化库：${SECONDARY_LIBS_LABEL}（仅在业务确实需要时导入，零额外首屏开销）。禁止引入上述清单之外的第三方 npm 包或外部 CSS 文件。`,
         `- **零配置内置 UI Kit（优先直接复用）**：沙箱与导出脚手架已内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）可访问性组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）以及 \`@/lib/utils\`（提供 \`cn\` 类名合并工具）。构建弹窗、抽屉、下拉菜单、选择器、命令面板、标签页、滑块、提示框、表格、Toast 等交互控件时，**优先直接导入复用**（如 \`import { Button } from '@/components/ui/button'\`、\`import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'\`、\`import { Toaster, toast } from '@/components/ui/sonner'\`、\`import { cn } from '@/lib/utils'\`），不要手写简陋易碎的 \`<div role="dialog">\` 或粗糙原生浮层；如需深度定制，可创建同名 \`src/components/ui/<name>.tsx\` 覆盖内置实现。`,
+        `- **内置开源 MIT 动效与质感组件 \`@/components/motion/*\`（克制点缀）**：沙箱同步融合了 Magic UI / Motion Primitives / Cult UI 的 14 个 MIT 动效组件（${BUILTIN_MOTION_KIT_LIST}），以及 \`@number-flow/react\`（数字平滑滚动）和 \`@formkit/auto-animate/react\`（\`useAutoAnimate\` 列表自动过渡）。做官网、落地页、定价页或交互看板时可直接按需导入（如 \`import { Marquee } from '@/components/motion/marquee'\`、\`import { MagicCard } from '@/components/motion/magic-card'\`、\`import { BorderBeam } from '@/components/motion/border-beam'\`、\`import { BentoGrid, BentoCard } from '@/components/motion/bento-grid'\`、\`import { TextEffect } from '@/components/motion/text-effect'\`、\`import { AnimatedBackground } from '@/components/motion/animated-background'\`）；**每页精选 2~3 处视觉焦点即可**，严禁堆砌过载动画干扰阅读。`,
         '- 合理拆分多文件（如数据模块、子组件），业务模块使用相对路径或 `@/` 导入（如 `./data/mockData`、`./components/StatCard`、`@/components/ui/card`），所有样式使用 Tailwind CSS 实用类编写。',
         '- 若使用 `recharts` 绘制图表，务必为 `ResponsiveContainer` 外层提供明确高度（如 `h-64 w-full`）。',
       ].join('\n');
@@ -185,7 +188,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
         `- 前端栈：React 19 + JavaScript (JSX) + Tailwind CSS，入口文件必须为 \`${entryFile}\`，并默认导出 \`App\` 组件。`,
         '- 不要在 `.jsx`/`.js` 文件中书写 TypeScript 类型标注。',
         `- 离线沙箱白名单依赖仅限：${REACT_WHITELIST_LABEL}；另支持按需懒加载扩展库：${SECONDARY_LIBS_LABEL}。禁止引入外部未打包依赖或 CSS import。`,
-        `- **零配置内置 UI Kit（优先直接复用）**：已内置 26 个标准 shadcn/ui（Radix UI + Tailwind v4）组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）与 \`@/lib/utils\`（\`cn\`），弹窗、抽屉、菜单、命令面板、表单控件等请直接按需导入复用，无需手写粗糙 \`<div role="dialog">\`。`,
+        `- **零配置内置 UI Kit 与动效组件（优先直接复用）**：已内置 26 个标准 shadcn/ui 组件 \`@/components/ui/*\`（${BUILTIN_UI_KIT_LIST}）、14 个 MIT 动效组件 \`@/components/motion/*\`（${BUILTIN_MOTION_KIT_LIST}）与 \`@/lib/utils\`（\`cn\`），按需导入复用并克制使用动效（每页 2~3 处焦点）。`,
         '- 合理拆分数据与组件文件，使用 Tailwind CSS 打造精致响应式界面。',
       ].join('\n');
 
@@ -193,7 +196,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
       return [
         `- 前端栈：Vue 3 Composition API + TypeScript + Tailwind CSS，入口文件必须为 \`${entryFile}\`。`,
         '- 离线沙箱内置带模板编译器的浏览器版 `vue` 运行时：入口文件必须从 `vue` 导入 `defineComponent`、`ref`、`computed` 等 API，通过 `export default defineComponent({ name: "App", setup() { ... }, template: \`...\` })` 编写组件，不要使用 `.vue` 单文件 SFC 语法。',
-        '- 图标可直接使用简洁内联 `<svg>`，不要导入 `lucide-react` 等 React 图标库。',
+        '- 图标可直接使用简洁内联 `<svg>`，不要导入 `lucide-react` 等 React 图标库；列表平滑过渡可直接使用内置的 `@formkit/auto-animate/vue`（`vAutoAnimate` / `useAutoAnimate`）。',
         '- 所有样式使用 Tailwind CSS 实用类，确保交互完整可用。',
       ].join('\n');
 
@@ -264,7 +267,7 @@ function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): stri
 
   if (mode !== 'fast') {
     lines.push(
-      '5. **工具调用效率**：沙箱已内置或支持按需加载的常规技术栈与 UI Kit（`react`、`vue`、`recharts`、`echarts`、`d3`、`three`、`leaflet`、`lucide-react`、`framer-motion`、`date-fns`、`zod`、`class-variance-authority`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@/components/ui/*`、`@/lib/utils`、Tailwind CSS）直接编写即可，**不要**浪费步数去调用 Context7 等外部文档检索 MCP 工具查询基础 API。',
+      '5. **工具调用效率**：沙箱已内置或支持按需加载的常规技术栈与 UI/动效底座（`react`、`vue`、`recharts`、`echarts`、`d3`、`three`、`leaflet`、`lucide-react`、`framer-motion`、`@number-flow/react`、`@formkit/auto-animate/react`、`date-fns`、`zod`、`class-variance-authority`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`、`@/components/ui/*`、`@/components/motion/*`、`@/lib/utils`、Tailwind CSS）直接编写即可，**不要**浪费步数去调用 Context7 等外部文档检索 MCP 工具查询基础 API。',
     );
   }
 

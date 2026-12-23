@@ -3,10 +3,10 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.12.1**
+- 🏷️ 当前版本：**v0.18.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
-SnapBuild 对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过多步工具调用生成多文件工程，在浏览器内的离线隔离沙箱中实时渲染；之后可以继续对话修改、点选页面元素修改、查看代码与 Diff、随时回退历史版本，并把作品发布为公开链接或投稿到作品广场。
+SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
 
 ![SnapBuild 首页](./docs/screenshots/home-landing.png)
 
@@ -31,18 +31,19 @@ SnapBuild 对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范�
 - **任务清单与上下文引用**：复杂构建会在输入框上方显示可折叠的任务清单条并实时更新进度；输入 `@` 可精确引用项目文件。
 - **多轮迭代**：生成后可继续用自然语言提出修改（例如「换成浅色风格」），每轮修改都会生成新的版本快照。
 - **长对话压缩**：对话超过 10 轮或上下文占比超过 75% 时自动滚动摘要压缩，也支持手动一键压缩；输入框会显示当前上下文占用。
+- **视觉风格选择器**：输入框左下角内置 `VisualStylePicker`，支持一键切换精选 `ui-style-*` 视觉风格包（含编辑报刊、暗色工作室、暖感生活、新粗野风、像素 ASCII 工坊等）或交由 AI 自动匹配。
 - **精选场景模板**：首页提供数据看板、协作看板、定价落地页、全栈应用、番茄钟、作品集等模板，一键选择技术栈并启动生成。
 
 ![工作台：对话 + 实时预览](./docs/screenshots/workbench-chat-preview.png)
 
-### 2. 实时预览沙箱
+### 2. 实时预览沙箱、设计直调与双层运行态
 
-- **浏览器内离线编译**：基于 `esbuild-wasm` 在浏览器中编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中；`esbuild.wasm`、依赖包与 `@tailwindcss/browser` 全部由本站托管，无需本地开发环境。
-- **多语言技术栈**：前端支持 React TS / React JS / Vue 3 TS / HTML，后端支持纯前端 / Node TS（Hono）/ Python（FastAPI）/ Go（Gin）。
-- **多端视口切换**：桌面（100%）、平板（768px）、手机（390×844）三种预览视口，支持全屏预览与重启沙箱重新编译。
-- **视觉点选修改（`Alt+I`）**：在预览中点选页面元素，即可把该元素作为修改目标挂到输入框，用一句话定向修改。
-- **Console 与首渲自愈**：预览底部提供可折叠的 Console 抽屉；开启「首渲自愈」后，新版本首渲 3 秒内若发生运行时崩溃，会自动触发一次 AI 修复。
-- **导出 ZIP**：导出当前版本的项目压缩包，自动补齐可运行的 Vite 脚手架（含 `@/` 别名与 Vue 运行时模板编译器）。
+- **L1 浏览器离线沙箱与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中。内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效与质感组件**（融合 Magic UI、Motion Primitives、Cult UI，经 `@/components/motion/*` 零配置导入），以及 `framer-motion`、`@number-flow/react`、`@formkit/auto-animate`、`recharts`、`@tanstack/react-table`、`sonner`、`cmdk`、`vaul` 等生态包；同时支持 `echarts`、`d3`、`three`、`leaflet` 按需懒加载（零首屏体积膨胀）。
+- **离线精选字体底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC），后台支持热开关。
+- **Figma 级设计直调与 Theme Studio**：预览顶栏支持切换「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
+- **L2 全栈后端实时运行态**：针对 Node TS（Hono）/ Python（FastAPI）/ Go（Gin）全栈项目，支持一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），通过 128 位临时能力令牌安全反代接入预览沙箱，并提供实时终端日志与 HTTP API 请求追踪抽屉。
+- **视觉健康巡检与首渲自愈**：沙箱内置 `visual_health` 巡检与底部 Console 抽屉，自动捕获白屏、破图、横向溢出与运行时异常并支持受控自愈。
+- **一键发布、GitHub 推送与 Docker 部署包**：支持导出完整 ZIP（自动递归物化工程引用到的内置 UI/动效组件源码，并补齐 Vite 脚手架、`.dockerignore`、多阶段 `Dockerfile` 与全栈 `docker-compose.yml`）；支持在「发布」弹窗中通过 GitHub Git Data API 一键建仓原子推送代码（Token 仅单次内存使用，绝不落库）。
 
 ![Vue 3 应用实时预览](./docs/screenshots/workbench-vue-app.png)
 
@@ -74,12 +75,14 @@ SnapBuild 对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范�
 - **语音输入**：输入框提供点击起停的语音输入按钮。后台配置了语音识别服务时，通过服务端代理调用 OpenAI 兼容的转写接口（如硅基流动 SenseVoice、OpenAI Whisper、Groq 等）；未配置时自动降级为浏览器原生语音识别。识别结果插入到光标处，可修改后再发送。
 - **独立语音服务配置**：语音识别（ASR / STT）在后台拥有独立的加密配置区，不与对话模型混在一起，并支持真实端点测活。
 - **图片 / 文件 / 文件夹上传**：支持 `Ctrl+V` 粘贴截图、拖拽文件或整个文件夹（自动忽略 `node_modules/`、`.git/`、`dist/` 等目录），以及按钮批量选择；图片会经过格式校验，并通过签名素材路径在预览、分享与导出中正常显示。
+- **AI 视觉媒体素材引擎**：后台可独立配置 AI 生图（OpenAI Images 兼容接口）与真实图库检索（Unsplash / Pexels）；Agent 可调用 `generate_image` 与 `search_stock_image` 工具自动获取、校验并持久化真实图片为 `/__snap_asset__/...`，未配置时平滑回退离线占位图 `/placeholder.svg`，杜绝外链破图与裸 Emoji 充当大图。
 - **视觉组合桥接**：可为不支持看图的纯文本模型组合一个「视觉 / 多模态理解模型」。上传图片时先由视觉模型解析布局、配色与组件，再把解析结果交给下游模型构建。
 
-### 6. Agent 工具调用、编译自愈与断点续做
+### 6. Agent 工具调用、视觉自审（Render Critic）与 Fast Apply
 
-- **多步工具调用**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改、删除文件、构建校验、加载 Skill、读取附件等内置工具；不支持函数调用的模型会自动降级为快速流式模式。
-- **编译预检与自愈**：服务端使用原生 `esbuild` 对生成结果做毫秒级预检，发现错误时自动修复。
+- **多步工具调用与 Fast Apply**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改（`patch_file`、`multi_patch_file`、`replace_lines`）、删除文件、构建校验、加载 Skill、生图/搜图与读取附件等内置工具；针对小范围局部微调自动启用 Fast Apply 跳过重规划提速。
+- **结构化设计蓝图预检**：构建模式先由思考模型产出结构化设计蓝图（视觉原型、色彩排版令牌、区块叙事与配图计划），并并行预拉取真实图片素材后再交付执行模型写码。
+- **编译预检与服务端双视口视觉自审（Render Critic）**：服务端使用原生 `esbuild` 做毫秒级语法与 5 项静态视觉质量门禁预检；通过后可在无头 Chrome 中进行桌面（1440×900）与移动（390×844）双视口真实渲染 + `axe-core` WCAG AA 对比度审计（可选叠加多模态视觉模型打分），发现硬伤自动触发最多 1 轮静默修补，无浏览器环境自动优雅降级。
 - **实时轨迹**：对话中展示 Agent 的思考过程、工具调用步骤、校验结果、耗时与 Token 用量，并可展开查看。
 - **人工审批**：Skill 脚本与 MCP 工具的执行可按策略弹出内联审批卡片，由用户确认后执行。
 - **断线续传与后台续跑**：生成过程通过 SSE 推送；网络波动或刷新页面后会自动从断点续传进度。
@@ -87,8 +90,8 @@ SnapBuild 对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范�
 
 ### 7. Skill 技能包、MCP 与插件市场
 
-- **Skill 技能包**：内置设计规范、React / Vue 模板、无障碍与响应式打磨、数据看板、全栈接口契约等技能包；站点还可以导入更多全局风格技能包，例如按主题整理的 UI 风格包，Agent 会按需读取其中的设计规范。支持上传 `.zip` 技能包、在线编辑脚本与参考文件，单次最多挂载 3 个 Skill。
-- **MCP 连接器**：基于官方 MCP SDK 支持 Streamable HTTP、SSE 与受控 STDIO 连接，内置命名空间隔离、SSRF 防护与审批策略。登录用户也可以添加个人的远程 MCP。
+- **Skill 技能包**：内置通用视觉工艺、整站叙事分行业蓝图（`landing-narrative-blueprints`）、导航栏与页脚局部精修工艺（`section-craft-patterns`）、无障碍与响应式打磨、数据看板、全栈接口契约、Vue 3 组合式规范，以及新粗野风、像素 ASCII 工坊等 `ui-style-*` 视觉风格包；支持上传 `.zip` 技能包与按需读取 `references/` 分册，单次最多挂载 3 个 Skill。
+- **MCP 连接器**：基于官方 MCP SDK 支持 Streamable HTTP、SSE 与受控 STDIO 连接，市场内置 Context7 文档检索与 Magic UI 官方组件库（`@magicuidesign/mcp`）等预设配方，内置命名空间隔离、SSRF 防护与审批策略。登录用户也可以添加个人的远程 MCP。
 - **插件与能力市场**：统一浏览 AI 模型、MCP 连接器、Skill 技能、工具插件与场景模板，支持内置市场与远程 JSON Registry；第三方代码插件需显式确认并校验 SHA-256，运行在受限子进程中。
 
 | Skill 挂载选择 | 插件与能力市场 |
@@ -155,8 +158,8 @@ SnapBuild 对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范�
 | 层次 | 技术 |
 | --- | --- |
 | 前端 | React 19、TypeScript、Vite 6、Tailwind CSS 4、Zustand、lucide-react |
-| 预览沙箱 | esbuild-wasm、@tailwindcss/browser、React / Vue 3、Recharts、framer-motion 等离线依赖 |
-| 后端 | Node.js 24+、Hono、Node 内置 `node:sqlite`、Zod、原生 esbuild 预检 |
+| 预览沙箱 | esbuild-wasm、@tailwindcss/browser、React 19 / Vue 3、26 个内置 shadcn/ui、14 个 MIT 动效组件（Magic UI / Motion Primitives / Cult UI）、framer-motion、@number-flow/react、@formkit/auto-animate、Recharts、懒加载 ECharts / D3 / Three.js / Leaflet、离线拉丁 + 分片中文字体 |
+| 后端 | Node.js 24+、Hono、Node 内置 `node:sqlite`、Zod、原生 esbuild 预检、无头 Chrome + `axe-core` Render Critic、L2 全栈运行时管理器（Docker / 本机回环进程）、GitHub Git Data API 导出 |
 | Agent 与扩展 | 多协议 LLM 接入（OpenAI 兼容 / Anthropic / Gemini）、MCP SDK、Skill 技能包、插件 Worker |
 | 账号与通知 | scrypt 密码哈希、邮箱验证码（nodemailer SMTP）、GitHub / Google OAuth 2.0 |
 | 部署 | Docker / Docker Compose、Caddy / Nginx 反向代理 |
@@ -170,8 +173,11 @@ SnapBuild/
 │   ├── server/            # 后端服务（Hono）：Agent 编排、模型接入、会话与版本、分享、账号、管理接口
 │   └── sandbox-runtime/   # 预览沙箱底座：esbuild-wasm 与离线依赖打包
 ├── packages/
-│   └── shared/            # 前后端共享类型与 Vue SFC 解析等公共逻辑
-├── skills/                # 内置 Skill 技能包
+│   ├── shared/            # 前后端共享类型、白名单清单与 Vue SFC 解析等公共逻辑
+│   └── sandbox-ui-kit/    # 内置 26 个 shadcn/ui 与 14 个开源 MIT 动效组件源码（共享单 React 实例与导出自动物化）
+├── evals/
+│   └── ui-benchmark/      # 12 组跨领域无头 Chrome 视觉与可访问性自动基准测试套件
+├── skills/                # 内置 Skill 技能包（含整站蓝图、局部精修与风格包）
 ├── plugins/               # 插件市场数据与模型提供方插件示例
 ├── deploy/                # Caddy / Nginx 反向代理示例配置
 ├── scripts/               # 启动与沙箱构建脚本

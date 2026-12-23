@@ -31,6 +31,8 @@ const OPTIONAL_PACKAGE_VERSIONS: Record<string, string> = {
   sonner: '^2.0.8',
   cmdk: '^1.1.1',
   vaul: '^1.1.2',
+  '@number-flow/react': '^0.6.2',
+  '@formkit/auto-animate': '^0.11.0',
   '@radix-ui/react-accordion': '^1.3.6',
   '@radix-ui/react-avatar': '^1.3.5',
   '@radix-ui/react-checkbox': '^1.4.6',
@@ -121,6 +123,31 @@ const DEFAULT_REACT_INDEX_CSS = `@import "tailwindcss";
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+  --animate-marquee: marquee var(--duration, 40s) infinite linear;
+  --animate-marquee-vertical: marquee-vertical var(--duration, 40s) linear infinite;
+  --animate-shimmer-slide: shimmer-slide var(--speed, 3s) ease-in-out infinite alternate;
+  --animate-spin-around: spin-around calc(var(--speed, 3s) * 2) infinite linear;
+}
+
+@keyframes marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(-100% - var(--gap, 1rem))); }
+}
+
+@keyframes marquee-vertical {
+  from { transform: translateY(0); }
+  to { transform: translateY(calc(-100% - var(--gap, 1rem))); }
+}
+
+@keyframes shimmer-slide {
+  to { transform: translate(calc(100cqw - 100%), 0); }
+}
+
+@keyframes spin-around {
+  0% { transform: translateZ(0) rotate(0); }
+  15%, 35% { transform: translateZ(0) rotate(90deg); }
+  65%, 85% { transform: translateZ(0) rotate(270deg); }
+  100% { transform: translateZ(0) rotate(360deg); }
 }
 
 @layer base {
@@ -132,7 +159,7 @@ const DEFAULT_REACT_INDEX_CSS = `@import "tailwindcss";
 `;
 
 const ALIAS_IMPORT_RE =
-  /(?:import\s+[\s\S]*?\s+from\s+|import\s+|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)['"](@\/(?:components\/ui\/[a-z0-9-]+|lib\/utils)(?:\.(?:tsx|ts|jsx|js))?)['"]/gi;
+  /(?:import\s+[\s\S]*?\s+from\s+|import\s+|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)['"](@\/(?:components\/(?:ui|motion)\/[a-z0-9-]+|lib\/utils)(?:\.(?:tsx|ts|jsx|js))?)['"]/gi;
 
 let cachedUiKitSrcRoot: string | null | undefined;
 
@@ -175,6 +202,16 @@ function readUiKitSourceFile(uiKitRoot: string, key: string): { relPath: string;
     if (!fs.existsSync(srcPath)) return null;
     return {
       relPath: `src/components/ui/${slug}.tsx`,
+      content: fs.readFileSync(srcPath, 'utf8'),
+    };
+  }
+  if (key.startsWith('components/motion/')) {
+    const slug = key.slice('components/motion/'.length);
+    if (!/^[a-z0-9-]+$/.test(slug)) return null;
+    const srcPath = path.join(uiKitRoot, 'components', 'motion', `${slug}.tsx`);
+    if (!fs.existsSync(srcPath)) return null;
+    return {
+      relPath: `src/components/motion/${slug}.tsx`,
       content: fs.readFileSync(srcPath, 'utf8'),
     };
   }
