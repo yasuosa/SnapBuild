@@ -221,6 +221,13 @@ function validateAndNormalizePatchSlot(
     if (!plugin) {
       throw new AppError(400, 'PROVIDER_NOT_FOUND', `未找到 AI 模型插件：${providerId}`);
     }
+    if (!providerRegistry.isProviderEnabled(providerId)) {
+      throw new AppError(
+        400,
+        'PROVIDER_DISABLED',
+        `模型渠道「${plugin.meta.name}」已停用，请先启用后再指派`,
+      );
+    }
     if (role === 'speech' && !isOpenAiCompatiblePlugin(plugin)) {
       throw new AppError(
         400,
@@ -402,7 +409,7 @@ class ModelRoutingService {
         const plugin = providerRegistry.getPlugin(slot.providerId);
         if (plugin) {
           const candidateRuntime = providerRegistry.getResolvedRuntimeConfig(slot.providerId);
-          if (candidateRuntime.isConfigured) {
+          if (candidateRuntime.enabled && candidateRuntime.isConfigured) {
             providerId = slot.providerId;
             runtime = candidateRuntime;
           } else {
@@ -441,7 +448,11 @@ class ModelRoutingService {
         return null;
       }
       const runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
-      if (!runtime.isConfigured || !resolveProviderSupportsVision(runtime.plugin, runtime.config)) {
+      if (
+        !runtime.enabled ||
+        !runtime.isConfigured ||
+        !resolveProviderSupportsVision(runtime.plugin, runtime.config)
+      ) {
         return null;
       }
       const model = routing.vision.model?.trim() || runtime.model;
@@ -543,7 +554,11 @@ class ModelRoutingService {
       return null;
     }
 
-    if (!runtime.isConfigured || !resolveProviderSupportsVision(runtime.plugin, runtime.config)) {
+    if (
+      !runtime.enabled ||
+      !runtime.isConfigured ||
+      !resolveProviderSupportsVision(runtime.plugin, runtime.config)
+    ) {
       return null;
     }
 
@@ -617,13 +632,27 @@ class ModelRoutingService {
     let isFallback = false;
 
     if (overrideProviderId) {
-      providerId = overrideProviderId;
-      runtime = providerRegistry.getResolvedRuntimeConfig(overrideProviderId);
+      const overridePlugin = providerRegistry.getPlugin(overrideProviderId);
+      if (overridePlugin) {
+        const overrideRuntime = providerRegistry.getResolvedRuntimeConfig(overrideProviderId);
+        if (overrideRuntime.enabled && overrideRuntime.isConfigured) {
+          providerId = overrideProviderId;
+          runtime = overrideRuntime;
+        } else {
+          providerId = providerRegistry.getActiveProviderId();
+          runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
+          isFallback = true;
+        }
+      } else {
+        providerId = providerRegistry.getActiveProviderId();
+        runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
+        isFallback = true;
+      }
     } else if (slot.providerId) {
       const slotPlugin = providerRegistry.getPlugin(slot.providerId);
       if (slotPlugin) {
         const slotRuntime = providerRegistry.getResolvedRuntimeConfig(slot.providerId);
-        if (slotRuntime.isConfigured) {
+        if (slotRuntime.enabled && slotRuntime.isConfigured) {
           providerId = slot.providerId;
           runtime = slotRuntime;
         } else {
@@ -639,8 +668,15 @@ class ModelRoutingService {
     } else if (sessionProviderId) {
       const sessionPlugin = providerRegistry.getPlugin(sessionProviderId);
       if (sessionPlugin) {
-        providerId = sessionProviderId;
-        runtime = providerRegistry.getResolvedRuntimeConfig(sessionProviderId);
+        const sessionRuntime = providerRegistry.getResolvedRuntimeConfig(sessionProviderId);
+        if (sessionRuntime.enabled && sessionRuntime.isConfigured) {
+          providerId = sessionProviderId;
+          runtime = sessionRuntime;
+        } else {
+          providerId = providerRegistry.getActiveProviderId();
+          runtime = providerRegistry.getResolvedRuntimeConfig(providerId);
+          isFallback = true;
+        }
       } else {
         providerId = providerRegistry.getActiveProviderId();
         runtime = providerRegistry.getResolvedRuntimeConfig(providerId);

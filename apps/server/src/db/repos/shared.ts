@@ -61,6 +61,7 @@ export type Row = Record<string, unknown>;
 
 export interface ProviderConfigRow {
   providerId: string;
+  enabled: boolean;
   isActive: boolean;
   configJson: string;
   encryptedSecrets: string;
@@ -339,6 +340,7 @@ function parseProviderApiFormat(raw: unknown): ProviderApiFormat | null {
 export function mapProviderConfigRow(row: Row): ProviderConfigRow {
   return {
     providerId: String(row.provider_id),
+    enabled: row.enabled === undefined || row.enabled === null ? true : Number(row.enabled) !== 0,
     isActive: Number(row.is_active) === 1,
     configJson: String(row.config_json ?? '{}'),
     encryptedSecrets: String(row.encrypted_secrets ?? ''),

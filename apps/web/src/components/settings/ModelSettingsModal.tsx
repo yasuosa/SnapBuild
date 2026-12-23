@@ -6,19 +6,14 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
-  Cpu,
   ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
-  Lock,
-  Plug,
-  Puzzle,
   RefreshCw,
   RotateCcw,
   Route,
-  Server,
   ShieldCheck,
   Trash2,
   X,
@@ -41,7 +36,7 @@ import {
   useWorkspaceStore,
 } from '../../stores/useWorkspaceStore';
 
-type SettingsTab = 'byok' | 'global';
+type SettingsTab = 'byok' | 'routing';
 
 interface FormDraft {
   config: Record<string, string | number | boolean>;
@@ -343,9 +338,8 @@ export function ModelSettingsModal() {
   const [byokRevealedSecrets, setByokRevealedSecrets] = useState<Record<string, boolean>>({});
   const initializedByokKeyRef = useRef<string | null>(null);
 
-  // 全站托管模型只读浏览状态（全局模型写操作统一收归 /admin/models）
-  const [selectedGlobalId, setSelectedGlobalId] = useState<string>('');
-  const [routingSectionOpen, setRoutingSectionOpen] = useState<boolean>(true);
+  // 高级模型分工页可选「覆盖模型名」输入展开态（默认折叠，保持界面清爽）
+  const [showModelNameOverrides, setShowModelNameOverrides] = useState<boolean>(false);
 
   const effectiveAllowByok =
     byokSettings?.allowUserByok ??
@@ -354,7 +348,7 @@ export function ModelSettingsModal() {
       quota?.allowUserByok !== false);
   const canShowByokTab = authenticated && effectiveAllowByok !== false;
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>('global');
+  const [activeTab, setActiveTab] = useState<SettingsTab>('routing');
 
   const isBusy = byokSaving || byokDeleting || byokToggling;
 
@@ -385,16 +379,13 @@ export function ModelSettingsModal() {
 
     const nextTab: SettingsTab = (() => {
       if (settingsInitialTab === 'byok' && canShowByokTab) return 'byok';
-      if (settingsInitialTab === 'global') return 'global';
-      if (settingsTargetProviderId) return 'global';
+      if (settingsInitialTab === 'routing' || settingsInitialTab === 'global') return 'routing';
+      if (settingsTargetProviderId) return 'routing';
       if (canShowByokTab) return 'byok';
-      return 'global';
+      return 'routing';
     })();
 
     setActiveTab(nextTab);
-    setSelectedGlobalId(
-      settingsTargetProviderId || activeProviderId || providers[0]?.meta.id || '',
-    );
     void refreshProviders();
     void refreshModelRouting();
     if (authenticated) {
@@ -403,29 +394,23 @@ export function ModelSettingsModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsOpen, settingsTargetProviderId, settingsInitialTab]);
 
-  // 如果站点动态关闭了 BYOK，回退到全站视图
+  // 如果站点动态关闭了 BYOK，回退到高级分工视图
   useEffect(() => {
     if (settingsOpen && activeTab === 'byok' && !canShowByokTab) {
-      setActiveTab('global');
+      setActiveTab('routing');
     }
   }, [settingsOpen, activeTab, canShowByokTab]);
 
-  useEffect(() => {
-    if (!settingsOpen || providers.length === 0) return;
-    if (!selectedGlobalId || !providers.some((p) => p.meta.id === selectedGlobalId)) {
-      setSelectedGlobalId(activeProviderId || providers[0].meta.id);
-    }
-  }, [settingsOpen, providers, activeProviderId, selectedGlobalId]);
-
-  const selectedGlobalProvider = useMemo(
-    () => providers.find((p) => p.meta.id === selectedGlobalId) ?? providers[0] ?? null,
-    [providers, selectedGlobalId],
-  );
-
-  // 合并 BYOK provider 清单（保底提供 openai-compatible / claude / gemini 三项）
+  // 合并 BYOK provider 清单（仅保留标准协议与用户已配置项，过滤管理员自定义平台渠道）
   const byokProviderList = useMemo<UserByokProviderItem[]>(() => {
+    const customPlatformIds = new Set(
+      providers.filter((p) => p.meta.isCustom).map((p) => p.meta.id),
+    );
     const map = new Map<string, UserByokProviderItem>();
     for (const item of byokSettings?.providers ?? []) {
+      if (customPlatformIds.has(item.providerId) && !item.isConfigured) {
+        continue;
+      }
       map.set(item.providerId, item);
     }
     for (const id of BYOK_PROVIDER_IDS) {
@@ -893,13 +878,6 @@ export function ModelSettingsModal() {
     </div>
   );
 
-  const selectedGlobalModelName =
-    selectedGlobalProvider &&
-    typeof selectedGlobalProvider.config.model === 'string' &&
-    selectedGlobalProvider.config.model
-      ? selectedGlobalProvider.config.model
-      : null;
-
   // ========== 本会话模型分工（思考 / 执行 / 视觉组合）状态解析 ==========
   const routingKey = currentSession?.id ?? DRAFT_ROUTING_KEY;
   const sessionOverride = sanitizeSessionRoutingOverride(sessionRoutingOverrides[routingKey]);
@@ -908,7 +886,7 @@ export function ModelSettingsModal() {
   );
 
   const readyPlatformProviders = providers.filter(
-    (p) => !p.meta.requiresApiKey || p.isConfigured,
+    (p) => p.enabled !== false && (!p.meta.requiresApiKey || p.isConfigured),
   );
   const readyVisionPlatformProviders = readyPlatformProviders.filter((p) =>
     isProviderVisionCapable(p),
@@ -1077,21 +1055,25 @@ export function ModelSettingsModal() {
       }}
     >
       <div
-        className="flex h-[min(720px,92dvh)] max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
+        className="flex h-[min(640px,90dvh)] max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <Cpu className="h-4 w-4 text-[var(--text-primary)]" />
+            {activeTab === 'byok' && canShowByokTab ? (
+              <KeyRound className="h-4 w-4 text-[var(--text-primary)]" />
+            ) : (
+              <Route className="h-4 w-4 text-[var(--text-primary)]" />
+            )}
             <div>
               <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                模型与密钥设置
+                {activeTab === 'byok' && canShowByokTab ? '个人自带 Key (BYOK)' : '高级模型分工'}
               </h2>
               <p className="text-[11.5px] text-[var(--text-muted)]">
-                {canShowByokTab
-                  ? '支持配置个人自带 Key (BYOK) 无限生成，或查看站点托管模型状态'
-                  : '查看与管理站点模型插件及运行模式，密钥均加密保存在本地数据库'}
+                {activeTab === 'byok' && canShowByokTab
+                  ? '配置个人 API Key 独立调用模型，不消耗站点每日额度'
+                  : '可选为当前会话分别指定思考、写码与看图模型，普通场景直接在输入框点选模型即可'}
               </p>
             </div>
           </div>
@@ -1124,7 +1106,7 @@ export function ModelSettingsModal() {
           </div>
         </div>
 
-        {/* 极简双 Tab 切换条（个人 BYOK + 全站托管模型） */}
+        {/* 极简双 Tab 切换条：个人 Key (BYOK) / 高级模型分工（彼此彻底分离，不再堆叠） */}
         {canShowByokTab && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-5 py-2">
             <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
@@ -1147,19 +1129,19 @@ export function ModelSettingsModal() {
 
               <button
                 type="button"
-                onClick={() => setActiveTab('global')}
+                onClick={() => setActiveTab('routing')}
                 className={cn(
                   'inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[12px] font-medium transition-colors cursor-pointer',
-                  activeTab === 'global'
+                  activeTab === 'routing'
                     ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                 )}
               >
-                <Server className="h-3.5 w-3.5" />
-                <span>平台托管模型</span>
-                <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--text-muted)]">
-                  概览
-                </span>
+                <Route className="h-3.5 w-3.5" />
+                <span>高级分工</span>
+                {sessionOverride && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-focus)]" />
+                )}
               </button>
             </div>
 
@@ -1171,358 +1153,6 @@ export function ModelSettingsModal() {
             )}
           </div>
         )}
-
-        {/* ==================== 本会话模型分工（思考 / 执行 / 视觉组合）分区 ==================== */}
-        <div className="shrink-0 max-h-[45dvh] overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-2.5 sm:px-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setRoutingSectionOpen((prev) => !prev)}
-              className="flex min-w-0 items-center gap-1.5 text-left cursor-pointer"
-            >
-              <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" />
-              <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                本会话模型分工（思考 / 执行 / 视觉）
-              </span>
-              <span className="hidden sm:inline shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                {currentSession ? '当前会话生效' : '新建会话草稿'}
-              </span>
-              {sessionOverride && (
-                <span className="shrink-0 rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
-                  已自定义
-                </span>
-              )}
-              {routingSectionOpen ? (
-                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              )}
-            </button>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {sessionOverride && (
-                <button
-                  type="button"
-                  onClick={handleResetSessionRouting}
-                  className="inline-flex h-6.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>{isPersonalByokActive ? '恢复个人默认' : '恢复跟随平台默认'}</span>
-                </button>
-              )}
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={openAdminModels}
-                  title="将在新标签打开管理后台修改全站默认思考/执行/视觉组合模型分工"
-                  className="inline-flex h-6.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)]/70 px-2 text-[11px] font-medium text-[var(--accent-focus)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
-                >
-                  <span>前往后台修改全站默认分工</span>
-                  <ExternalLink className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {routingSectionOpen && (
-            <div className="mt-2.5 space-y-2.5">
-              {isPersonalByokActive && (
-                <div className="flex items-start gap-1.5 rounded-lg border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/80 px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-success)]">
-                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    已开启个人 BYOK：个人密钥与平台密钥严格隔离，此处仅从你已配置的个人 BYOK 渠道（
-                    {configuredByokProviders.length} 个）中选择模型分工。
-                  </span>
-                </div>
-              )}
-
-              {hasMismatchOverrideInCurrentMode && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--status-warning)]">
-                  <span>当前会话曾指定其他密钥池或已不可用的模型渠道，已自动回退默认，可重新选择或一键恢复。</span>
-                </div>
-              )}
-
-              {/* 纯文本模型引导组合多模态视觉模型提示 */}
-              {hasPureTextRoleSelected && (
-                <div className="flex items-start gap-1.5 rounded-lg border border-indigo-500/25 bg-indigo-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-[var(--text-secondary)] dark:border-indigo-400/25 dark:bg-indigo-400/12">
-                  <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-                  <span>
-                    {effectiveVisionReadyTarget && effectiveVisionBridgeEnabled
-                      ? `当前已选纯文本模型，上传图片时将自动组合视觉模型（${effectiveVisionReadyTarget.model || effectiveVisionReadyTarget.providerName}）解析图片。`
-                      : effectiveVisionReadyTarget && !effectiveVisionBridgeEnabled
-                        ? '当前已选纯文本模型，开启下方「纯文本模型自动组合视觉模型」开关即可由视觉模型自动看图。'
-                        : '当前已选纯文本模型，可在此组合一个多模态模型负责看图。'}
-                  </span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                {/* 1. 思考 / 规划模型 */}
-                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <label
-                      htmlFor="session-routing-thinking"
-                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
-                    >
-                      <Brain className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
-                      <span className="truncate">思考 / 规划</span>
-                    </label>
-                    {!isPersonalByokActive ? (
-                      renderVisionBadge(effectivePlatformRouting.thinking.supportsVision)
-                    ) : (
-                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                        架构简报
-                      </span>
-                    )}
-                  </div>
-                  <select
-                    id="session-routing-thinking"
-                    value={thinkingSelectValue}
-                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSessionRoutingOverride(routingKey, {
-                        thinkingProviderId: val || null,
-                        thinkingModel: null,
-                      });
-                    }}
-                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  >
-                    <option value="">
-                      {isPersonalByokActive
-                        ? `跟随个人激活模型（${activeByokDefaultLabel}）`
-                        : `跟随平台默认（${platformThinkingDefaultLabel}）`}
-                    </option>
-                    {selectableRoleProviders.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={sessionOverride?.thinkingModel ?? ''}
-                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
-                    onChange={(e) =>
-                      setSessionRoutingOverride(routingKey, {
-                        thinkingModel: e.target.value,
-                      })
-                    }
-                    placeholder="可选：覆盖思考模型名"
-                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  />
-                </div>
-
-                {/* 2. 执行 / 写码模型 */}
-                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <label
-                      htmlFor="session-routing-execution"
-                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
-                    >
-                      <Code2 className="h-3 w-3 shrink-0 text-[var(--status-success)]" />
-                      <span className="truncate">执行 / 写码</span>
-                    </label>
-                    {!isPersonalByokActive ? (
-                      renderVisionBadge(effectivePlatformRouting.execution.supportsVision)
-                    ) : (
-                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                        代码与自愈
-                      </span>
-                    )}
-                  </div>
-                  <select
-                    id="session-routing-execution"
-                    value={executionSelectValue}
-                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSessionRoutingOverride(routingKey, {
-                        executionProviderId: val || null,
-                        executionModel: null,
-                      });
-                    }}
-                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  >
-                    <option value="">
-                      {isPersonalByokActive
-                        ? `跟随个人激活模型（${activeByokDefaultLabel}）`
-                        : `跟随平台默认（${platformExecutionDefaultLabel}）`}
-                    </option>
-                    {selectableRoleProviders.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={sessionOverride?.executionModel ?? ''}
-                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
-                    onChange={(e) =>
-                      setSessionRoutingOverride(routingKey, {
-                        executionModel: e.target.value,
-                      })
-                    }
-                    placeholder="可选：覆盖执行模型名"
-                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  />
-                </div>
-
-                {/* 3. 视觉 / 多模态组合模型 */}
-                <div className="min-w-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <label
-                      htmlFor="session-routing-vision"
-                      className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)]"
-                    >
-                      <Eye className="h-3 w-3 shrink-0 text-indigo-500 dark:text-indigo-400" />
-                      <span className="truncate">视觉组合</span>
-                    </label>
-                    <span className="shrink-0 whitespace-nowrap rounded border border-indigo-500/25 bg-indigo-500/10 px-1 py-0.5 text-[9.5px] font-medium text-indigo-600 dark:border-indigo-400/25 dark:bg-indigo-400/15 dark:text-indigo-300">
-                      多模态看图
-                    </span>
-                  </div>
-                  <select
-                    id="session-routing-vision"
-                    value={visionSelectValue}
-                    disabled={
-                      (isPersonalByokActive && configuredByokProviders.length === 0) ||
-                      (!isPersonalByokActive && selectableVisionProviders.length === 0)
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSessionRoutingOverride(routingKey, {
-                        visionProviderId: val || null,
-                        visionModel: null,
-                        ...(val ? { enableVisionBridge: true } : {}),
-                      });
-                    }}
-                    className="h-8 w-full min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  >
-                    <option value="">
-                      {isPersonalByokActive
-                        ? '不额外组合视觉模型'
-                        : platformVisionDefaultLabel
-                          ? `跟随平台默认（${platformVisionDefaultLabel}）`
-                          : '暂不组合视觉模型'}
-                    </option>
-                    {selectableVisionProviders.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={sessionOverride?.visionModel ?? ''}
-                    disabled={
-                      (isPersonalByokActive && !visionSelectValue) ||
-                      (!isPersonalByokActive && !visionSelectValue && !platformVisionDefaultLabel)
-                    }
-                    onChange={(e) =>
-                      setSessionRoutingOverride(routingKey, {
-                        visionModel: e.target.value,
-                      })
-                    }
-                    placeholder="可选：覆盖视觉模型名"
-                    className="h-7.5 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {/* 开关 1：构建双阶段接力 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={effectiveDualAgentEnabled}
-                      aria-label="构建双阶段接力"
-                      onClick={() =>
-                        setSessionRoutingOverride(routingKey, {
-                          enableDualAgent: !effectiveDualAgentEnabled,
-                        })
-                      }
-                      className={cn(
-                        'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
-                        effectiveDualAgentEnabled
-                          ? 'bg-[var(--accent-focus)]'
-                          : 'bg-[var(--border-strong)]',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
-                          effectiveDualAgentEnabled && 'translate-x-3.5',
-                        )}
-                      />
-                    </button>
-                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
-                      构建双阶段接力
-                    </span>
-                  </div>
-
-                  {!isPersonalByokActive && effectivePlatformRouting.isDualDistinct && (
-                    effectiveDualAgentEnabled ? (
-                      <span className="truncate font-mono text-[10px] text-[var(--accent-focus)]">
-                        {effectivePlatformRouting.thinking.model ||
-                          effectivePlatformRouting.thinking.providerName}{' '}
-                        →{' '}
-                        {effectivePlatformRouting.execution.model ||
-                          effectivePlatformRouting.execution.providerName}
-                      </span>
-                    ) : (
-                      <span className="shrink-0 whitespace-nowrap text-[10px] text-[var(--text-muted)]">
-                        已关闭
-                      </span>
-                    )
-                  )}
-                </div>
-
-                {/* 开关 2：纯文本模型自动组合视觉模型 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-1.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={effectiveVisionBridgeEnabled}
-                      aria-label="纯文本模型自动组合视觉模型"
-                      onClick={() =>
-                        setSessionRoutingOverride(routingKey, {
-                          enableVisionBridge: !effectiveVisionBridgeEnabled,
-                        })
-                      }
-                      className={cn(
-                        'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
-                        effectiveVisionBridgeEnabled
-                          ? 'bg-indigo-500 dark:bg-indigo-400'
-                          : 'bg-[var(--border-strong)]',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
-                          effectiveVisionBridgeEnabled && 'translate-x-3.5',
-                        )}
-                      />
-                    </button>
-                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
-                      纯文本模型自动组合视觉模型
-                    </span>
-                  </div>
-
-                  {effectiveVisionReadyTarget && effectiveVisionBridgeEnabled && (
-                    <span className="truncate font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
-                      {effectiveVisionReadyTarget.model || effectiveVisionReadyTarget.providerName}
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
 
         {/* ==================== Tab 1: 个人自带 Key (BYOK) ==================== */}
         {activeTab === 'byok' && canShowByokTab ? (
@@ -1712,225 +1342,328 @@ export function ModelSettingsModal() {
             </div>
           </>
         ) : (
-          /* ==================== Tab 2: 平台托管模型（C 端统一只读概览，配置收归 /admin/models） ==================== */
+          /* ==================== Tab 2: 高级模型分工（独立页签，不再与 BYOK 混叠） ==================== */
           <>
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-5 py-2 text-[11.5px] text-[var(--text-secondary)]">
-              <div className="flex items-center gap-1.5">
-                <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                <span>
-                  平台内置模型 API 与密钥统一在管理后台（<code className="font-mono">/admin/models</code>）维护。
-                </span>
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
+                    <span>本会话角色分工</span>
+                    <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--text-muted)]">
+                      {currentSession ? '仅当前会话生效' : '新建会话草稿'}
+                    </span>
+                    {sessionOverride && (
+                      <span className="rounded border border-[var(--accent-focus)]/30 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-focus)]">
+                        已自定义
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    常规单模型切换直接在输入框底部点击模型名即可；如需将「规划思考」与「代码执行」拆给不同模型，可在此调整。
+                  </p>
+                </div>
+
+                {sessionOverride && (
+                  <button
+                    type="button"
+                    onClick={handleResetSessionRouting}
+                    className="inline-flex h-7.5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>{isPersonalByokActive ? '恢复个人默认' : '恢复跟随平台默认'}</span>
+                  </button>
+                )}
               </div>
-              {isAdmin ? (
-                <button
-                  type="button"
-                  onClick={openAdminModels}
-                  title="将在新标签打开管理后台（首次访问需验证后台独立口令）"
-                  className="inline-flex items-center gap-1 font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
-                >
-                  <span>前往后台配置平台模型</span>
-                  <ExternalLink className="h-3 w-3" />
-                </button>
-              ) : canShowByokTab ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('byok')}
-                  className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
-                >
-                  配置个人自带 Key →
-                </button>
-              ) : !authenticated ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSettingsOpen(false);
-                    openAuthModal('login', '登录后可配置你的个人自带 Key (BYOK)');
-                  }}
-                  className="font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
-                >
-                  登录以配置个人 Key →
-                </button>
-              ) : null}
-            </div>
 
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto sm:flex-row sm:overflow-hidden">
-              {/* 左侧插件清单 */}
-              <div className="flex shrink-0 flex-row gap-1 overflow-x-auto no-scrollbar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-r sm:border-b-0">
-                {providers.map((item) => {
-                  const isSelected = selectedGlobalProvider?.meta.id === item.meta.id;
-                  const isActive = item.meta.id === activeProviderId || item.isActive;
-                  const configured = !item.meta.requiresApiKey || item.isConfigured;
+              {isPersonalByokActive && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-[var(--status-success)]/30 bg-[var(--status-success-soft)]/80 px-3 py-2 text-[11.5px] leading-snug text-[var(--status-success)]">
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    已开启个人 BYOK：此处仅从你已配置的个人 BYOK 渠道（{configuredByokProviders.length} 个）中选择分工，与平台密钥严格隔离。
+                  </span>
+                </div>
+              )}
 
-                  return (
-                    <button
-                      key={item.meta.id}
-                      type="button"
-                      onClick={() => setSelectedGlobalId(item.meta.id)}
-                      className={cn(
-                        'flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer',
-                        isSelected
-                          ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs'
-                          : 'border-transparent hover:bg-[var(--bg-hover)]',
-                      )}
+              {hasMismatchOverrideInCurrentMode && (
+                <div className="rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-3 py-2 text-[11.5px] text-[var(--status-warning)]">
+                  当前会话之前指定的模型渠道已停用或切换了密钥池，已自动回退默认，可重新选择或一键恢复。
+                </div>
+              )}
+
+              {hasPureTextRoleSelected && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-indigo-500/25 bg-indigo-500/8 px-3 py-2 text-[11.5px] leading-snug text-[var(--text-secondary)] dark:border-indigo-400/25 dark:bg-indigo-400/12">
+                  <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                  <span>
+                    {effectiveVisionReadyTarget && effectiveVisionBridgeEnabled
+                      ? `当前已选纯文本模型，上传图片时将自动组合视觉模型（${effectiveVisionReadyTarget.model || effectiveVisionReadyTarget.providerName}）解析图片。`
+                      : effectiveVisionReadyTarget && !effectiveVisionBridgeEnabled
+                        ? '当前已选纯文本模型，开启下方「纯文本模型自动组合视觉模型」开关即可自动看图。'
+                        : '当前已选纯文本模型，可在下方指定一个多模态模型负责看图。'}
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {/* 1. 思考 / 规划 */}
+                <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="session-routing-thinking"
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                          {item.meta.name}
-                        </span>
-                        {isActive && (
-                          <span
-                            title="站点当前已启用"
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-success)]"
-                          />
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1">
-                        {renderVisionBadge(isProviderVisionCapable(item))}
-                        <span
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]',
-                            item.meta.isBuiltin
-                              ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
-                              : 'bg-[var(--accent-soft)] text-[var(--accent-focus)]',
-                          )}
-                        >
-                          {item.meta.isBuiltin ? (
-                            <Plug className="h-2.5 w-2.5" />
-                          ) : (
-                            <Puzzle className="h-2.5 w-2.5" />
-                          )}
-                          {item.meta.isCustom
-                            ? item.meta.apiFormat === 'anthropic'
-                              ? '自定义 · A格式'
-                              : item.meta.apiFormat === 'gemini'
-                                ? '自定义 · Gemini'
-                                : '自定义 · OpenAI'
-                            : item.meta.isBuiltin
-                              ? '内置'
-                              : '扩展插件'}
-                        </span>
-                        {!configured && (
-                          <span className="text-[10px] text-[var(--status-warning)]">未配置</span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
+                      <Brain className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                      <span>思考 / 规划模型</span>
+                    </label>
+                    {!isPersonalByokActive &&
+                      renderVisionBadge(effectivePlatformRouting.thinking.supportsVision)}
+                  </div>
+                  <select
+                    id="session-routing-thinking"
+                    value={thinkingSelectValue}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        thinkingProviderId: val || null,
+                        thinkingModel: null,
+                      });
+                    }}
+                    className="h-8.5 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? `跟随个人默认（${activeByokDefaultLabel}）`
+                        : `跟随平台默认（${platformThinkingDefaultLabel}）`}
+                    </option>
+                    {selectableRoleProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  {(showModelNameOverrides || Boolean(sessionOverride?.thinkingModel)) && (
+                    <input
+                      type="text"
+                      value={sessionOverride?.thinkingModel ?? ''}
+                      disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                      onChange={(e) =>
+                        setSessionRoutingOverride(routingKey, { thinkingModel: e.target.value })
+                      }
+                      placeholder="可选：覆盖思考模型名（留空使用渠道默认）"
+                      className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                    />
+                  )}
+                </div>
+
+                {/* 2. 执行 / 写码 */}
+                <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="session-routing-execution"
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Code2 className="h-3.5 w-3.5 text-[var(--status-success)]" />
+                      <span>执行 / 写码模型</span>
+                    </label>
+                    {!isPersonalByokActive &&
+                      renderVisionBadge(effectivePlatformRouting.execution.supportsVision)}
+                  </div>
+                  <select
+                    id="session-routing-execution"
+                    value={executionSelectValue}
+                    disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        executionProviderId: val || null,
+                        executionModel: null,
+                      });
+                    }}
+                    className="h-8.5 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? `跟随个人默认（${activeByokDefaultLabel}）`
+                        : `跟随平台默认（${platformExecutionDefaultLabel}）`}
+                    </option>
+                    {selectableRoleProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  {(showModelNameOverrides || Boolean(sessionOverride?.executionModel)) && (
+                    <input
+                      type="text"
+                      value={sessionOverride?.executionModel ?? ''}
+                      disabled={isPersonalByokActive && configuredByokProviders.length === 0}
+                      onChange={(e) =>
+                        setSessionRoutingOverride(routingKey, { executionModel: e.target.value })
+                      }
+                      placeholder="可选：覆盖执行模型名（留空使用渠道默认）"
+                      className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                    />
+                  )}
+                </div>
+
+                {/* 3. 视觉组合 */}
+                <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="session-routing-vision"
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                      <span>视觉组合模型（可选）</span>
+                    </label>
+                    <span className="rounded border border-indigo-500/25 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:border-indigo-400/25 dark:bg-indigo-400/15 dark:text-indigo-300">
+                      多模态看图
+                    </span>
+                  </div>
+                  <select
+                    id="session-routing-vision"
+                    value={visionSelectValue}
+                    disabled={
+                      (isPersonalByokActive && configuredByokProviders.length === 0) ||
+                      (!isPersonalByokActive && selectableVisionProviders.length === 0)
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSessionRoutingOverride(routingKey, {
+                        visionProviderId: val || null,
+                        visionModel: null,
+                        ...(val ? { enableVisionBridge: true } : {}),
+                      });
+                    }}
+                    className="h-8.5 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                  >
+                    <option value="">
+                      {isPersonalByokActive
+                        ? '不额外组合视觉模型'
+                        : platformVisionDefaultLabel
+                          ? `跟随平台默认（${platformVisionDefaultLabel}）`
+                          : '暂不组合视觉模型'}
+                    </option>
+                    {selectableVisionProviders.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  {(showModelNameOverrides || Boolean(sessionOverride?.visionModel)) && (
+                    <input
+                      type="text"
+                      value={sessionOverride?.visionModel ?? ''}
+                      disabled={
+                        (isPersonalByokActive && !visionSelectValue) ||
+                        (!isPersonalByokActive && !visionSelectValue && !platformVisionDefaultLabel)
+                      }
+                      onChange={(e) =>
+                        setSessionRoutingOverride(routingKey, { visionModel: e.target.value })
+                      }
+                      placeholder="可选：覆盖视觉模型名"
+                      className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-focus)] disabled:opacity-50 outline-none"
+                    />
+                  )}
+                </div>
               </div>
 
-              {/* 右侧内容区：管理员可编辑，普通用户只读展示状态 */}
-              <div className="flex-1 overflow-y-auto p-5">
-                {selectedGlobalProvider ? (
-                  <div className="space-y-5">
-                    <div className="space-y-1.5 border-b border-[var(--border-subtle)] pb-4">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                          {selectedGlobalProvider.meta.name}
-                        </h3>
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                          {selectedGlobalProvider.meta.id}
-                        </span>
-                        {renderVisionBadge(isProviderVisionCapable(selectedGlobalProvider))}
-                        {selectedGlobalProvider.meta.id === activeProviderId && (
-                          <span className="rounded bg-[var(--status-success-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-success)]">
-                            当前托管激活
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                        {selectedGlobalProvider.meta.description}
-                      </p>
-                    </div>
-
-                    <div className="space-y-3">
-                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-4 space-y-2.5 text-[12.5px]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[var(--text-muted)]">站点托管状态</span>
-                          <span
-                            className={cn(
-                              'inline-flex items-center gap-1.5 font-medium',
-                              !selectedGlobalProvider.meta.requiresApiKey ||
-                                selectedGlobalProvider.isConfigured
-                                ? 'text-[var(--status-success)]'
-                                : 'text-[var(--status-warning)]',
-                            )}
-                          >
-                            <span
-                              className={cn(
-                                'h-1.5 w-1.5 rounded-full',
-                                !selectedGlobalProvider.meta.requiresApiKey ||
-                                  selectedGlobalProvider.isConfigured
-                                  ? 'bg-[var(--status-success)]'
-                                  : 'bg-[var(--status-warning)]',
-                              )}
-                            />
-                            {!selectedGlobalProvider.meta.requiresApiKey ||
-                            selectedGlobalProvider.isConfigured
-                              ? '已就绪'
-                              : '管理员尚未配置'}
-                          </span>
-                        </div>
-
-                        {selectedGlobalModelName && (
-                          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                            <span className="text-[var(--text-muted)]">当前托管模型</span>
-                            <span className="font-mono text-[12px] text-[var(--text-primary)]">
-                              {selectedGlobalModelName}
-                            </span>
-                          </div>
-                        )}
-
-                        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                          <span className="text-[var(--text-muted)]">能力支持</span>
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            {renderVisionBadge(
-                              isProviderVisionCapable(selectedGlobalProvider),
-                              '多模态看图',
-                            )}
-                            {selectedGlobalProvider.meta.supportsStreaming && (
-                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                                流式输出
-                              </span>
-                            )}
-                            {selectedGlobalProvider.meta.supportsToolCalling && (
-                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                                Agent 工具调用
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {canShowByokTab && (
-                        <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)]">
-                          <span>想使用自己的模型或跳过每日额度限制？</span>
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('byok')}
-                            className="shrink-0 rounded-md bg-[var(--action-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
-                          >
-                            配置个人 Key
-                          </button>
-                        </div>
+              {/* 两个策略开关 */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3 py-2">
+                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                    构建双阶段接力
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={effectiveDualAgentEnabled}
+                    aria-label="构建双阶段接力"
+                    onClick={() =>
+                      setSessionRoutingOverride(routingKey, {
+                        enableDualAgent: !effectiveDualAgentEnabled,
+                      })
+                    }
+                    className={cn(
+                      'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
+                      effectiveDualAgentEnabled
+                        ? 'bg-[var(--accent-focus)]'
+                        : 'bg-[var(--border-strong)]',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                        effectiveDualAgentEnabled && 'translate-x-3.5',
                       )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
-                    {providersLoading ? '正在加载插件清单…' : '暂无可用模型插件'}
-                  </div>
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3 py-2">
+                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                    纯文本自动组合看图
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={effectiveVisionBridgeEnabled}
+                    aria-label="纯文本自动组合看图"
+                    onClick={() =>
+                      setSessionRoutingOverride(routingKey, {
+                        enableVisionBridge: !effectiveVisionBridgeEnabled,
+                      })
+                    }
+                    className={cn(
+                      'relative h-4.5 w-8 shrink-0 rounded-full transition-colors cursor-pointer',
+                      effectiveVisionBridgeEnabled
+                        ? 'bg-indigo-500 dark:bg-indigo-400'
+                        : 'bg-[var(--border-strong)]',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform',
+                        effectiveVisionBridgeEnabled && 'translate-x-3.5',
+                      )}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowModelNameOverrides((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  {showModelNameOverrides ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                  <span>{showModelNameOverrides ? '收起自定义模型名覆写' : '需要手动覆盖具体模型名？'}</span>
+                </button>
+
+                {!authenticated && effectiveAllowByok !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      openAuthModal('login', '登录后可配置你的个人自带 Key (BYOK)');
+                    }}
+                    className="text-[11.5px] font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+                  >
+                    登录配置个人 Key →
+                  </button>
                 )}
               </div>
             </div>
 
-            {/* 平台托管模型底部操作栏：管理配置统一跳转 /admin/models */}
+            {/* 底部操作栏 */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <span className="text-[11.5px] text-[var(--text-muted)]">
-                  {isAdmin
-                    ? '修改全站默认模型、API Base URL 与托管密钥请前往管理后台'
-                    : '平台内置模型由站点管理员在后台统一配置'}
-                </span>
+              <div className="min-w-0 flex-1 text-[11.5px] text-[var(--text-muted)]">
+                更改立即对当前会话生效
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
@@ -1938,19 +1671,18 @@ export function ModelSettingsModal() {
                   <button
                     type="button"
                     onClick={openAdminModels}
-                    title="将在新标签打开管理后台（首次访问需验证后台独立口令）"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
-                    <span>前往后台配置</span>
-                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>后台管理平台模型</span>
+                    <ExternalLink className="h-3 w-3" />
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(false)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] transition-colors cursor-pointer"
                 >
-                  <span>关闭</span>
+                  <span>完成</span>
                 </button>
               </div>
             </div>

@@ -247,11 +247,13 @@ export function resolveEffectivePlatformRouting(params: {
   sessionOverride?: SessionModelRoutingOverride | null;
 }): EffectiveRoutingDisplay {
   const { providers, activeProviderId, modelRouting } = params;
+  const enabledProviders = providers.filter((p) => p.enabled !== false);
   const cleanOverride = sanitizeSessionRoutingOverride(params.sessionOverride);
   const fallbackProvider =
-    providers.find((p) => p.meta.id === activeProviderId) ??
-    providers.find((p) => p.isActive) ??
-    providers[0] ??
+    enabledProviders.find((p) => p.meta.id === activeProviderId) ??
+    enabledProviders.find((p) => p.isActive) ??
+    enabledProviders.find((p) => !p.meta.requiresApiKey || p.isConfigured) ??
+    enabledProviders[0] ??
     null;
 
   const resolveSlot = (
@@ -263,20 +265,27 @@ export function resolveEffectivePlatformRouting(params: {
     const cleanOverModel = overrideModel?.trim() || '';
     const platformProvId = platformSlot?.providerId?.trim() || '';
     const platformModel = platformSlot?.model?.trim() || '';
-    const targetId =
-      cleanOverProv || platformProvId || fallbackProvider?.meta.id || activeProviderId || '';
-    const provider = providers.find((p) => p.meta.id === targetId) ?? fallbackProvider;
+    const overrideMatch = cleanOverProv
+      ? enabledProviders.find((p) => p.meta.id === cleanOverProv)
+      : undefined;
+    const platformMatch = platformProvId
+      ? enabledProviders.find((p) => p.meta.id === platformProvId)
+      : undefined;
+    const provider = overrideMatch ?? platformMatch ?? fallbackProvider;
+    const targetId = provider?.meta.id ?? activeProviderId ?? '';
     const defaultModel = getProviderDefaultModel(provider);
     const model =
       cleanOverModel ||
-      (cleanOverProv ? defaultModel : platformModel || defaultModel);
+      (overrideMatch ? defaultModel : platformMatch ? platformModel || defaultModel : defaultModel);
 
     return {
       providerId: provider?.meta.id ?? targetId,
       providerName: provider?.meta.name ?? targetId,
       model,
-      ready: provider ? !provider.meta.requiresApiKey || provider.isConfigured : true,
-      isOverridden: Boolean(cleanOverProv || cleanOverModel),
+      ready: provider
+        ? provider.enabled !== false && (!provider.meta.requiresApiKey || provider.isConfigured)
+        : false,
+      isOverridden: Boolean(overrideMatch || cleanOverModel),
       supportsVision: isProviderVisionCapable(provider),
     };
   };
@@ -288,7 +297,7 @@ export function resolveEffectivePlatformRouting(params: {
     const platformModel = modelRouting?.vision?.model?.trim() || '';
     const targetId = cleanOverProv || platformProvId;
     if (!targetId) return null;
-    const provider = providers.find((p) => p.meta.id === targetId) ?? null;
+    const provider = enabledProviders.find((p) => p.meta.id === targetId) ?? null;
     if (!provider) return null;
     const defaultModel = getProviderDefaultModel(provider);
     const model =
@@ -299,7 +308,7 @@ export function resolveEffectivePlatformRouting(params: {
       providerId: provider.meta.id,
       providerName: provider.meta.name,
       model,
-      ready: !provider.meta.requiresApiKey || provider.isConfigured,
+      ready: provider.enabled !== false && (!provider.meta.requiresApiKey || provider.isConfigured),
       isOverridden: Boolean(cleanOverProv || cleanOverModel),
       supportsVision: isProviderVisionCapable(provider),
     };
@@ -601,7 +610,7 @@ export interface WorkspaceState {
   sessionRoutingOverrides: Record<string, SessionModelRoutingOverride>;
   settingsOpen: boolean;
   settingsTargetProviderId: string | null;
-  settingsInitialTab: 'byok' | 'global' | null;
+  settingsInitialTab: 'byok' | 'global' | 'routing' | null;
 
   // M2.1: Agent 模式与 Skill 技能状态
   agentMode: AgentMode;
@@ -716,7 +725,7 @@ export interface WorkspaceState {
   openMarketplace: (tab?: MarketplaceTab) => void;
   closeMarketplace: () => void;
   setMarketplaceOpen: (open: boolean, tab?: MarketplaceTab) => void;
-  openModelSettings: (providerId?: string, tab?: 'byok' | 'global') => void;
+  openModelSettings: (providerId?: string, tab?: 'byok' | 'global' | 'routing') => void;
   openByokSettings: () => void;
   respondToApproval: (
     decision: SubmitApprovalRequest['decision'],
