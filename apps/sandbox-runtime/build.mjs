@@ -88,6 +88,8 @@ const UI_KIT_VENDOR_EXTERNALS = new Set([
   'sonner',
   'cmdk',
   'vaul',
+  'framer-motion',
+  '@number-flow/react',
 ]);
 
 function resolveUiKitSourceFile(subPath) {

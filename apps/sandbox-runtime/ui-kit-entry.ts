@@ -25,6 +25,20 @@ import * as Table from '@/components/ui/table';
 import * as Tabs from '@/components/ui/tabs';
 import * as Textarea from '@/components/ui/textarea';
 import * as Tooltip from '@/components/ui/tooltip';
+import * as MotionAnimatedBackground from '@/components/motion/animated-background';
+import * as MotionBentoGrid from '@/components/motion/bento-grid';
+import * as MotionBlurFade from '@/components/motion/blur-fade';
+import * as MotionBorderBeam from '@/components/motion/border-beam';
+import * as MotionDock from '@/components/motion/dock';
+import * as MotionDotPattern from '@/components/motion/dot-pattern';
+import * as MotionGridPattern from '@/components/motion/grid-pattern';
+import * as MotionMagicCard from '@/components/motion/magic-card';
+import * as MotionMarquee from '@/components/motion/marquee';
+import * as MotionNumberTicker from '@/components/motion/number-ticker';
+import * as MotionShimmerButton from '@/components/motion/shimmer-button';
+import * as MotionTextEffect from '@/components/motion/text-effect';
+import * as MotionTextureCard from '@/components/motion/texture-card';
+import * as MotionTilt from '@/components/motion/tilt';
 
 declare global {
   interface Window {
@@ -60,4 +74,18 @@ window.__SNAP_UI__ = {
   'components/ui/tabs': Tabs,
   'components/ui/textarea': Textarea,
   'components/ui/tooltip': Tooltip,
+  'components/motion/animated-background': MotionAnimatedBackground,
+  'components/motion/bento-grid': MotionBentoGrid,
+  'components/motion/blur-fade': MotionBlurFade,
+  'components/motion/border-beam': MotionBorderBeam,
+  'components/motion/dock': MotionDock,
+  'components/motion/dot-pattern': MotionDotPattern,
+  'components/motion/grid-pattern': MotionGridPattern,
+  'components/motion/magic-card': MotionMagicCard,
+  'components/motion/marquee': MotionMarquee,
+  'components/motion/number-ticker': MotionNumberTicker,
+  'components/motion/shimmer-button': MotionShimmerButton,
+  'components/motion/text-effect': MotionTextEffect,
+  'components/motion/texture-card': MotionTextureCard,
+  'components/motion/tilt': MotionTilt,
 };

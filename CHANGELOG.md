@@ -2,6 +2,40 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.18.0
+
+- **融合开源 MIT 动效与质感组件底座（`@/components/motion/*`）**：直接集成来自 **Magic UI**（`Marquee`、`BorderBeam`、`MagicCard`、`BentoGrid`、`ShimmerButton`、`BlurFade`、`Dock`、`DotPattern`、`GridPattern`、`NumberTicker`）、**Motion Primitives**（`TextEffect`、`AnimatedBackground`、`Tilt`）与 **Cult UI**（`TextureCard`）的 14 个纯 MIT 开源组件至 `packages/sandbox-ui-kit/src/components/motion/`，打包进 `ui-kit.js` 并共享 `vendor.js` 唯一 `react` / `framer-motion` 实例；同步在沙箱与导出样式中补齐 `marquee` / `shimmer-slide` / `spin-around` 关键帧动画，并在 ZIP / GitHub 导出时自动递归物化源码与依赖。
+- **预打包 MIT 动效 npm 包**：离线沙箱白名单新增 `@number-flow/react`（平滑数字滚动）与 `@formkit/auto-animate`（支持 React `useAutoAnimate` 与 Vue 3 `vAutoAnimate` 列表自动过渡）。
+- **整站叙事与局部精修蓝图 Skill（按需加载）**：新增 `landing-narrative-blueprints`（附 SaaS 发布页、本地实体商业、单页微工具、极简画廊 4 份 `references/` 分册）与 `section-craft-patterns`（附导航栏 / Mega Menu 与高质感页脚 2 份 `references/` 分册），同时扩展 `DesignInspirationBrief` 支持可选 `narrativeSections` 与 `motionPrimitives` 字段。
+- **独特视觉风格包与官方设计组件 MCP 预设**：新增 `ui-style-neo-brutalist`（新粗野风）与 `ui-style-pixel-ascii-lab`（像素 ASCII 实验工坊）两套内置风格包并接入 `VisualStylePicker`；插件市场新增 Magic UI 官方 `@magicuidesign/mcp` 连接器预设模板供按需启用。
+
+## v0.17.0
+
+- **L1 二级可视化库按需懒加载**：独立打包 `echarts`、`d3`、`three`、`leaflet`（含 `leaflet.css`）至 `/sandbox/ext/`，仅当工程源码实际导入时按需加载，不增加常规项目首屏 `vendor.js` 体积。
+- **L2 全栈后端实时运行态与安全反代**：新增 `FullstackRuntimeManager` 与 `/api/runtime/*` 接口，支持 `node-ts`、`python-fastapi`、`go-gin` 全栈版本一键启停（优先 Docker 容器隔离，回退本机受控回环子进程，并发上限 3 个、闲置 15 分钟自动回收）；为隔离 `null` 源预览 iframe 引入 128 位临时能力令牌反代通道（`/api/runtime/:sessionId/proxy/:token/*`）并收紧 CSP `connect-src`；前端新增 `FullstackRuntimeDrawer` 实时查看后端日志与 API 请求追踪，管理后台支持 `enableFullstackRuntime` 热开关。
+- **L3 GitHub 一键建仓推送与 Docker 部署脚手架**：ZIP / GitHub 导出自动补齐 `.dockerignore`、多阶段生产 `Dockerfile` 与全栈 `docker-compose.yml`（绝不覆盖用户自定义文件）；新增 `DeployExportModal` 与 `POST /api/sessions/:sessionId/versions/:versionId/export-github`，通过 GitHub Git Data API 原子建仓并推送完整工程（PAT 仅单次内存使用，绝不落盘或记日志）。
+
+## v0.16.0
+
+- **Figma 级设计直调与 AST 级源码写回（Design Mode）**：编译期升级为 `path:line:col` 精确行列源码定位，新增沙箱双向设计直调桥接（点击选中、双击内联 `contentEditable` 改文案、60fps 样式与 CSS 变量实时预览）；实现 `designAstWriter.ts` 支持同行多元素列消歧、`tailwind-merge` 语义替换、`cn(...)` 合并、纯文本安全改写（保护 `{expr}` 表达式）及 `:root`/`.dark` 变量更新。
+- **设计检查器与全局 Theme Studio**：新增 `DesignInspectorPanel` 与 `ThemeStudioPanel`，支持直接调整字体、字号、色彩、间距、圆角与全局主题预设并热写回草稿源码。
+
+## v0.15.0
+
+- **服务端双视口视觉自审（Render Critic + `axe-core`）**：编译通过后在无头 Chrome 中执行桌面（1440×900）与移动（390×844）双视口真实渲染，检测白屏、破图、横向溢出与 `axe-core` WCAG AA 对比度问题，支持可选多模态视觉模型打分并自动触发最多 1 轮静默修补；管理后台支持 `enableRenderCritic` 与 `enableRenderCriticVision` 热开关，前端同步新增严重视觉硬伤兜底自愈。
+- **结构化设计蓝图预检与并行预拉图**：Thinker Brief 升级输出结构化 `snap-design-brief`（视觉原型、令牌、组件树与媒体计划），并在执行写码前并行预拉取最多 3 张真实图片素材。
+- **局部改码 Fast Apply 提速**：虚拟工作区新增 `multi_patch_file`、`replace_lines` 与唯一去空白行容错补丁匹配；识别到局部精准修改提示时自动跳过重规划阶段以降低首字延迟。
+
+## v0.14.0
+
+- **内置 26 个标准 `shadcn/ui` 组件底座与生态扩容**：新增 `packages/sandbox-ui-kit` 预打包 26 个 Radix UI + Tailwind v4 组件为 `ui-kit.js`（共享唯一 React 19 实例），扩展白名单包含 `class-variance-authority`、`@tanstack/react-table`、`canvas-confetti`、`embla-carousel-react`、`sonner`、`cmdk`、`vaul`，ZIP 导出自动递归物化所引用的内置组件源码与依赖。
+- **AI 视觉媒体素材引擎**：新增独立加密生图与图库配置（OpenAI Images 兼容 / Unsplash / Pexels）、`AdminMediaServiceCard` 管理面板与 `generate_image` / `search_stock_image` Agent 工具（单轮上限 6 张、SSRF 与图片魔数校验、持久化为 `/__snap_asset__/...`）。
+- **离线分片中文字体与 12 组视觉基准套件**：集成 `Noto Sans SC` / `Noto Serif SC` 202 片按需加载 WOFF2 分片字体与后台开关；新增 `evals/ui-benchmark/` 12 组跨领域无头 Chrome 自动验收套件。
+
+## v0.13.0
+
+- **离线拉丁字体底座、Tailwind v4 语义令牌与质量门禁**：预打包 5 组 7 个拉丁 WOFF2 字体，内置 Tailwind v4 `@custom-variant dark` 与 shadcn 语义变量、离线占位图 `/placeholder.svg`、沙箱 `visual_health` 巡检、输入区 `VisualStylePicker` 风格选择器、5 项静态视觉质量门禁及跨源素材 ORB 响应头修复。
+
 ## v0.12.1
 
 - **品牌图标改回原有六边形标识**：站点图标（`favicon.svg`、`favicon.ico`、`favicon-32x32.png`、`apple-touch-icon.png`、`icon-192.png`、`icon-512.png`）由 v0.12.0 发布时的渐变「S」图标，改回应用原有的黑底圆角方块 + 白色六边形（中间竖线）品牌标识，浏览器标签页与站内 Logo 保持一致。

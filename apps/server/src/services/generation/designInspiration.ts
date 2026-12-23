@@ -35,6 +35,8 @@ export interface DesignInspirationBrief {
     mono?: string;
   };
   uiKitComponents: string[];
+  motionPrimitives?: string[];
+  narrativeSections?: string[];
   componentTree: string[];
   mediaPlan: DesignMediaPlanItem[];
 }
@@ -180,6 +182,25 @@ export function parseDesignInspirationBrief(rawText: string): {
         ).slice(0, 16)
       : [];
 
+    const motionPrimitives = Array.isArray(parsed.motionPrimitives)
+      ? Array.from(
+          new Set(
+            parsed.motionPrimitives
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .map((x) =>
+                x.trim().toLowerCase().replace(/^@\/components\/motion\//, '').slice(0, 40),
+              ),
+          ),
+        ).slice(0, 4)
+      : [];
+
+    const narrativeSections = Array.isArray(parsed.narrativeSections)
+      ? parsed.narrativeSections
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim().slice(0, 64))
+          .slice(0, 10)
+      : [];
+
     const componentTree = Array.isArray(parsed.componentTree)
       ? parsed.componentTree
           .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -231,6 +252,8 @@ export function parseDesignInspirationBrief(rawText: string): {
         ...(tokens ? { tokens } : {}),
         ...(typography ? { typography } : {}),
         uiKitComponents,
+        ...(motionPrimitives.length > 0 ? { motionPrimitives } : {}),
+        ...(narrativeSections.length > 0 ? { narrativeSections } : {}),
         componentTree,
         mediaPlan,
       },

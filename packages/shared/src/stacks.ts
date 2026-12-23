@@ -23,6 +23,10 @@ export const SANDBOX_VENDOR_PACKAGES = [
   'sonner',
   'cmdk',
   'vaul',
+  '@number-flow/react',
+  '@formkit/auto-animate',
+  '@formkit/auto-animate/react',
+  '@formkit/auto-animate/vue',
 ] as const;
 
 // 二级按需懒加载沙箱扩展包（独立打包于 /sandbox/ext/<pkg>.js，仅当用户源码实际 import 时按需注入，零膨胀首屏 vendor.js）
@@ -67,12 +71,33 @@ export const SANDBOX_UI_KIT_COMPONENTS = [
 
 export type SandboxUiKitComponent = (typeof SANDBOX_UI_KIT_COMPONENTS)[number];
 
+// 内置 14 个开源 MIT 动效与质感组件（Magic UI / Motion Primitives / Cult UI），经 @/components/motion/* 零配置导入
+export const SANDBOX_MOTION_COMPONENTS = [
+  'animated-background',
+  'bento-grid',
+  'blur-fade',
+  'border-beam',
+  'dock',
+  'dot-pattern',
+  'grid-pattern',
+  'magic-card',
+  'marquee',
+  'number-ticker',
+  'shimmer-button',
+  'text-effect',
+  'texture-card',
+  'tilt',
+] as const;
+
+export type SandboxMotionComponent = (typeof SANDBOX_MOTION_COMPONENTS)[number];
+
 export const SANDBOX_UI_KIT_UTILS_KEY = 'lib/utils' as const;
 
 const SANDBOX_UI_KIT_COMPONENT_SET = new Set<string>(SANDBOX_UI_KIT_COMPONENTS);
+const SANDBOX_MOTION_COMPONENT_SET = new Set<string>(SANDBOX_MOTION_COMPONENTS);
 
 /**
- * 将 `@/components/ui/<name>` 或 `@/lib/utils` 归一化为内置 UI Kit 模块键（工作区同名文件始终优先生效）。
+ * 将 `@/components/ui/<name>`、`@/components/motion/<name>` 或 `@/lib/utils` 归一化为内置 UI Kit 模块键（工作区同名文件始终优先生效）。
  * 未命中内置模块时返回 null。
  */
 export function resolveBuiltinUiKitImport(specifier: string): string | null {
@@ -88,6 +113,12 @@ export function resolveBuiltinUiKitImport(specifier: string): string | null {
     const slug = withoutAlias.slice('components/ui/'.length);
     if (SANDBOX_UI_KIT_COMPONENT_SET.has(slug)) {
       return `components/ui/${slug}`;
+    }
+  }
+  if (withoutAlias.startsWith('components/motion/')) {
+    const slug = withoutAlias.slice('components/motion/'.length);
+    if (SANDBOX_MOTION_COMPONENT_SET.has(slug)) {
+      return `components/motion/${slug}`;
     }
   }
   return null;

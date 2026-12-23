@@ -95,3 +95,60 @@ export default function App() {
   assert.ok(byPath.has('frontend/src/lib/utils.ts'));
   assert.ok(byPath.has('frontend/package.json'));
 });
+
+test('augmentExportFilesWithScaffold materializes MIT motion primitives transitively and adds animation dependencies & keyframes', () => {
+  const appTsx = `import React from 'react';
+import NumberFlow from '@number-flow/react';
+import { useAutoAnimate } from '@formkit/auto-animate/react';
+import { BentoGrid, BentoCard } from '@/components/motion/bento-grid';
+import { MagicCard } from '@/components/motion/magic-card';
+import { Marquee } from '@/components/motion/marquee';
+import { TextEffect } from '@/components/motion/text-effect';
+import { TextureCard } from '@/components/motion/texture-card';
+
+export default function App() {
+  const [listRef] = useAutoAnimate<HTMLDivElement>();
+  return (
+    <div ref={listRef} className="min-h-screen bg-background text-foreground p-6">
+      <TextEffect>SnapBuild 2.0</TextEffect>
+      <NumberFlow value={1280} />
+      <Marquee><span>Partner A</span></Marquee>
+      <MagicCard><TextureCard>Card</TextureCard></MagicCard>
+      <BentoGrid>
+        <BentoCard name="Fast" description="Instant preview" href="#" cta="Try" className="col-span-3" background={<div />} Icon={() => null} />
+      </BentoGrid>
+    </div>
+  );
+}
+`;
+
+  const exported = augmentExportFilesWithScaffold({
+    files: [{ path: 'src/App.tsx', content: appTsx }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    entryFile: 'src/App.tsx',
+    title: 'Motion Kit Showcase',
+  });
+
+  const byPath = new Map(exported.map((f) => [f.path, String(f.content)]));
+  assert.ok(byPath.has('src/components/motion/bento-grid.tsx'));
+  assert.ok(byPath.has('src/components/motion/magic-card.tsx'));
+  assert.ok(byPath.has('src/components/motion/marquee.tsx'));
+  assert.ok(byPath.has('src/components/motion/text-effect.tsx'));
+  assert.ok(byPath.has('src/components/motion/texture-card.tsx'));
+  // bento-grid 传递依赖 button 与 lib/utils
+  assert.ok(byPath.has('src/components/ui/button.tsx'));
+  assert.ok(byPath.has('src/lib/utils.ts'));
+
+  const pkgJson = JSON.parse(byPath.get('package.json') ?? '{}') as {
+    dependencies: Record<string, string>;
+  };
+  assert.ok(pkgJson.dependencies['framer-motion']);
+  assert.ok(pkgJson.dependencies['@number-flow/react']);
+  assert.ok(pkgJson.dependencies['@formkit/auto-animate']);
+  assert.ok(pkgJson.dependencies['lucide-react']);
+
+  const indexCss = byPath.get('src/index.css') ?? '';
+  assert.match(indexCss, /@keyframes marquee/);
+  assert.match(indexCss, /--animate-shimmer-slide/);
+});

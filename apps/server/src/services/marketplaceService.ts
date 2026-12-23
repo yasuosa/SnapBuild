@@ -129,6 +129,25 @@ function buildBuiltinCatalog(): PluginManifest[] {
       },
     },
     {
+      id: 'mcp-magicui-stdio',
+      kind: 'mcp',
+      name: 'Magic UI 官方组件库 MCP（MIT）',
+      description:
+        '接入 Magic UI 官方 @magicuidesign/mcp 服务，按需查询 150+ MIT 开源 React/Tailwind/Motion 动效组件源码与用法（需开启本地 STDIO MCP 并联网）。',
+      version: '1.0.0',
+      author: 'Magic UI / SnapBuild Curated',
+      tags: ['MCP', 'UI组件', '动效', 'MIT'],
+      homepage: 'https://magicui.design',
+      permissions: ['network'],
+      mcpPreset: {
+        slug: 'magicui-components',
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@magicuidesign/mcp@latest'],
+        approvalPolicy: 'write_only',
+      },
+    },
+    {
       id: 'mcp-local-stdio-demo',
       kind: 'mcp',
       name: '本地 MCP Everything 调试模板（stdio）',
