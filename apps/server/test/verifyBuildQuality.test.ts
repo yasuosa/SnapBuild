@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { VirtualWorkspace } from '../src/agent/virtualWorkspace.ts';
+import { autoFormatDenseWorkspaceFiles } from '../src/services/codeFormatter.ts';
 import { verifyBuild } from '../src/services/verifyBuild.ts';
 
 test('Check 1: blocks minified single-line JSX in agent mode, warns in warn_only mode', async () => {
@@ -99,6 +101,55 @@ test('Check 1 zero-false-positive: normal multi-line Tailwind JSX with occasiona
     qualityMode: 'agent',
   });
   assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
+});
+
+test('Prettier autoFormatDenseWorkspaceFiles expands minified TSX in place so verify_build passes without LLM rewrite', async () => {
+  const repeatedCards = Array.from(
+    { length: 28 },
+    (_, i) =>
+      `<div key={${i}} className="p-4 rounded-xl bg-card"><h3 className="text-lg font-semibold">菜品${i}</h3><p className="text-sm text-muted-foreground">现点现做风味浓郁</p></div>`,
+  ).join('');
+  const minifiedApp = [
+    `import React from 'react';`,
+    `export default function App() { const items = [1,2,3]; const label = 'ok'; void items; void label; return <div className="min-h-screen bg-background text-foreground p-6">${repeatedCards}</div>; }`,
+  ].join('\n');
+
+  const workspace = new VirtualWorkspace([{ path: 'src/App.tsx', content: minifiedApp }]);
+
+  // 1. 格式化前直接 verifyBuild 会命中 [QUALITY:MINIFIED]
+  const beforeRes = await verifyBuild({
+    files: workspace.getFileMap(),
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(beforeRes.ok, false);
+
+  // 2. 自动格式化在原文件上原地展开多行缩进，无需 LLM 重写
+  const fmtRes = await autoFormatDenseWorkspaceFiles(workspace);
+  assert.equal(fmtRes.formatted.length, 1);
+  assert.equal(fmtRes.formatted[0].path, 'src/App.tsx');
+  assert.equal(fmtRes.formatted[0].beforeLines, 2);
+  assert.ok(fmtRes.formatted[0].afterLines > 80, `expected > 80 lines, got ${fmtRes.formatted[0].afterLines}`);
+
+  // 3. 格式化后立刻通过 verifyBuild（0 错误 0 警告）
+  const afterRes = await verifyBuild({
+    files: workspace.getFileMap(),
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+    autoFormattedPaths: fmtRes.formattedPaths,
+  });
+  assert.equal(afterRes.ok, true, `unexpected errors: ${afterRes.errors.join('; ')}`);
+  assert.equal(afterRes.errors.length, 0);
+  assert.equal(afterRes.warnings.length, 0);
+
+  // 4. 语法错误文件不会导致格式化器崩溃，安全留给 esbuild 报错
+  const brokenWs = new VirtualWorkspace([
+    { path: 'src/App.tsx', content: `export default function App() { return <div>${'<span>x</span>'.repeat(120)}` },
+  ]);
+  const brokenFmt = await autoFormatDenseWorkspaceFiles(brokenWs);
+  assert.equal(brokenFmt.formatted.length, 0);
 });
 
 test('Check 2: blocks unguarded fullstack localhost fetch and passes when IS_OFFLINE_SANDBOX guard is present', async () => {
