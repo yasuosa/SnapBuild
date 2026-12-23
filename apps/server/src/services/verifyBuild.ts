@@ -88,8 +88,8 @@ const NETWORK_CALL_RE = /\b(?:fetch|EventSource|WebSocket)\s*\(/;
 function stripBlobLiteralsForLineMetrics(source: string): string {
   return source
     .replace(/data:[a-z0-9.+-]+\/[a-z0-9.+-]+[^"'`\s)]*/gi, 'data:BLOB')
-    .replace(/\bd\s*=\s*(?:"[^"]{40,}"|'[^']{40,}'|\{`[^`]{40,}`\})/g, 'd="SVG_PATH"')
-    .replace(/\bpoints\s*=\s*(?:"[^"]{40,}"|'[^']{40,}')/g, 'points="SVG_POINTS"');
+    .replace(/\bd\s*=\s*(?:"[^"\r\n]{40,}"|'[^'\r\n]{40,}'|\{`[^`\r\n]{40,}`\})/g, 'd="SVG_PATH"')
+    .replace(/\bpoints\s*=\s*(?:"[^"\r\n]{40,}"|'[^'\r\n]{40,}')/g, 'points="SVG_POINTS"');
 }
 
 function stripJsComments(source: string): string {
@@ -166,30 +166,53 @@ export function runStaticQualityChecks(
     const isCssFile = lower.endsWith('.css');
     const isMarkupFile = /\.(?:tsx|jsx|vue|html)$/i.test(lower);
 
-    // 1. 单行压缩 / 畸形密排文件守卫
+    // 1. 单行压缩 / 畸形密排文件守卫（避免误伤正常多行 Tailwind 长行，并精确报告违规行号）
     if ((isCodeFile || isCssFile) && !/\.min\.(?:js|css)$/i.test(lower)) {
       const cleaned = stripBlobLiteralsForLineMetrics(content);
       const byteLen = Buffer.byteLength(cleaned, 'utf8');
       if (byteLen > 2000) {
-        const nonEmptyLines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
-        const lineCount = Math.max(1, nonEmptyLines.length);
+        const rawLines = cleaned.split(/\r?\n/);
+        const nonEmptyEntries: Array<{ lineNo: number; line: string }> = [];
+        for (let i = 0; i < rawLines.length; i++) {
+          const line = rawLines[i] ?? '';
+          if (line.trim().length > 0) {
+            nonEmptyEntries.push({ lineNo: i + 1, line });
+          }
+        }
+        const lineCount = Math.max(1, nonEmptyEntries.length);
         const avgChars = Math.round(cleaned.length / lineCount);
-        const compressedLongLines = nonEmptyLines.filter(
-          (line) =>
-            line.length > 500 &&
-            (/(?:;\s*(?:const|let|var|return|function|export|import|if|for)\b|<\/[A-Za-z][^>]*>\s*<[A-Za-z])/.test(
+        const compressedLongLines = nonEmptyEntries.filter(
+          ({ line }) =>
+            line.length > 900 &&
+            (/(?:;\s*(?:const|let|var|return|function|export|import|if|for)\b|(?:<\/[A-Za-z][^>]*>\s*<[A-Za-z][^>]*>){3,})/.test(
               line,
             ) ||
               (isCssFile && (line.match(/\{[^}]+\}/g)?.length ?? 0) >= 4)),
         );
+        const isWholeFileDense = avgChars > 180 && hasCodeCompressionSignal(cleaned, filePath);
         const isMinified =
-          (avgChars > 160 && hasCodeCompressionSignal(cleaned, filePath)) ||
+          isWholeFileDense ||
           compressedLongLines.length >= 2 ||
-          (compressedLongLines.length >= 1 && lineCount <= 30);
+          (compressedLongLines.length >= 1 && lineCount <= 35);
 
         if (isMinified) {
+          const offendingLines = (
+            compressedLongLines.length > 0
+              ? compressedLongLines
+              : [...nonEmptyEntries]
+                  .filter((e) => e.line.length >= 240)
+                  .sort((a, b) => b.line.length - a.line.length)
+          ).slice(0, 5);
+          const lineLocHint =
+            offendingLines.length > 0
+              ? `；超长行：${offendingLines.map((e) => `L${e.lineNo}(${e.line.length}字符)`).join('、')}`
+              : '';
+          const fixAction =
+            !isWholeFileDense && offendingLines.length > 0
+              ? '请仅使用 `replace_lines` 或 `patch_file` 对上述超长行拆行，无需重写整个文件。'
+              : '请重新格式化为清晰的多行缩进代码，并按职责拆分独立组件或数据模块。';
           pushBlockingOrWarn(
-            `[QUALITY:MINIFIED] ${filePath} 疑似被压缩成超长单行（${byteLen} 字节 / ${lineCount} 行，均行 ${avgChars} 字符）。请重新格式化为清晰的多行缩进代码，并按职责拆分独立组件或数据模块。`,
+            `[QUALITY:MINIFIED] ${filePath} 疑似被压缩成超长单行（${byteLen} 字节 / ${lineCount} 行，均行 ${avgChars} 字符${lineLocHint}）。${fixAction}`,
             true,
           );
         }

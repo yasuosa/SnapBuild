@@ -20,7 +20,7 @@ test('Check 1: blocks minified single-line JSX in agent mode, warns in warn_only
     qualityMode: 'agent',
   });
   assert.equal(agentRes.ok, false);
-  assert.ok(agentRes.errors.some((e) => e.includes('[QUALITY:MINIFIED]')));
+  assert.ok(agentRes.errors.some((e) => e.includes('[QUALITY:MINIFIED]') && /L2\(\d+字符\)/.test(e)));
 
   const warnRes = await verifyBuild({
     files: [{ path: 'src/App.tsx', content: minifiedApp }],
@@ -62,6 +62,43 @@ export default function App() {
   });
   assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
   assert.equal(res.warnings.length, 0, `unexpected warnings: ${res.warnings.join('; ')}`);
+});
+
+test('Check 1 zero-false-positive: normal multi-line Tailwind JSX with occasional ~580-char lines passes cleanly', async () => {
+  const normalLines = Array.from(
+    { length: 45 },
+    (_, i) =>
+      `        <div key={${i}} className="rounded-xl bg-[#faf6f0] p-4 text-sm text-[#1f1915]">单品风味描述 ${i}</div>`,
+  );
+  // 模拟 React + Tailwind 页面中偶发的 2 条 560+ 字符内联按钮/头部行（不应被误判为单行压缩文件）
+  const longTailwindLine1 =
+    '        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#e8dfd2] bg-[#faf6f0]/95 px-6 py-4 backdrop-blur"><a href="#top" className="font-serif text-2xl tracking-tight text-[#1f1915]">山隅咖啡烘焙旗舰店</a><nav className="flex items-center gap-6 text-sm text-[#5c5047]"><a href="#beans" className="hover:text-[#c25934]">当季单品</a><a href="#story" className="hover:text-[#c25934]">烘焙理念</a><button type="button" className="rounded-full bg-[#1f1915] px-4 py-2 text-xs font-medium text-[#faf6f0]">购物袋</button></nav></header>';
+  const longTailwindLine2 =
+    '        <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#e8dfd2] bg-[#f3ece2] px-6 py-5 shadow-xs"><span className="font-serif text-xl tracking-tight text-[#1f1915]">埃塞俄比亚耶加雪菲水洗 G1 · 2026 当季微批次</span><span className="rounded-full bg-[#efe4d5] px-3 py-1 text-xs tracking-widest text-[#c25934]">浅烘 · 柑橘与白桃尾韵</span><button type="button" className="rounded-full bg-[#c25934] px-5 py-2.5 text-xs font-semibold text-white hover:opacity-90 transition-opacity cursor-pointer">查看风味雷达与冲煮参数</button></div>';
+
+  const app = [
+    `import React from 'react';`,
+    `export default function App() {`,
+    `  return (`,
+    `    <main className="min-h-screen bg-[#faf6f0] text-[#1f1915] p-6">`,
+    longTailwindLine1,
+    longTailwindLine2,
+    ...normalLines,
+    `    </main>`,
+    `  );`,
+    `}`,
+  ].join('\n');
+
+  assert.ok(longTailwindLine1.length > 500 && longTailwindLine1.length < 700);
+  assert.ok(longTailwindLine2.length > 500 && longTailwindLine2.length < 700);
+
+  const res = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: app }],
+    frontendStack: 'react-ts',
+    backendStack: 'none',
+    qualityMode: 'agent',
+  });
+  assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
 });
 
 test('Check 2: blocks unguarded fullstack localhost fetch and passes when IS_OFFLINE_SANDBOX guard is present', async () => {
