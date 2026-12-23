@@ -67,6 +67,14 @@ export interface StyleDirectionPreviewContent {
   cards: Array<{ title: string; subtitle: string; tag?: string }>;
 }
 
+export interface StyleDirectionMediaPlanItem {
+  slot: string;
+  mode: 'generate' | 'stock';
+  promptOrQuery: string;
+  aspectRatio: '1:1' | '16:9' | '4:3' | '3:4';
+  style?: string;
+}
+
 export interface StyleDirectionCardOption {
   id: string;
   name: string;
@@ -83,6 +91,7 @@ export interface StyleDirectionCardOption {
   preview: StyleDirectionPreviewContent;
   styleSkillSlug?: string;
   motionPrimitives?: string[];
+  mediaPlan?: StyleDirectionMediaPlanItem[];
 }
 
 export interface StyleDirectionSelectionOverride {

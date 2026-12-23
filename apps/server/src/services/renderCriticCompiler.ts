@@ -365,48 +365,119 @@ function buildTailwindConfigCss(): string {
 
 const VIRTUAL_ASSET_URL_RE =
   /\/__snap_asset__\/([a-zA-Z0-9_-]+)\/([0-9a-f]{32}\.[a-z0-9]{2,6})/gi;
-const PLACEHOLDER_SVG_URL_RE = /(['"(=\s]|^)(\/placeholder\.svg(?:\?[^"'\s)<>\\]*)?)/gi;
+const PLACEHOLDER_SVG_URL_RE =
+  /(['"(=\s]|^)(\/placeholder\.svg(?:\?(?:\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]{1,6}\}|[^"'\s)<>\\])*)?)/gi;
+
+const CRITIC_PLACEHOLDER_TONES: Record<
+  string,
+  { bg1: string; bg2: string; stroke: string; accent: string; fg: string; muted: string }
+> = {
+  dark: { bg1: '#141418', bg2: '#0b0b0f', stroke: '#27272e', accent: '#52525b', fg: '#e4e4e7', muted: '#71717a' },
+  light: { bg1: '#f5f5f4', bg2: '#e7e5e4', stroke: '#d6d3d1', accent: '#a8a29e', fg: '#292524', muted: '#78716c' },
+  warm: { bg1: '#f7efe5', bg2: '#ebd9c6', stroke: '#d8bea3', accent: '#c25934', fg: '#2c1e16', muted: '#7c5d47' },
+  editorial: { bg1: '#f3f1ec', bg2: '#e6e2d8', stroke: '#ccc5b7', accent: '#8c7a6b', fg: '#1c1917', muted: '#78716c' },
+  sage: { bg1: '#edf2ea', bg2: '#dce6d7', stroke: '#bfd0b7', accent: '#3f624d', fg: '#1f2e24', muted: '#5c7263' },
+  ocean: { bg1: '#0f172a', bg2: '#0c2340', stroke: '#1e3a5f', accent: '#38bdf8', fg: '#e0f2fe', muted: '#7dd3fc' },
+  amber: { bg1: '#1f160c', bg2: '#130e08', stroke: '#3f2e18', accent: '#f59e0b', fg: '#fef3c7', muted: '#d97706' },
+  rose: { bg1: '#fdf2f4', bg2: '#fce4e8', stroke: '#f5c2cc', accent: '#e11d48', fg: '#3b101d', muted: '#9f4a60' },
+  neon: { bg1: '#0b0a16', bg2: '#140f2d', stroke: '#2b225a', accent: '#22d3ee', fg: '#ecfeff', muted: '#818cf8' },
+  mono: { bg1: '#18181b', bg2: '#09090b', stroke: '#2e2e34', accent: '#a1a1aa', fg: '#fafafa', muted: '#71717a' },
+};
+
+function decodeJsUnicodeEscapes(input: string): string {
+  if (!input.includes('\\u')) return input;
+  return input
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+}
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function buildPlaceholderDataUri(rawUrl: string, theme: 'dark' | 'light'): string {
+  const decodedUrl = decodeJsUnicodeEscapes(rawUrl);
   let width = 800;
   let height = 500;
-  let label = 'Visual Preview';
+  let rawLabel = '';
+  let rawTone = '';
   try {
-    const parsed = new URL(rawUrl, 'https://placeholder.local');
-    const w = Number(parsed.searchParams.get('width') ?? parsed.searchParams.get('w'));
-    const h = Number(parsed.searchParams.get('height') ?? parsed.searchParams.get('h'));
+    const qIndex = decodedUrl.indexOf('?');
+    const rawQuery = qIndex >= 0 ? decodedUrl.slice(qIndex + 1).replace(/&amp;/gi, '&') : '';
+    const params = new URLSearchParams(rawQuery);
+    const w = Number(params.get('width') ?? params.get('w'));
+    const h = Number(params.get('height') ?? params.get('h'));
     if (Number.isFinite(w) && w >= 40 && w <= 2400) width = Math.round(w);
     if (Number.isFinite(h) && h >= 40 && h <= 2400) height = Math.round(h);
-    const rawLabel =
-      parsed.searchParams.get('query') ??
-      parsed.searchParams.get('label') ??
-      parsed.searchParams.get('text') ??
-      '';
-    if (rawLabel.trim()) {
-      label = rawLabel.trim().slice(0, 40).replace(/[<>&"']/g, '');
-    }
+    rawLabel = (
+      params.get('label') ??
+      params.get('text') ??
+      params.get('title') ??
+      params.get('query') ??
+      ''
+    )
+      .trim()
+      .slice(0, 36);
+    rawTone = (params.get('tone') ?? params.get('bg') ?? '').trim().toLowerCase();
   } catch {
     // 忽略解析异常，使用默认占位图尺寸
   }
-  const bg1 = theme === 'dark' ? '#18181b' : '#f4f4f5';
-  const bg2 = theme === 'dark' ? '#09090b' : '#e4e4e7';
-  const fg = theme === 'dark' ? '#a1a1aa' : '#52525b';
-  const stroke = theme === 'dark' ? '#27272a' : '#d4d4d8';
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><rect x="1" y="1" width="${width - 2}" height="${height - 2}" fill="none" stroke="${stroke}" stroke-width="1"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="${fg}" font-family="sans-serif" font-size="${Math.max(14, Math.min(28, Math.round(width / 24)))}">${label}</text></svg>`;
+
+  const label = rawLabel || `${width} × ${height}`;
+  const palette =
+    CRITIC_PLACEHOLDER_TONES[rawTone] ??
+    (theme === 'dark' ? CRITIC_PLACEHOLDER_TONES.dark : CRITIC_PLACEHOLDER_TONES.light);
+  const cx = Math.round(width / 2);
+  const cy = Math.round(height / 2);
+  const minSide = Math.min(width, height);
+  const titleSize = Math.max(13, Math.min(24, Math.round(minSide * 0.044)));
+  const subSize = Math.max(10, Math.min(12, Math.round(titleSize * 0.58)));
+  const lineW = Math.max(28, Math.min(56, Math.round(width * 0.07)));
+
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+    `<defs>`,
+    `<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette.bg1}"/><stop offset="100%" stop-color="${palette.bg2}"/></linearGradient>`,
+    `<radialGradient id="glowA" cx="22%" cy="18%" r="65%"><stop offset="0%" stop-color="${palette.accent}" stop-opacity="0.22"/><stop offset="100%" stop-color="${palette.accent}" stop-opacity="0"/></radialGradient>`,
+    `<radialGradient id="glowB" cx="82%" cy="84%" r="60%"><stop offset="0%" stop-color="${palette.accent}" stop-opacity="0.14"/><stop offset="100%" stop-color="${palette.accent}" stop-opacity="0"/></radialGradient>`,
+    `</defs>`,
+    `<rect width="100%" height="100%" fill="url(#g)"/>`,
+    `<rect width="100%" height="100%" fill="url(#glowA)"/>`,
+    `<rect width="100%" height="100%" fill="url(#glowB)"/>`,
+    `<rect x="16" y="16" width="${Math.max(1, width - 32)}" height="${Math.max(1, height - 32)}" rx="12" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.55"/>`,
+    `<line x1="${cx - Math.round(lineW / 2)}" y1="${cy - Math.round(titleSize * 1.05)}" x2="${cx + Math.round(lineW / 2)}" y2="${cy - Math.round(titleSize * 1.05)}" stroke="${palette.accent}" stroke-width="1.5" stroke-linecap="round" opacity="0.7"/>`,
+    `<text x="${cx}" y="${cy + Math.round(titleSize * 0.25)}" text-anchor="middle" fill="${palette.fg}" font-family="Plus Jakarta Sans,Noto Sans SC,-apple-system,sans-serif" font-size="${titleSize}" font-weight="600" letter-spacing="0.02em">${escapeXmlText(label)}</text>`,
+    rawLabel
+      ? `<text x="${cx}" y="${cy + Math.round(titleSize * 0.25) + subSize + 10}" text-anchor="middle" fill="${palette.muted}" font-family="JetBrains Mono,ui-monospace,monospace" font-size="${subSize}" opacity="0.8">${width} × ${height}</text>`
+      : '',
+    `</svg>`,
+  ].join('');
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function rewritePlaceholderSvgUrls(source: string, theme: 'dark' | 'light'): string {
+  if (!source.includes('/placeholder.svg')) return source;
+  return source.replace(PLACEHOLDER_SVG_URL_RE, (_m, prefix: string, url: string) => {
+    return `${prefix}${buildPlaceholderDataUri(url, theme)}`;
+  });
 }
 
 function rewriteSandboxAssetUrls(source: string, origin: string, theme: 'dark' | 'light'): string {
   const safeOrigin = origin.replace(/\/+$/, '');
-  let out = source.includes('/__snap_asset__/')
+  const out = source.includes('/__snap_asset__/')
     ? source.replace(VIRTUAL_ASSET_URL_RE, `${safeOrigin}/api/public/assets/$1/$2`)
     : source;
-  if (out.includes('/placeholder.svg')) {
-    out = out.replace(PLACEHOLDER_SVG_URL_RE, (_m, prefix: string, url: string) => {
-      return `${prefix}${buildPlaceholderDataUri(url, theme)}`;
-    });
-  }
-  return out;
+  return rewritePlaceholderSvgUrls(out, theme);
 }
 
 function buildCspContent(origin: string, allowEval: boolean): string {
@@ -511,6 +582,35 @@ function buildCriticObserverScript(): string {
   return `
 (function() {
   window.__SNAP_SANDBOX__ = true;
+  (function installSandboxStorageShim() {
+    function createMemoryStorage() {
+      var store = Object.create(null);
+      return {
+        get length() { return Object.keys(store).length; },
+        key: function(i) { var ks = Object.keys(store); return i >= 0 && i < ks.length ? ks[i] : null; },
+        getItem: function(k) { var key = String(k); return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null; },
+        setItem: function(k, v) { store[String(k)] = String(v); },
+        removeItem: function(k) { delete store[String(k)]; },
+        clear: function() { store = Object.create(null); }
+      };
+    }
+    ['localStorage', 'sessionStorage'].forEach(function(prop) {
+      try {
+        var s = window[prop];
+        var probe = '__snap_probe__';
+        s.setItem(probe, '1');
+        s.removeItem(probe);
+      } catch (_) {
+        try {
+          Object.defineProperty(window, prop, {
+            configurable: true,
+            enumerable: true,
+            value: createMemoryStorage()
+          });
+        } catch (__) {}
+      }
+    });
+  })();
   window.__SNAP_CRITIC_ERRORS__ = [];
   window.__SNAP_CRITIC_CSP__ = [];
   window.__SNAP_CRITIC_READY__ = false;
@@ -789,14 +889,16 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
           collectedCss.set(args.path, source);
           return { contents: '', loader: 'js' };
         }
+        // 在 esbuild 将非 ASCII 字符转为 \uXXXX 前重写 /placeholder.svg，与前端沙箱保持 100% 同源
+        const preprocessed = rewritePlaceholderSvgUrls(source, detectedTheme);
         if (args.path.toLowerCase().endsWith('.json')) {
-          return { contents: source, loader: 'json' };
+          return { contents: preprocessed, loader: 'json' };
         }
         if (args.path.toLowerCase().endsWith('.vue')) {
-          const sfc = transformVueSfc(source, args.path, { collectedCss });
+          const sfc = transformVueSfc(preprocessed, args.path, { collectedCss });
           return { contents: sfc.code, loader: sfc.loader, resolveDir: `/${dirname(args.path)}` };
         }
-        return { contents: source, loader: getLoader(args.path), resolveDir: `/${dirname(args.path)}` };
+        return { contents: preprocessed, loader: getLoader(args.path), resolveDir: `/${dirname(args.path)}` };
       });
     },
   };

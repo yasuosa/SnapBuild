@@ -14,6 +14,7 @@ import {
   Server,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Tablet,
 } from 'lucide-react';
 import type { FullstackRuntimeStatus, VersionFile } from '@snapbuild/shared';
@@ -27,6 +28,14 @@ import { DiffViewer } from '../code/DiffViewer';
 import { DeployExportModal } from '../preview/DeployExportModal';
 import { SandboxPreviewStage } from '../preview/SandboxPreviewStage';
 import { HistoryReadonlyBanner } from '../version/HistoryReadonlyBanner';
+
+const POLISH_TO_V0_PROMPT = [
+  '请对当前版本执行一次【商用成品级视觉与交互精修】，在不推翻现有业务主题的前提下全面升级到旗舰质感：',
+  '1. **真实视觉与去廉价感**：检查页面是否存在手绘简笔画大 SVG、破图、单调空白块或廉价配色；如有，请调用 `generate_image` 并行生成 2~3 张契合品类的真实摄影主视觉/商品图替换，并严格配 `object-cover` 与可读性暗角蒙层。',
+  '2. **首屏构图与中文排版精修**：消除首屏大片无意义空白与中文孤字折行（标题加 `text-balance`、严禁中文 `-webkit-text-stroke` 描边），核查全站正文/按钮/徽章对比度满足 WCAG AA（>=4.5:1）。',
+  '3. **丰满数据与完整微交互**：确保默认数据饱满（6~12 条地道真实内容，拒绝空白战绩/敬请期待/空按钮），补齐详情抽屉/弹窗、筛选搜索与 `sonner` Toast 反馈，并精选 2~3 处内置 `@/components/motion/*` 焦点动效（如 `BlurFade`、`BorderBeam`、`NumberTicker`、`Marquee`）提升高级手感。',
+  '请优先使用增量修补工具完成修改，并确保 `verify_build` 零错误通过。',
+].join('\n');
 
 const VIEWPORT_OPTIONS: Array<{
   id: PreviewViewport;
@@ -59,6 +68,7 @@ export function ArtifactWorkbench() {
   const toggleDesignMode = useWorkspaceStore((s) => s.toggleDesignMode);
   const themeStudioOpen = useWorkspaceStore((s) => s.themeStudioOpen);
   const toggleThemeStudio = useWorkspaceStore((s) => s.toggleThemeStudio);
+  const sendPrompt = useWorkspaceStore((s) => s.sendPrompt);
   const draftFiles = useWorkspaceStore((s) => s.draftFiles);
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
   const allowPublicShares = useWorkspaceStore((s) => s.siteConfig?.allowPublicShares ?? true);
@@ -126,7 +136,16 @@ export function ArtifactWorkbench() {
         fetchingParentIdsRef.current.delete(parentId);
       });
 
-    return () => {
+    const handlePolishVersion = () => {
+    if (!currentSession || !viewingVersionId || isGenerating) return;
+    void sendPrompt(POLISH_TO_V0_PROMPT, {
+      baseVersionId: viewingVersionId,
+      ignoreDraftAttachments: true,
+      modeOverride: 'agent',
+    });
+  };
+
+  return () => {
       cancelled = true;
     };
   }, [
@@ -186,6 +205,15 @@ export function ArtifactWorkbench() {
     } finally {
       setExporting(false);
     }
+  };
+
+  const handlePolishVersion = () => {
+    if (!currentSession || !viewingVersionId || isGenerating) return;
+    void sendPrompt(POLISH_TO_V0_PROMPT, {
+      baseVersionId: viewingVersionId,
+      ignoreDraftAttachments: true,
+      modeOverride: 'agent',
+    });
   };
 
   return (
@@ -254,7 +282,16 @@ export function ArtifactWorkbench() {
             {VIEWPORT_OPTIONS.map((opt) => {
               const Icon = opt.icon;
               const active = viewport === opt.id;
-              return (
+              const handlePolishVersion = () => {
+    if (!currentSession || !viewingVersionId || isGenerating) return;
+    void sendPrompt(POLISH_TO_V0_PROMPT, {
+      baseVersionId: viewingVersionId,
+      ignoreDraftAttachments: true,
+      modeOverride: 'agent',
+    });
+  };
+
+  return (
                 <button
                   key={opt.id}
                   type="button"
@@ -281,6 +318,18 @@ export function ArtifactWorkbench() {
         <div className="flex items-center gap-1.5">
           {rightTab === 'preview' && (
             <>
+              <button
+                type="button"
+                disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}
+                onClick={handlePolishVersion}
+                title="一键精修质感：补齐真实摄影图、修复排版对比度、丰富交互与克制动效"
+                aria-label="一键精修质感"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 text-[11.5px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">精修</span>
+              </button>
+
               <button
                 type="button"
                 disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}

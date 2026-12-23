@@ -9,6 +9,7 @@ import {
 import { getDb } from '../db/index.js';
 import { providerRegistry } from '../llm/registry.js';
 import { siteConfigService } from '../services/siteConfigService.js';
+import { findHeadlessChromePath } from '../services/renderCriticService.js';
 
 export function createHealthRoutes(): Hono {
   const router = new Hono();
@@ -19,6 +20,7 @@ export function createHealthRoutes(): Hono {
       db: 'sqlite',
       activeProviderId: providerRegistry.getActiveProviderId(),
       loadedPlugins: providerRegistry.getLoadedPluginIds(),
+      renderCriticBrowserAvailable: Boolean(findHeadlessChromePath()),
     };
     return c.json(body);
   });

@@ -21,10 +21,11 @@ defaultEnabled: true
    - 优先使用**背景阶梯、留白呼吸感与柔和阴影**建立卡片和区块层级，避免层层嵌套硬边框（`border` 套 `border`）造成的廉价线框感。
 3. **专业排版与中文呼吸感**：
    - 善用离线预打包字体令牌：`font-display`（主视觉/数字标题）、`font-serif` / `font-editorial`（杂志/文艺/品牌叙事）、`font-sans`（正文与界面控件）、`font-mono`（代码、ID 与指标）。
-   - 大标题收紧字距与行高（`tracking-tight leading-tight`），中文正文保持 `leading-relaxed` 与 `max-w-prose` 舒适行宽；所有价格、统计数字、百分比与时间统一加 `tabular-nums`。
-4. **高质量媒体视觉（严禁 Emoji 充当大图/配图）**：
+   - 大标题收紧字距与行高（`tracking-tight leading-tight text-balance`），严禁对中文大标题使用 `-webkit-text-stroke` 描边造成笔画黏连；中文正文保持 `leading-relaxed` 与 `max-w-prose` 舒适行宽；所有价格、统计数字、百分比与时间统一加 `tabular-nums`。
+4. **高质量真实媒体视觉（严禁手绘 SVG 假写真与 Emoji 充当大图）**：
    - **严禁**使用裸 Emoji（如 `🍜`、`🍣`、`🦄`、`👧`）冒充 Hero 大图、菜品照片、商品封面或人物头像。
-   - 图片素材优先级：1）用户已上传的 `/__snap_asset__/...` 原图；2）精心编写的多层渐变/光影/剪影 SVG 艺术组件（配合 `aspect-[16/10]` / `aspect-[4/3]` 与暗角渐变蒙层）；3）离线占位图 `/placeholder.svg?width=800&height=600&label=标题&tone=warm`；小图标统一使用 `lucide-react`。
-5. **真实文案与完整交互细节**：
-   - 严禁出现 `Lorem ipsum`、`Test 123` 以及烂大街占位名（`Northstar`、`北极星`、`Orbit Studio`、`Acme`、`Nexus`、`Aura`、`Lumina`、`林知夏`/`林予安`/`林晚`/`林澈`/`林晓`）。
-   - 所有导航、筛选、搜索、排序、抽屉、弹窗、表单校验与空状态均须具备真实可操作的本地状态与清晰的悬停/激活反馈。
+   - **严禁**编写大尺寸手绘内联 `<svg>`（如火柴人、几何圆点阵列、简笔画人物/食物/舞台/商品）冒充摄影配图或海报主视觉；内联 `<svg>` 仅限精致小图标（优先直接用 `lucide-react`）与 `<= 48px` 极简品牌标志。
+   - 图片素材优先级：1）用户已上传或已预生成的 `/__snap_asset__/...` 真实摄影图；2）调用 `generate_image` / `search_stock_image` 获取真实商业级摄影图（可并行生成 2~4 张，严格配合 `aspect-[16/10]` / `aspect-[4/3]` + `object-cover`）；3）站点未配置生图/图库时，采用优雅排版构成、真实交互 UI 预览或离线占位图 `/placeholder.svg?width=1200&height=800&label=标题&tone=warm`。
+5. **商用成品完整度与真实交互闭环**：
+   - 严禁出现 `Lorem ipsum`、`Test 123`、`TODO`、`敬请期待`、`即将上线` 以及烂大街占位名（`Northstar`、`北极星`、`Orbit Studio`、`Acme`、`Nexus`、`Aura`、`Lumina`、`林知夏`/`林予安`/`林晚`/`林澈`/`林晓`）。
+   - 拒绝 2~3 个文件拼凑的半成品骨架：首页与核心页面必须预置 6~12 条地道真实的行业数据（严禁打开就是空列表或空战绩），所有导航、筛选、搜索、排序、详情弹窗/抽屉、购物车或参数面板、表单校验与 `localStorage` 状态持久化均须完整可操作并给出清晰反馈。

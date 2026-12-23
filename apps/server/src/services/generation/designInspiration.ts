@@ -382,11 +382,166 @@ export async function preExecuteDesignMediaPlan(
 export function formatPreFetchedMediaAssetsBlock(assets: PreFetchedMediaAsset[]): string {
   if (assets.length === 0) return '';
   const lines = [
-    '【已预生成就绪的真实视觉素材（可直接用于 `<img src="..." />`，无需重复生图）】',
+    '【已预生成就绪的真实高清视觉摄影素材（必须全部直接用于页面 `<img src="..." className="object-cover" />`，切勿弃置或改用占位图/手绘 SVG）】',
     ...assets.map(
       (a) =>
         `- 槽位 \`${a.slot}\`：\`${a.virtualUrl}\`（alt: ${a.alt}${a.credit ? `；署名: ${a.credit}` : ''}）`,
     ),
+    '说明：以上真实摄影图已保存在当前会话资源库中；若其他商品/艺人卡片还需要更多配图，可在单步内继续并行调用 `generate_image`（总预算 6 张）或复用上述已就绪素材。',
   ];
   return lines.join('\n');
+}
+
+const BRIEF_HEX_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+function normalizeBriefHex(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (!BRIEF_HEX_RE.test(trimmed)) return fallback;
+  if (trimmed.length === 4) {
+    return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`.toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+function contrastFgForHex(hex: string): string {
+  const clean = normalizeBriefHex(hex, '#18181b').slice(1);
+  const rgb = [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  return 1.05 / (lum + 0.05) >= (lum + 0.05) / 0.05 ? '#ffffff' : '#09090b';
+}
+
+/**
+ * 将 DesignInspirationBrief 中的色彩令牌安全编译为预置 `src/index.css`（仅在包含合法色值时返回）。
+ */
+export function buildSeedIndexCssFromDesignBrief(brief: DesignInspirationBrief): string | null {
+  const rawTokens = brief.tokens;
+  if (!rawTokens || Object.keys(rawTokens).length === 0) return null;
+
+  const lookup = (keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const val = rawTokens[k] ?? rawTokens[k.replace(/^--/, '')];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+    return undefined;
+  };
+
+  const isDark = brief.themeMode === 'dark';
+  const bg = normalizeBriefHex(
+    lookup(['--background', 'background']),
+    isDark ? '#09090b' : '#faf8f5',
+  );
+  const fg = normalizeBriefHex(
+    lookup(['--foreground', 'foreground']),
+    isDark ? '#fafafa' : '#18181b',
+  );
+  const card = normalizeBriefHex(
+    lookup(['--card', 'card']),
+    isDark ? '#121216' : '#ffffff',
+  );
+  const primary = normalizeBriefHex(
+    lookup(['--primary', 'primary', '--accent', 'accent']),
+    isDark ? '#f97316' : '#c25934',
+  );
+  const primaryFg = normalizeBriefHex(
+    lookup(['--primary-foreground', 'primaryForeground']),
+    contrastFgForHex(primary),
+  );
+  const muted = normalizeBriefHex(
+    lookup(['--muted', 'muted']),
+    isDark ? '#1c1c22' : '#f2efe9',
+  );
+  const mutedFg = normalizeBriefHex(
+    lookup(['--muted-foreground', 'mutedForeground']),
+    isDark ? '#a1a1aa' : '#57534e',
+  );
+  const border = normalizeBriefHex(
+    lookup(['--border', 'border']),
+    isDark ? '#27272a' : '#e5e0d8',
+  );
+  const accent = normalizeBriefHex(lookup(['--accent', 'accent']), primary);
+  const rawRadius = lookup(['--radius', 'radius']) ?? '0.625rem';
+  const radius = /^(?:0|0px|\d+(?:\.\d+)?(?:rem|px))$/.test(rawRadius) ? rawRadius : '0.625rem';
+
+  const displayHint = (brief.typography?.display ?? '').toLowerCase();
+  const displayStack =
+    displayHint.includes('serif') || displayHint.includes('playfair') || displayHint.includes('instrument')
+      ? '"Playfair Display", "Instrument Serif", "Noto Serif SC", Georgia, serif'
+      : '"Space Grotesk", "Plus Jakarta Sans", "Noto Sans SC", sans-serif';
+
+  const varBlock = `  --background: ${bg};
+  --foreground: ${fg};
+  --card: ${card};
+  --card-foreground: ${fg};
+  --popover: ${card};
+  --popover-foreground: ${fg};
+  --primary: ${primary};
+  --primary-foreground: ${primaryFg};
+  --secondary: ${muted};
+  --secondary-foreground: ${fg};
+  --muted: ${muted};
+  --muted-foreground: ${mutedFg};
+  --accent: ${accent};
+  --accent-foreground: ${contrastFgForHex(accent)};
+  --destructive: #ef4444;
+  --destructive-foreground: #fafafa;
+  --border: ${border};
+  --input: ${border};
+  --ring: ${primary};
+  --radius: ${radius};`;
+
+  return `@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: ${brief.themeMode};
+${varBlock}
+}
+
+.dark {
+${varBlock}
+}
+
+@theme inline {
+  --font-display: ${displayStack};
+  --font-sans: "Plus Jakarta Sans", "Inter", "Noto Sans SC", sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+}
+`;
 }

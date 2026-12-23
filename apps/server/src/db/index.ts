@@ -989,6 +989,21 @@ function runMigrations(db: DatabaseSync): void {
       ).run(Date.now());
     });
   }
+
+  if (!applied.has(13)) {
+    withTransaction(db, () => {
+      db.prepare(
+        `UPDATE skills
+         SET enabled = 1, updated_at = ?
+         WHERE source = 'builtin'
+           AND owner_id IS NULL
+           AND slug IN ('landing-narrative-blueprints', 'section-craft-patterns')`,
+      ).run(Date.now());
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (13, '013_v022_enable_narrative_skills', ?)`,
+      ).run(Date.now());
+    });
+  }
 }
 
 export function initDatabase(customPath?: string): DatabaseSync {

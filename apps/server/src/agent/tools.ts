@@ -846,6 +846,9 @@ export interface AgentToolExecutionContext {
   imageAttachments?: LLMSessionImageAsset[];
   signal?: AbortSignal;
   planModeOnly?: boolean;
+  hasMediaServiceConfigured?: boolean;
+  expectsRealPhotography?: boolean;
+  mediaMissingGateState?: { blockedOnce: boolean };
 }
 
 export interface AgentToolExecutionResult {
@@ -1111,6 +1114,12 @@ export async function executeAgentTool(
         const entryFile = asString(args.entry_file ?? args.entryFile).trim() || undefined;
         // 预检前自动用 Prettier 就地格式化密排/单行压缩文件，100% 保留原有逻辑并消除无意义的整文件重写
         const autoFormatRes = await autoFormatDenseWorkspaceFiles(ctx.workspace);
+        const allowMediaMissingBlock = Boolean(
+          ctx.hasMediaServiceConfigured &&
+            ctx.expectsRealPhotography &&
+            ctx.mediaMissingGateState &&
+            !ctx.mediaMissingGateState.blockedOnce,
+        );
         const result = await verifyBuild({
           files: ctx.workspace.getFileMap(),
           frontendStack: ctx.frontendStack,
@@ -1118,7 +1127,17 @@ export async function executeAgentTool(
           entryFile,
           qualityMode: 'agent',
           autoFormattedPaths: autoFormatRes.formattedPaths,
+          hasMediaServiceConfigured: ctx.hasMediaServiceConfigured,
+          expectsRealPhotography: ctx.expectsRealPhotography,
+          allowMediaMissingBlock,
         });
+        if (
+          allowMediaMissingBlock &&
+          ctx.mediaMissingGateState &&
+          result.errors.some((e) => e.includes('[QUALITY:MEDIA_MISSING]'))
+        ) {
+          ctx.mediaMissingGateState.blockedOnce = true;
+        }
 
         const formattedHint =
           autoFormatRes.formatted.length > 0

@@ -32,6 +32,12 @@ export interface VerifyBuildInput {
   qualityMode?: VerifyQualityMode;
   /** 已在本次预检前经 Prettier 自动格式化过的文件路径集合，避免合法不可拆长行引发无意义重写 */
   autoFormattedPaths?: ReadonlySet<string>;
+  /** 站点是否已配置 AI 生图或图库检索服务 */
+  hasMediaServiceConfigured?: boolean;
+  /** 本轮目标品类是否强依赖真实摄影图 */
+  expectsRealPhotography?: boolean;
+  /** 是否允许本轮因缺少真实摄影图触发一次阻塞（调用方按 run 最多允许 1 次，防止上游故障死循环） */
+  allowMediaMissingBlock?: boolean;
 }
 
 export interface VerifyBuildResult {
@@ -86,6 +92,53 @@ const SANDBOX_ORIGIN_GUARD_RE =
 
 const LOOPBACK_URL_RE = /(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?\b/i;
 const NETWORK_CALL_RE = /\b(?:fetch|EventSource|WebSocket)\s*\(/;
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const TEXT_STROKE_RE = /(?:-webkit-text-stroke|WebkitTextStroke|(?<![a-zA-Z-])text-stroke)\s*[:=]/i;
+const STUB_PLACEHOLDER_RE =
+  /(?:敬请期待|即将上线|功能开发中|暂未开放|\bComing\s+Soon\b|\bUnder\s+Construction\b|\b(?:TODO|FIXME)\s*[:：])/i;
+const EMPTY_ONCLICK_RE = /\bonClick\s*=\s*\{\s*\(\s*\)\s*=>\s*\{\s*\}\s*\}/;
+const LARGE_SVG_CLASS_RE =
+  /\b(?:w-full|h-full|aspect-(?:\[[^\]]+\]|\w+)|[wh]-(?:48|52|56|60|64|72|80|96|\[(?:1[89]\d|[2-9]\d{2}|\d{4})px\]))\b/;
+
+function isLargeInlineSvgTag(attrs: string): boolean {
+  if (LARGE_SVG_CLASS_RE.test(attrs)) {
+    return true;
+  }
+  const vbMatch = /\bviewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(attrs);
+  if (vbMatch) {
+    const vbW = Number(vbMatch[1]);
+    const vbH = Number(vbMatch[2]);
+    if ((Number.isFinite(vbW) && vbW >= 180) || (Number.isFinite(vbH) && vbH >= 180)) {
+      return true;
+    }
+  }
+  const wMatch = /\bwidth\s*=\s*(?:["'](\d+)(?:px)?["']|\{\s*(\d+)\s*\})/i.exec(attrs);
+  const hMatch = /\bheight\s*=\s*(?:["'](\d+)(?:px)?["']|\{\s*(\d+)\s*\})/i.exec(attrs);
+  const w = Number(wMatch?.[1] ?? wMatch?.[2] ?? 0);
+  const h = Number(hMatch?.[1] ?? hMatch?.[2] ?? 0);
+  return w >= 180 || h >= 180;
+}
+
+function countSvgScenePrimitives(svgBody: string): number {
+  const withoutDefs = svgBody
+    .replace(/<(?:defs|pattern|clipPath|mask)\b[\s\S]*?<\/(?:defs|pattern|clipPath|mask)>/gi, ' ');
+  const directMatches = withoutDefs.match(
+    /<(?:rect|circle|ellipse|polygon|polyline|path|line)\b/gi,
+  );
+  let count = directMatches ? directMatches.length : 0;
+  // 捕获用 Array.from(...).map(...) 批量生成点阵/火柴人几何图元的写法
+  if (/\.map\s*\(/.test(withoutDefs) && /<(?:circle|rect|ellipse|polygon|line|path)\b/i.test(withoutDefs)) {
+    count += 8;
+  }
+  return count;
+}
+
+export interface StaticQualityCheckOptions {
+  autoFormattedPaths?: ReadonlySet<string>;
+  hasMediaServiceConfigured?: boolean;
+  expectsRealPhotography?: boolean;
+  allowMediaMissingBlock?: boolean;
+}
 
 function stripBlobLiteralsForLineMetrics(source: string): string {
   return source
@@ -216,7 +269,7 @@ export function runStaticQualityChecks(
   resolvedEntry: string,
   backendStack: BackendStack,
   qualityMode: VerifyQualityMode = 'warn_only',
-  autoFormattedPaths?: ReadonlySet<string>,
+  optionsOrAutoFormatted?: ReadonlySet<string> | StaticQualityCheckOptions,
 ): {
   qualityErrors: string[];
   qualityWarnings: string[];
@@ -224,6 +277,12 @@ export function runStaticQualityChecks(
   if (qualityMode === 'off') {
     return { qualityErrors: [], qualityWarnings: [] };
   }
+
+  const options: StaticQualityCheckOptions =
+    optionsOrAutoFormatted && 'has' in optionsOrAutoFormatted
+      ? { autoFormattedPaths: optionsOrAutoFormatted }
+      : (optionsOrAutoFormatted ?? {});
+  const autoFormattedPaths = options.autoFormattedPaths;
 
   const qualityErrors: string[] = [];
   const qualityWarnings: string[] = [];
@@ -235,10 +294,24 @@ export function runStaticQualityChecks(
     }
   };
 
-  // 用于 emoji-as-media 跨文件聚合
+  // 用于 emoji-as-media、真实媒体资产与中文排版跨文件聚合
   const distinctPictorialEmojis = new Set<string>();
   const largeDisplayEmojiHits: string[] = [];
   const mediaFieldEmojiHits: string[] = [];
+  const svgSceneHits: string[] = [];
+  const cjkStrokeHits: string[] = [];
+  const stubIncompleteHits: string[] = [];
+  let workspaceHasCjk = false;
+  let workspaceHasSnapAsset = false;
+
+  for (const content of fileMap.values()) {
+    if (!workspaceHasCjk && CJK_CHAR_RE.test(content)) {
+      workspaceHasCjk = true;
+    }
+    if (!workspaceHasSnapAsset && content.includes('/__snap_asset__/')) {
+      workspaceHasSnapAsset = true;
+    }
+  }
 
   // 用于硬边框密度 & 根背景检测
   let totalBoxBorders = 0;
@@ -393,6 +466,75 @@ export function runStaticQualityChecks(
         }
       }
     }
+
+    // 6. 大尺寸手绘内联 <svg> 场景/插画假写真门禁（排除 d3 图表与 <=5 图元的极简品牌标/波浪线）
+    if (isMarkupFile && content.includes('<svg') && !/\bfrom\s+['"]d3['"]/.test(content)) {
+      const svgRe = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/gi;
+      let svgMatch: RegExpExecArray | null;
+      while ((svgMatch = svgRe.exec(content)) !== null) {
+        const attrs = svgMatch[1] ?? '';
+        const body = svgMatch[2] ?? '';
+        if (!isLargeInlineSvgTag(attrs)) continue;
+        const primCount = countSvgScenePrimitives(body);
+        if (primCount >= 6) {
+          if (svgSceneHits.length < 4) {
+            svgSceneHits.push(`${filePath}(${primCount}个图元)`);
+          }
+          break;
+        }
+      }
+    }
+
+    // 7. 中文大标题 -webkit-text-stroke 描边门禁（会导致中文笔画黏连发糊）
+    if ((isCodeFile || isCssFile) && workspaceHasCjk && TEXT_STROKE_RE.test(content)) {
+      if (cjkStrokeHits.length < 4) {
+        cjkStrokeHits.push(filePath);
+      }
+    }
+
+    // 8. 半成品占位符（敬请期待/TODO/空 onClick）门禁
+    if (isMarkupFile) {
+      const uncommented = stripJsComments(content);
+      const stubMatch = STUB_PLACEHOLDER_RE.exec(uncommented);
+      if (stubMatch && stubIncompleteHits.length < 4) {
+        stubIncompleteHits.push(`${filePath}(发现占位文案「${stubMatch[0]}」)`);
+      } else if (EMPTY_ONCLICK_RE.test(uncommented) && stubIncompleteHits.length < 4) {
+        stubIncompleteHits.push(`${filePath}(存在空实现 onClick={() => {}})`);
+      }
+    }
+  }
+
+  if (svgSceneHits.length > 0) {
+    pushBlockingOrWarn(
+      `[QUALITY:SVG_SCENE_ART] 检测到在 ${svgSceneHits.join('、')} 中手绘大尺寸内联 <svg> 场景/插画充当主视觉或配图，极易呈现廉价简笔画质感。严禁手绘 SVG 冒充照片或海报：请改用 generate_image / search_stock_image 生成真实摄影图（/__snap_asset__/...）或已预生成的真实图片并配合 object-cover 渲染，小图标统一用 lucide-react。`,
+      true,
+    );
+  }
+
+  if (cjkStrokeHits.length > 0) {
+    pushBlockingOrWarn(
+      `[QUALITY:CJK_TYPOGRAPHY] 检测到在中文页面 ${cjkStrokeHits.join('、')} 中使用了 -webkit-text-stroke / text-stroke 文字描边，会导致中文笔画黏连发糊。请移除文字描边属性，改用高对比纯色填充、字重与 tracking-tight text-balance 建立视觉层级。`,
+      true,
+    );
+  }
+
+  if (stubIncompleteHits.length > 0) {
+    pushBlockingOrWarn(
+      `[QUALITY:STUB_INCOMPLETE] 检测到半成品占位实现：${stubIncompleteHits.join('、')}。请补齐真实可用的功能逻辑、丰满数据与状态反馈，彻底消除空按钮与「敬请期待/TODO」占位符。`,
+      true,
+    );
+  }
+
+  if (
+    options.hasMediaServiceConfigured &&
+    options.expectsRealPhotography &&
+    options.allowMediaMissingBlock &&
+    !workspaceHasSnapAsset
+  ) {
+    pushBlockingOrWarn(
+      `[QUALITY:MEDIA_MISSING] 当前站点已配置真实生图/图库服务且本品类属于强视觉摄影场景，但工作区尚未使用任何真实图片（/__snap_asset__/...）。请立即在同一轮并行调用 2~3 次 generate_image（或 search_stock_image）生成高质量摄影图并写入 Hero 与核心展示卡片的 <img src="..." className="object-cover" />，完成后重新调用 verify_build。`,
+      true,
+    );
   }
 
   if (
@@ -403,7 +545,7 @@ export function runStaticQualityChecks(
     const samples = Array.from(distinctPictorialEmojis).slice(0, 6).join(' ');
     const locs = [...largeDisplayEmojiHits, ...mediaFieldEmojiHits].slice(0, 4).join('、');
     qualityWarnings.push(
-      `[QUALITY:EMOJI_MEDIA] 检测到使用裸 Emoji（${samples}）充当视觉展示或配图${locs ? `（${locs}）` : ''}。建议改用用户上传图片、定制多层 SVG 插画组件、/placeholder.svg 或 lucide-react 图标以提升专业质感。`,
+      `[QUALITY:EMOJI_MEDIA] 检测到使用裸 Emoji（${samples}）充当视觉展示或配图${locs ? `（${locs}）` : ''}。建议改用真实摄影图片（generate_image / /__snap_asset__/...）、/placeholder.svg 或 lucide-react 图标以提升专业质感。`,
     );
   }
 
@@ -616,6 +758,7 @@ async function verifyHtmlStack(
   entryPath: string,
   backendStack: BackendStack,
   qualityMode: VerifyQualityMode,
+  qualityOptions: StaticQualityCheckOptions,
   startTime: number,
 ): Promise<VerifyBuildResult> {
   const errors: string[] = [];
@@ -725,6 +868,7 @@ async function verifyHtmlStack(
     entryPath,
     backendStack,
     qualityMode,
+    qualityOptions,
   );
   errors.push(...qualityErrors);
   warnings.push(...qualityWarnings);
@@ -774,9 +918,22 @@ export async function verifyBuild(input: VerifyBuildInput): Promise<VerifyBuildR
   }
 
   const qualityMode: VerifyQualityMode = input.qualityMode ?? 'warn_only';
+  const qualityOptions: StaticQualityCheckOptions = {
+    autoFormattedPaths: input.autoFormattedPaths,
+    hasMediaServiceConfigured: input.hasMediaServiceConfigured,
+    expectsRealPhotography: input.expectsRealPhotography,
+    allowMediaMissingBlock: input.allowMediaMissingBlock,
+  };
 
   if (input.frontendStack === 'html') {
-    return verifyHtmlStack(fileMap, resolvedEntry, input.backendStack, qualityMode, startTime);
+    return verifyHtmlStack(
+      fileMap,
+      resolvedEntry,
+      input.backendStack,
+      qualityMode,
+      qualityOptions,
+      startTime,
+    );
   }
 
   const frontendRoot = detectFrontendRoot(fileMap, resolvedEntry, input.backendStack);
@@ -962,7 +1119,7 @@ if (App && typeof document !== 'undefined') {
       resolvedEntry,
       input.backendStack,
       qualityMode,
-      input.autoFormattedPaths,
+      qualityOptions,
     );
     warnings.push(...qualityWarnings);
 

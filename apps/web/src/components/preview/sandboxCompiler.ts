@@ -116,7 +116,20 @@ function rewriteVirtualAssetUrls(source: string, origin: string): string {
   return source.replace(VIRTUAL_ASSET_URL_RE, `${safeOrigin}/api/public/assets/$1/$2`);
 }
 
-const PLACEHOLDER_SVG_URL_RE = /(['"(=\s]|^)(\/placeholder\.svg(?:\?[^"'\s)<>\\]*)?)/gi;
+const PLACEHOLDER_SVG_URL_RE =
+  /(['"(=\s]|^)(\/placeholder\.svg(?:\?(?:\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]{1,6}\}|[^"'\s)<>\\])*)?)/gi;
+
+function decodeJsUnicodeEscapes(input: string): string {
+  if (!input.includes('\\u')) return input;
+  return input
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+}
 
 const PLACEHOLDER_TONES: Record<
   string,
@@ -214,8 +227,9 @@ function escapeXmlText(text: string): string {
 }
 
 function buildOfflinePlaceholderSvgDataUri(rawUrl: string, theme: 'dark' | 'light'): string {
-  const qIndex = rawUrl.indexOf('?');
-  const rawQuery = qIndex >= 0 ? rawUrl.slice(qIndex + 1).replace(/&amp;/gi, '&') : '';
+  const decodedUrl = decodeJsUnicodeEscapes(rawUrl);
+  const qIndex = decodedUrl.indexOf('?');
+  const rawQuery = qIndex >= 0 ? decodedUrl.slice(qIndex + 1).replace(/&amp;/gi, '&') : '';
   const params = new URLSearchParams(rawQuery);
 
   const rawW = Number(params.get('width') ?? params.get('w') ?? 640);
@@ -256,25 +270,25 @@ function buildOfflinePlaceholderSvgDataUri(rawUrl: string, theme: 'dark' | 'ligh
   const cx = Math.round(width / 2);
   const cy = Math.round(height / 2);
   const minSide = Math.min(width, height);
-  const badgeR = Math.max(18, Math.min(44, Math.round(minSide * 0.12)));
-  const titleSize = Math.max(12, Math.min(22, Math.round(minSide * 0.045)));
-  const subSize = Math.max(10, Math.min(13, Math.round(titleSize * 0.68)));
-  const gridStep = Math.max(24, Math.min(48, Math.round(minSide * 0.09)));
+  const titleSize = Math.max(13, Math.min(24, Math.round(minSide * 0.044)));
+  const subSize = Math.max(10, Math.min(12, Math.round(titleSize * 0.58)));
+  const lineW = Math.max(28, Math.min(56, Math.round(width * 0.07)));
 
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     `<defs>`,
     `<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette.bg1}"/><stop offset="100%" stop-color="${palette.bg2}"/></linearGradient>`,
-    `<pattern id="p" width="${gridStep}" height="${gridStep}" patternUnits="userSpaceOnUse"><path d="M ${gridStep} 0 L 0 0 0 ${gridStep}" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.45"/></pattern>`,
+    `<radialGradient id="glowA" cx="22%" cy="18%" r="65%"><stop offset="0%" stop-color="${palette.accent}" stop-opacity="0.22"/><stop offset="100%" stop-color="${palette.accent}" stop-opacity="0"/></radialGradient>`,
+    `<radialGradient id="glowB" cx="82%" cy="84%" r="60%"><stop offset="0%" stop-color="${palette.accent}" stop-opacity="0.14"/><stop offset="100%" stop-color="${palette.accent}" stop-opacity="0"/></radialGradient>`,
     `</defs>`,
     `<rect width="100%" height="100%" fill="url(#g)"/>`,
-    `<rect width="100%" height="100%" fill="url(#p)"/>`,
-    `<rect x="12" y="12" width="${Math.max(1, width - 24)}" height="${Math.max(1, height - 24)}" rx="10" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.7"/>`,
-    `<circle cx="${cx - Math.round(badgeR * 0.45)}" cy="${cy - Math.round(badgeR * 0.85)}" r="${badgeR}" fill="none" stroke="${palette.accent}" stroke-width="1.5" opacity="0.55"/>`,
-    `<circle cx="${cx + Math.round(badgeR * 0.45)}" cy="${cy - Math.round(badgeR * 0.85)}" r="${Math.round(badgeR * 0.72)}" fill="${palette.accent}" opacity="0.16"/>`,
-    `<text x="${cx}" y="${cy + Math.round(badgeR * 0.55)}" text-anchor="middle" fill="${palette.fg}" font-family="Plus Jakarta Sans,Inter,-apple-system,sans-serif" font-size="${titleSize}" font-weight="600" letter-spacing="-0.01em">${escapeXmlText(label)}</text>`,
+    `<rect width="100%" height="100%" fill="url(#glowA)"/>`,
+    `<rect width="100%" height="100%" fill="url(#glowB)"/>`,
+    `<rect x="16" y="16" width="${Math.max(1, width - 32)}" height="${Math.max(1, height - 32)}" rx="12" fill="none" stroke="${palette.stroke}" stroke-width="1" opacity="0.55"/>`,
+    `<line x1="${cx - Math.round(lineW / 2)}" y1="${cy - Math.round(titleSize * 1.05)}" x2="${cx + Math.round(lineW / 2)}" y2="${cy - Math.round(titleSize * 1.05)}" stroke="${palette.accent}" stroke-width="1.5" stroke-linecap="round" opacity="0.7"/>`,
+    `<text x="${cx}" y="${cy + Math.round(titleSize * 0.25)}" text-anchor="middle" fill="${palette.fg}" font-family="Plus Jakarta Sans,Noto Sans SC,-apple-system,sans-serif" font-size="${titleSize}" font-weight="600" letter-spacing="0.02em">${escapeXmlText(label)}</text>`,
     rawLabel
-      ? `<text x="${cx}" y="${cy + Math.round(badgeR * 0.55) + subSize + 8}" text-anchor="middle" fill="${palette.muted}" font-family="JetBrains Mono,ui-monospace,monospace" font-size="${subSize}">${width} × ${height}</text>`
+      ? `<text x="${cx}" y="${cy + Math.round(titleSize * 0.25) + subSize + 10}" text-anchor="middle" fill="${palette.muted}" font-family="JetBrains Mono,ui-monospace,monospace" font-size="${subSize}" opacity="0.8">${width} × ${height}</text>`
       : '',
     `</svg>`,
   ].join('');
@@ -1355,6 +1369,35 @@ function buildBridgeScript(
   return `
 (function() {
   window.__SNAP_SANDBOX__ = true;
+  (function installSandboxStorageShim() {
+    function createMemoryStorage() {
+      var store = Object.create(null);
+      return {
+        get length() { return Object.keys(store).length; },
+        key: function(i) { var ks = Object.keys(store); return i >= 0 && i < ks.length ? ks[i] : null; },
+        getItem: function(k) { var key = String(k); return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null; },
+        setItem: function(k, v) { store[String(k)] = String(v); },
+        removeItem: function(k) { delete store[String(k)]; },
+        clear: function() { store = Object.create(null); }
+      };
+    }
+    ['localStorage', 'sessionStorage'].forEach(function(prop) {
+      try {
+        var s = window[prop];
+        var probe = '__snap_probe__';
+        s.setItem(probe, '1');
+        s.removeItem(probe);
+      } catch (_) {
+        try {
+          Object.defineProperty(window, prop, {
+            configurable: true,
+            enumerable: true,
+            value: createMemoryStorage()
+          });
+        } catch (__) {}
+      }
+    });
+  })();
   var TOKEN = ${JSON.stringify(renderToken)};
   var TARGET_ORIGIN = ${JSON.stringify(safeOrigin)};
   var consoleCount = 0;
@@ -2421,12 +2464,13 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
 
         if (filePath.toLowerCase().endsWith('.json')) {
           return {
-            contents: source,
+            contents: rewritePlaceholderSvgUrls(source, theme),
             loader: 'json',
           };
         }
 
-        let codeToTransform = source;
+        // 在 esbuild 将中文字符转义为 \uXXXX 之前先行重写离线占位图 URL，根除含中文参数占位图破图
+        let codeToTransform = rewritePlaceholderSvgUrls(source, theme);
         let loader: esbuild.Loader = getLoaderFromPath(filePath);
 
         if (filePath.toLowerCase().endsWith('.vue')) {

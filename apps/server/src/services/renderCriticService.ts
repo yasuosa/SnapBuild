@@ -14,7 +14,7 @@ import { compileCriticSrcdoc, resolveSandboxStaticDir } from './renderCriticComp
 const require = createRequire(import.meta.url);
 
 export const RENDER_CRITIC_TIMEOUT_MS = 20_000;
-export const RENDER_CRITIC_VISION_PASS_THRESHOLD = 3.8;
+export const RENDER_CRITIC_VISION_PASS_THRESHOLD = 4.2;
 const MAX_CONCURRENT_CRITIC_RUNS = 2;
 
 const STATIC_MIME: Record<string, string> = {
@@ -55,6 +55,8 @@ export interface CriticViewportReport {
   cspViolations: string[];
   axeViolations: CriticAxeViolation[];
   screenshotBase64: string;
+  /** 长页面桌面端中段滚动截屏（约 42% 页面高度），供视觉评审检查中下部卡片与页脚 */
+  midPageScreenshotBase64?: string;
 }
 
 export interface CriticVisionAssessment {
@@ -436,7 +438,7 @@ async function startEphemeralCriticServer(
         .replace(/"/g, '&quot;');
       const hostHtml = `<!doctype html>
 <html>
-<head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}iframe{border:0;width:100vw;height:100vh;display:block;}</style></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}iframe{border:0;width:100vw;height:100vh;display:block;}</style></head>
 <body><iframe id="snap-frame" sandbox="allow-scripts" srcdoc="${escapedSrcdoc}"></iframe></body>
 </html>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -732,6 +734,37 @@ async function evaluateViewportInChrome(params: {
       6000,
     );
 
+    let midPageScreenshotBase64: string | undefined;
+    if (viewport === 'desktop' && domMetrics.rootHeight >= 1400) {
+      const scrollY = Math.round(
+        Math.min(
+          Math.max(0, domMetrics.rootHeight - height),
+          Math.max(height * 0.85, domMetrics.rootHeight * 0.42),
+        ),
+      );
+      if (scrollY >= 300) {
+        try {
+          await cdp.evaluate(
+            `window.scrollTo({ top: ${scrollY}, behavior: 'instant' });`,
+            evalSession,
+            3000,
+          );
+          await new Promise((r) => setTimeout(r, 280));
+          const midShot = await cdp.send<{ data?: string }>(
+            'Page.captureScreenshot',
+            { format: 'png', fromSurface: true },
+            pageSessionId,
+            6000,
+          );
+          if (midShot.data) {
+            midPageScreenshotBase64 = midShot.data;
+          }
+        } catch {
+          // 中段滚动截屏偶发失败不影响主评测
+        }
+      }
+    }
+
     return {
       viewport,
       width,
@@ -739,6 +772,7 @@ async function evaluateViewportInChrome(params: {
       ...domMetrics,
       axeViolations,
       screenshotBase64: shot.data ?? '',
+      ...(midPageScreenshotBase64 ? { midPageScreenshotBase64 } : {}),
     };
   } finally {
     offAttach();
@@ -840,10 +874,18 @@ async function runVisionMllmCritique(params: {
   const images: LLMAttachmentImage[] = [];
   if (params.desktop.screenshotBase64) {
     images.push({
-      id: 'critic-desktop',
-      name: 'desktop-1440x900.png',
+      id: 'critic-desktop-hero',
+      name: 'desktop-hero-1440x900.png',
       mimeType: 'image/png',
       base64: params.desktop.screenshotBase64,
+    });
+  }
+  if (params.desktop.midPageScreenshotBase64) {
+    images.push({
+      id: 'critic-desktop-mid',
+      name: 'desktop-midpage-1440x900.png',
+      mimeType: 'image/png',
+      base64: params.desktop.midPageScreenshotBase64,
     });
   }
   if (params.mobile.screenshotBase64) {
@@ -876,17 +918,26 @@ async function runVisionMllmCritique(params: {
   };
 
   const systemPrompt = [
-    '你是 SnapBuild 的【视觉与设计质量评审专家（Render Critic）】。',
-    '你会收到同一页面的桌面端（1440×900）与移动端（390×844）真实渲染截图，以及确定性 DOM 与 axe-core 审计 JSON。',
+    '你是 SnapBuild 的【v0.dev 对标级视觉与成品完整度评审专家（Render Critic）】。',
+    '你会收到同一页面的桌面端首屏（1440×900）、桌面端中段滚动屏（若为长页）以及移动端（390×844）真实渲染截图，以及确定性 DOM 与 axe-core 审计 JSON。',
     '请严格基于截图肉眼可见事实与 DOM 事实打分（严禁臆造不存在的缺陷），并仅输出一个 JSON 对象：',
-    '{"score":4.2,"summary":"一句话中文总评","blockingIssues":["仅列真实影响可用性或明显丑陋的硬伤"],"patchInstructions":["精确可执行的 CSS/组件修补指令"]}',
-    '评分标准：5=旗舰设计感；4.0~4.9=视觉整洁现代可直接交付；3.8 以下=存在明显视觉拥挤、对比度差、破版、风格割裂或简陋线框感，需要静默自动修补 1 轮。',
+    '{"score":4.4,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的组件/Tailwind修补指令，指明要改哪块视觉或调用 generate_image 补图"]}',
+    '',
+    '## v0 级评分标准与 5 条一票否决红线（命中任一红线则 score 必须 <= 3.7）',
+    '- **4.5~5.0**：商业旗舰成品水准，首屏饱满平衡、摄影图/界面视觉高级、层级克制、数据真实丰满。',
+    '- **4.2~4.4**：现代整洁可直接交付，无明显视觉瑕疵与半成品感。',
+    '- **<= 4.1（触发自动定向精修）**：存在以下任一红线或明显廉价感：',
+    '  1. **半成品/空壳感**：页面内容稀疏、存在空白战绩/空卡片、“敬请期待”占位块、或明显缺失该品类核心模块。',
+    '  2. **廉价手绘 SVG 假写真 / 破图**：用简笔画火柴人、几何圆点阵列冒充照片或海报，或存在破损图片与粗糙占位框。',
+    '  3. **首屏失衡或大面积空白空洞**：Hero 区超过 35% 无意义空白、图文元素重叠错位、或移动端严重挤压溢出。',
+    '  4. **中文排版与对比度硬伤**：中文大标题出现发糊描边、明显孤字折行、或浅色底配浅色字 / 蓝底淡蓝字等 WCAG 对比度不足。',
+    '  5. **廉价 AI 模板配色**：毫无层次的默认紫粉暗黑背景、刺眼荧光撞色、或密密麻麻框套框线框图。',
   ].join('\n');
 
   const userContent = [
     params.userPrompt ? `【用户原始需求】${params.userPrompt.slice(0, 500)}` : '',
     `【确定性 DOM 与 WCAG axe-core 审计事实】\n${JSON.stringify(domFacts)}`,
-    '请结合两张真实截图输出严格 JSON 评审结果（不要包含 Markdown 围栏以外的多余解释）。',
+    `请结合提供的 ${images.length} 张真实渲染截图输出严格 JSON 评审结果（不要包含 Markdown 围栏以外的多余解释）。`,
   ]
     .filter(Boolean)
     .join('\n\n');

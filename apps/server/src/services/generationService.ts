@@ -112,6 +112,7 @@ import {
   releaseReservedRunQuota,
 } from './quotaService.js';
 import { siteConfigService } from './siteConfigService.js';
+import { imageConfigService } from './imageConfigService.js';
 import { MAX_MEDIA_IMAGES_PER_RUN, MediaRunBudget } from './mediaAssetService.js';
 import {
   MAX_EXPLICIT_SKILLS,
@@ -126,10 +127,17 @@ import {
   type RenderCriticVisionTarget,
 } from './renderCriticService.js';
 import {
+  buildSeedIndexCssFromDesignBrief,
   formatPreFetchedMediaAssetsBlock,
   parseDesignInspirationBrief,
   preExecuteDesignMediaPlan,
+  type DesignMediaPlanItem,
 } from './generation/designInspiration.js';
+import {
+  formatDomainExecutionRecipeBlock,
+  resolveDomainBlueprint,
+  synthesizeDomainMediaPlan,
+} from './generation/domainBlueprints.js';
 import {
   buildSeedIndexCssFromStyleDirection,
   buildStyleDirectionQuestionItem,
@@ -1120,6 +1128,21 @@ export async function executeGenerationStream(
       mentionedFilesCount: mentionedFiles.length,
       hasAttachments: Boolean(attachmentsPayload && (attachmentImages.length > 0 || attachmentTextFiles.length > 0)),
     });
+    const domainRecipe = resolveDomainBlueprint(request.prompt);
+    const mediaCapabilities = imageConfigService.getCapabilities(db);
+    const hasMediaServiceConfigured =
+      mediaCapabilities.imageGenerationEnabled || mediaCapabilities.stockSearchEnabled;
+    const isFreshFirstBuildTurn =
+      activeMode === 'agent' &&
+      baseVersion === null &&
+      !stackChanged &&
+      !approvedPlanText &&
+      !isPureConversationalTurn &&
+      !isFastLocalEditTurn &&
+      !isContinuation &&
+      !parentRunId &&
+      initialContinuationDepth === 0 &&
+      request.errorContext?.autoHeal !== true;
     const shouldRunThinkerBrief =
       activeMode === 'agent' &&
       effectiveEnableDualAgent &&
@@ -1132,6 +1155,10 @@ export async function executeGenerationStream(
       request.errorContext?.autoHeal !== true &&
       hasDistinctThinkingModel &&
       thinkingTarget.runtime.isConfigured;
+    // 单模型首版同样启用架构与媒体蓝图阶段，彻底消灭单模型模式下 Design Brief 与并行预生图成为死代码的问题
+    const shouldRunDesignBlueprint =
+      shouldRunThinkerBrief || (isFreshFirstBuildTurn && executionTarget.runtime.isConfigured);
+    const blueprintTarget = shouldRunThinkerBrief ? thinkingTarget : executionTarget;
 
     // ==================== 视觉组合桥接前置阶段（Vision Bridge · 覆盖 agent / plan / fast 全模式） ====================
     const needsVisionBridgeForDownstream =
@@ -1567,6 +1594,61 @@ export async function executeGenerationStream(
     let styleDirectionCompleted = false;
     let prePausedStyleQuestion: PausedQuestionPayload | null = null;
 
+    const runParallelMediaPrefetch = async (
+      mediaPlan: DesignMediaPlanItem[],
+      reasonLabel: string,
+    ): Promise<string> => {
+      if (
+        isPlanMode ||
+        !hasMediaServiceConfigured ||
+        mediaPlan.length === 0 ||
+        abortController.signal.aborted
+      ) {
+        return '';
+      }
+      const prefetchStart = Date.now();
+      const prefetched = await preExecuteDesignMediaPlan(db, {
+        sessionId: session.id,
+        ownerId,
+        mediaPlan,
+        budget: mediaBudget,
+        signal: abortController.signal,
+      }).catch(() => []);
+      if (prefetched.length === 0) {
+        return '';
+      }
+      registerGeneratedImageAssets(
+        prefetched.map((a) => ({
+          id: a.attachmentId,
+          name: a.name,
+          relativePath: a.relativePath,
+          mimeType: a.mimeType,
+          sizeBytes: a.sizeBytes,
+          width: a.width,
+          height: a.height,
+          assetUrl: a.virtualUrl,
+          isCurrentTurn: true,
+        })),
+      );
+      createGenerationStep(db, {
+        runId,
+        stepIndex: 0,
+        callId: `prefetch_media_${reasonLabel}_${Date.now()}`,
+        kind: 'tool_call',
+        toolName: 'generate_image',
+        toolSource: 'builtin',
+        argsPreview: {
+          prefetch: true,
+          reason: reasonLabel,
+          slots: prefetched.map((a) => a.slot),
+        },
+        resultSummary: `并行预生成 ${prefetched.length} 张高清真实配图（${prefetched.map((a) => a.slot).join('、')}）`,
+        isError: false,
+        durationMs: Date.now() - prefetchStart,
+      });
+      return formatPreFetchedMediaAssetsBlock(prefetched);
+    };
+
     const hasExplicitStyleSkill = explicitSkills.some((s) => s.slug.startsWith('ui-style-'));
     const shouldOfferStyleDirections =
       !abortController.signal.aborted &&
@@ -1687,13 +1769,33 @@ export async function executeGenerationStream(
               );
               seededCssPath = cssPath;
             }
-            architectBrief = formatStyleDirectionBriefForExecution({
+            const styleBriefBase = formatStyleDirectionBriefForExecution({
               card: resolvedStyle.selectedCard,
               userNote: resolvedStyle.userNote,
               wasCustomized: resolvedStyle.wasCustomized,
               wasSkipped: resolvedStyle.wasSkipped,
               seededCssPath,
             });
+            const styleMediaPlan: DesignMediaPlanItem[] =
+              resolvedStyle.selectedCard.mediaPlan &&
+              resolvedStyle.selectedCard.mediaPlan.length > 0
+                ? resolvedStyle.selectedCard.mediaPlan
+                : synthesizeDomainMediaPlan(
+                    domainRecipe,
+                    request.prompt,
+                    resolvedStyle.selectedCard,
+                  );
+            const styleMediaBlock = await runParallelMediaPrefetch(
+              styleMediaPlan,
+              'style_direction',
+            );
+            architectBrief = [
+              styleBriefBase,
+              formatDomainExecutionRecipeBlock(domainRecipe),
+              styleMediaBlock,
+            ]
+              .filter(Boolean)
+              .join('\n\n');
             styleDirectionCompleted = true;
 
             const styleDurationMs = Math.max(0, Date.now() - styleStart - styleOutcome.durationMs);
@@ -1708,7 +1810,7 @@ export async function executeGenerationStream(
                 model: executionTarget.model,
                 durationMs: styleDurationMs,
                 usage: hasStyleUsage ? styleUsage : null,
-                reason: `已选定「${resolvedStyle.selectedCard.name}」，开始按选定风格正式构建`,
+                reason: `已选定「${resolvedStyle.selectedCard.name}」${styleMediaBlock ? '并预生成高清配图' : ''}，开始正式构建`,
               },
             });
           }
@@ -1727,9 +1829,9 @@ export async function executeGenerationStream(
       }
     }
 
-    // ==================== 双阶段接力：思考简报预研阶段（Thinker Brief Stage） ====================
+    // ==================== 架构与视觉蓝图预研 + 并行预生图阶段（单模型首版与双模型接力均生效） ====================
     if (
-      shouldRunThinkerBrief &&
+      shouldRunDesignBlueprint &&
       !styleDirectionCompleted &&
       !prePausedStyleQuestion &&
       !abortController.signal.aborted
@@ -1745,15 +1847,17 @@ export async function executeGenerationStream(
         data: {
           runId,
           phase: 'thinking',
-          providerId: thinkingTarget.providerId,
-          providerName: thinkingTarget.summary.providerName,
-          model: thinkingTarget.model,
-          reason: '思考模型正在分析需求并制定实现简报',
+          providerId: blueprintTarget.providerId,
+          providerName: blueprintTarget.summary.providerName,
+          model: blueprintTarget.model,
+          reason: shouldRunThinkerBrief
+            ? '思考模型正在规划视觉蓝图与配图方案'
+            : '正在规划视觉架构蓝图与真实配图方案',
         },
       });
 
       const shouldStripThinkerImages =
-        Boolean(visionReport) && thinkingTarget.summary.supportsVision === false;
+        Boolean(visionReport) && blueprintTarget.summary.supportsVision === false;
       const thinkerAttachmentsPayload =
         attachmentsPayload && shouldStripThinkerImages
           ? {
@@ -1782,12 +1886,12 @@ export async function executeGenerationStream(
 
       try {
         // 独立纯文本流式调用，绝不混入工具消息以保护 Claude 4 断点缓存并兼容 DeepSeek-R1/Claude/Gemini 任意组合
-        const briefStream = thinkingTarget.runtime.plugin.streamGenerate({
+        const briefStream = blueprintTarget.runtime.plugin.streamGenerate({
           systemPrompt: briefReq.systemPrompt,
           messages: briefReq.messages,
-          model: thinkingTarget.model,
-          config: thinkingTarget.runtime.config,
-          secrets: thinkingTarget.runtime.secrets,
+          model: blueprintTarget.model,
+          config: blueprintTarget.runtime.config,
+          secrets: blueprintTarget.runtime.secrets,
           signal: abortController.signal,
           context: {
             sessionId: session.id,
@@ -1825,49 +1929,52 @@ export async function executeGenerationStream(
           const thinkingDurationMs = Date.now() - thinkingStart;
           const cleanedBrief = sanitizePlainTextPhaseOutput(
             briefRaw.trim() ? briefRaw : briefReasoningRaw,
-            thinkingTarget.providerId,
+            blueprintTarget.providerId,
             ARCHITECT_BRIEF_MAX_CHARS,
           );
 
           if (cleanedBrief) {
             architectBrief = cleanedBrief;
-            // 解析结构化 Design Inspiration 蓝图并在已配置媒体服务时并行预生成高价值配图
+            // 解析结构化 Design Inspiration 蓝图：自动预置 CSS 令牌底座并在已配置媒体服务时并行预生成高价值配图
             const { brief: designBrief } = parseDesignInspirationBrief(cleanedBrief);
-            if (designBrief && designBrief.mediaPlan.length > 0 && !abortController.signal.aborted) {
-              const prefetched = await preExecuteDesignMediaPlan(db, {
-                sessionId: session.id,
-                ownerId,
-                mediaPlan: designBrief.mediaPlan,
-                budget: mediaBudget,
-                signal: abortController.signal,
-              }).catch(() => []);
-              if (prefetched.length > 0) {
-                registerGeneratedImageAssets(
-                  prefetched.map((a) => ({
-                    id: a.attachmentId,
-                    name: a.name,
-                    relativePath: a.relativePath,
-                    mimeType: a.mimeType,
-                    sizeBytes: a.sizeBytes,
-                    width: a.width,
-                    height: a.height,
-                    assetUrl: a.virtualUrl,
-                    isCurrentTurn: true,
-                  })),
-                );
-                const mediaBlock = formatPreFetchedMediaAssetsBlock(prefetched);
-                if (mediaBlock) {
-                  architectBrief = `${architectBrief}\n\n${mediaBlock}`;
+            if (
+              !isPlanMode &&
+              designBrief &&
+              (frontendStack === 'react-ts' || frontendStack === 'react-js')
+            ) {
+              const cssPath = backendStack !== 'none' ? 'frontend/src/index.css' : 'src/index.css';
+              if (!workspace.getFileMap().has(cssPath)) {
+                const seededCss = buildSeedIndexCssFromDesignBrief(designBrief);
+                if (seededCss) {
+                  workspace.writeFile(cssPath, seededCss);
+                  architectBrief = `${architectBrief}\n\n- **令牌底座已预置**：系统已按蓝图色板自动预置 \`${cssPath}\`，请优先复用语义变量并保持主题统一。`;
                 }
               }
             }
+
+            const effectiveMediaPlan: DesignMediaPlanItem[] =
+              designBrief && designBrief.mediaPlan.length > 0
+                ? designBrief.mediaPlan
+                : synthesizeDomainMediaPlan(domainRecipe, request.prompt);
+            const mediaBlock = await runParallelMediaPrefetch(
+              effectiveMediaPlan,
+              'design_blueprint',
+            );
+            architectBrief = [
+              architectBrief,
+              formatDomainExecutionRecipeBlock(domainRecipe),
+              mediaBlock,
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+
             const briefPreview = cleanedBrief.slice(0, 300);
             const handoffArgs = {
               phase: 'execution',
               fromPhase: 'thinking',
-              thinkingProviderId: thinkingTarget.providerId,
-              thinkingProviderName: thinkingTarget.summary.providerName,
-              thinkingModel: thinkingTarget.model,
+              thinkingProviderId: blueprintTarget.providerId,
+              thinkingProviderName: blueprintTarget.summary.providerName,
+              thinkingModel: blueprintTarget.model,
               executionProviderId: executionTarget.providerId,
               executionProviderName: executionTarget.summary.providerName,
               executionModel: executionTarget.model,
@@ -1882,7 +1989,7 @@ export async function executeGenerationStream(
               toolName: 'model_phase_switch',
               toolSource: 'builtin',
               argsPreview: handoffArgs,
-              resultSummary: `思考模型（${thinkingTarget.summary.providerName} / ${thinkingTarget.model}）已完成需求分析，交由执行模型（${executionTarget.summary.providerName} / ${executionTarget.model}）写码与校验`,
+              resultSummary: `架构蓝图已完成（${blueprintTarget.summary.providerName} / ${blueprintTarget.model}）${mediaBlock ? '并预生成高清配图' : ''}，交由执行模型（${executionTarget.summary.providerName} / ${executionTarget.model}）写码与校验`,
               isError: false,
               durationMs: thinkingDurationMs,
             });
@@ -1897,7 +2004,7 @@ export async function executeGenerationStream(
                 model: executionTarget.model,
                 durationMs: thinkingDurationMs,
                 usage: hasThinkingUsage ? thinkingUsage : null,
-                reason: '思考完成，交由执行模型写码与校验',
+                reason: `蓝图规划完成${mediaBlock ? '且高清配图已就绪' : ''}，开始编写源码与校验`,
               },
             });
           } else {
@@ -1905,9 +2012,9 @@ export async function executeGenerationStream(
               phase: 'execution',
               fromPhase: 'thinking',
               fallback: true,
-              thinkingProviderId: thinkingTarget.providerId,
-              thinkingProviderName: thinkingTarget.summary.providerName,
-              thinkingModel: thinkingTarget.model,
+              thinkingProviderId: blueprintTarget.providerId,
+              thinkingProviderName: blueprintTarget.summary.providerName,
+              thinkingModel: blueprintTarget.model,
               executionProviderId: executionTarget.providerId,
               executionProviderName: executionTarget.summary.providerName,
               executionModel: executionTarget.model,
@@ -1922,7 +2029,7 @@ export async function executeGenerationStream(
               toolName: 'model_phase_switch',
               toolSource: 'builtin',
               argsPreview: fallbackArgs,
-              resultSummary: '思考模型未产出有效简报，已自动降级由执行模型独立完成',
+              resultSummary: '架构蓝图未产出有效内容，已自动降级由执行模型结合品类蓝图独立完成',
               isError: false,
               durationMs: thinkingDurationMs,
             });
@@ -1938,7 +2045,7 @@ export async function executeGenerationStream(
                 fallback: true,
                 durationMs: thinkingDurationMs,
                 usage: hasThinkingUsage ? thinkingUsage : null,
-                reason: '思考模型调用受阻，已自动降级由执行模型独立完成',
+                reason: '蓝图规划跳过，已交由执行模型独立完成',
               },
             });
           }
@@ -1953,14 +2060,14 @@ export async function executeGenerationStream(
         }
         const thinkingDurationMs = Date.now() - thinkingStart;
         const errMsg = thinkErr instanceof Error ? thinkErr.message : String(thinkErr);
-        console.warn('[generation] 思考简报阶段异常，已自动降级由执行模型独立完成:', errMsg);
+        console.warn('[generation] 蓝图规划阶段异常，已自动降级由执行模型独立完成:', errMsg);
         const fallbackArgs = {
           phase: 'execution',
           fromPhase: 'thinking',
           fallback: true,
-          thinkingProviderId: thinkingTarget.providerId,
-          thinkingProviderName: thinkingTarget.summary.providerName,
-          thinkingModel: thinkingTarget.model,
+          thinkingProviderId: blueprintTarget.providerId,
+          thinkingProviderName: blueprintTarget.summary.providerName,
+          thinkingModel: blueprintTarget.model,
           executionProviderId: executionTarget.providerId,
           executionProviderName: executionTarget.summary.providerName,
           executionModel: executionTarget.model,
@@ -1976,7 +2083,7 @@ export async function executeGenerationStream(
           toolName: 'model_phase_switch',
           toolSource: 'builtin',
           argsPreview: fallbackArgs,
-          resultSummary: '思考模型调用受阻，已自动降级由执行模型独立完成',
+          resultSummary: '蓝图规划调用受阻，已自动降级由执行模型独立完成',
           isError: false,
           durationMs: thinkingDurationMs,
         });
@@ -1992,9 +2099,41 @@ export async function executeGenerationStream(
             fallback: true,
             durationMs: thinkingDurationMs,
             usage: hasThinkingUsage ? thinkingUsage : null,
-            reason: '思考模型调用受阻，已自动降级由执行模型独立完成',
+            reason: '蓝图规划调用受阻，已自动降级由执行模型独立完成',
           },
         });
+      }
+    }
+
+    // 兜底保障：批准 Plan 或全新首版若前面未注入品类执行蓝图/真实配图，则在进入写码循环前统一补齐
+    if (
+      !isPlanMode &&
+      !isPureConversationalTurn &&
+      !isFastLocalEditTurn &&
+      !prePausedStyleQuestion &&
+      (baseVersion === null || stackChanged) &&
+      !abortController.signal.aborted
+    ) {
+      const extraBriefParts: string[] = [];
+      if (!architectBrief || !architectBrief.includes('品类商用成品执行蓝图')) {
+        extraBriefParts.push(formatDomainExecutionRecipeBlock(domainRecipe));
+      }
+      if (
+        hasMediaServiceConfigured &&
+        domainRecipe.expectsRealPhotography &&
+        mediaBudget.getUsed() === 0 &&
+        sessionImageAssets.length === 0
+      ) {
+        const autoMediaBlock = await runParallelMediaPrefetch(
+          synthesizeDomainMediaPlan(domainRecipe, request.prompt),
+          'domain_auto',
+        );
+        if (autoMediaBlock) {
+          extraBriefParts.push(autoMediaBlock);
+        }
+      }
+      if (extraBriefParts.length > 0) {
+        architectBrief = [architectBrief, ...extraBriefParts].filter(Boolean).join('\n\n');
       }
     }
 
@@ -2052,7 +2191,8 @@ export async function executeGenerationStream(
     let earlyExploreNudgeInjected = false;
     let stageWrapUpNudgeInjected = false;
     let renderCriticRounds = 0;
-    const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 1;
+    const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 2;
+    const mediaMissingGateState = { blockedOnce: false };
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
     // Plan 模式多轮修订：取同一会话最近一份已完成的计划卡，供上下文注入与兜底继承
@@ -2980,6 +3120,22 @@ export async function executeGenerationStream(
                 (criticRes.desktop?.brokenImages.length ?? 0) +
                 (criticRes.mobile?.brokenImages.length ?? 0);
 
+              if (criticRes.skipped && criticRes.skipReason === 'NO_BROWSER_AVAILABLE' && criticRoundIndex === 1) {
+                createGenerationStep(db, {
+                  runId,
+                  stepIndex,
+                  callId: 'render_critic_skipped_no_browser',
+                  kind: 'verify',
+                  toolName: 'render_critic',
+                  toolSource: 'builtin',
+                  argsPreview: { skipped: true, skipReason: criticRes.skipReason },
+                  resultSummary:
+                    '当前宿主机未检测到无头 Chrome/Chromium，已跳过真机截图视觉验收（可在服务器安装 chromium 或配置 SNAPBUILD_CHROME_PATH 开启）',
+                  isError: false,
+                  durationMs: criticRes.durationMs,
+                });
+              }
+
               if (!criticRes.skipped) {
                 const criticSummary = criticRes.passed
                   ? `双视口视觉验收通过${criticRes.vision ? `（评分 ${criticRes.vision.score}/5）` : ''}（桌面/移动溢出 ${desktopOverflowPx}/${mobileOverflowPx}px，axe 违规 ${criticRes.axeViolationCount}，${criticRes.durationMs}ms）`
@@ -3039,7 +3195,7 @@ export async function executeGenerationStream(
                       providerId: executionTarget.providerId,
                       providerName: executionTarget.summary.providerName,
                       model: executionTarget.model,
-                      reason: '视觉验收发现问题，已切回执行模型定向修补（1/1 轮）',
+                      reason: `视觉验收发现问题，已切回执行模型定向修补（${criticRoundIndex}/${MAX_RENDER_CRITIC_AUTOFIX_ROUNDS} 轮）`,
                     },
                   });
                 }
@@ -3809,6 +3965,10 @@ export async function executeGenerationStream(
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
                   planModeOnly: isPlanMode,
+                  hasMediaServiceConfigured,
+                  expectsRealPhotography:
+                    domainRecipe.expectsRealPhotography && !isFastLocalEditTurn,
+                  mediaMissingGateState,
                 });
               }
             }

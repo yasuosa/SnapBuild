@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.21.1**
+- 🏷️ 当前版本：**v0.22.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -39,9 +39,9 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 
 ### 2. 实时预览沙箱、设计直调与双层运行态
 
-- **L1 浏览器离线沙箱、浏览器导航栏与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中，顶部内置浏览器风格导航栏（上一步 / 下一步 / 刷新 / 可编辑路径地址栏与历史步数指示），沙箱内接管 `history.pushState` / `replaceState` / `back` / `forward` / `hashchange` 与锚点滚动位置恢复（在 `null` 源 `srcdoc` 中零 `SecurityError` 且不污染宿主标签页历史）。内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效与质感组件**（融合 Magic UI、Motion Primitives、Cult UI，经 `@/components/motion/*` 零配置导入），以及 `framer-motion`、`@number-flow/react`、`@formkit/auto-animate`、`recharts`、`@tanstack/react-table`、`sonner`、`cmdk`、`vaul` 等生态包；同时支持 `echarts`、`d3`、`three`、`leaflet` 按需懒加载（零首屏体积膨胀）。
+- **L1 浏览器离线沙箱、浏览器导航栏与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中，内置内存级 `localStorage` / `sessionStorage` 安全垫片（彻底消除隔离源下读取存储触发的 `SecurityError` 白屏），顶部内置浏览器风格导航栏（上一步 / 下一步 / 刷新 / 可编辑路径地址栏与历史步数指示），沙箱内接管 `history.pushState` / `replaceState` / `back` / `forward` / `hashchange` 与锚点滚动位置恢复（在 `null` 源 `srcdoc` 中零 `SecurityError` 且不污染宿主标签页历史）。内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效与质感组件**（融合 Magic UI、Motion Primitives、Cult UI，经 `@/components/motion/*` 零配置导入），以及 `framer-motion`、`@number-flow/react`、`@formkit/auto-animate`、`recharts`、`@tanstack/react-table`、`sonner`、`cmdk`、`vaul` 等生态包；同时支持 `echarts`、`d3`、`three`、`leaflet` 按需懒加载（零首屏体积膨胀）。
 - **离线精选字体底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC），后台支持热开关。
-- **Figma 级设计直调与 Theme Studio**：预览顶栏支持切换「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
+- **Figma 级设计直调、Theme Studio 与一键精修**：预览顶栏支持切换「精修」「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。点击「精修」可对当前版本发起一次商用成品级视觉与交互精修（自动补齐真实摄影图、修复排版对比度、丰富预置数据与克制动效）；设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
 - **L2 全栈后端实时运行态**：针对 Node TS（Hono）/ Python（FastAPI）/ Go（Gin）全栈项目，支持一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），通过 128 位临时能力令牌安全反代接入预览沙箱，并提供实时终端日志与 HTTP API 请求追踪抽屉。
 - **视觉健康巡检与首渲自愈**：沙箱内置 `visual_health` 巡检与底部 Console 抽屉，自动捕获白屏、破图、横向溢出与运行时异常并支持受控自愈。
 - **一键发布、GitHub 推送与 Docker 部署包**：支持导出完整 ZIP（自动递归物化工程引用到的内置 UI/动效组件源码，并补齐 Vite 脚手架、`.dockerignore`、多阶段 `Dockerfile` 与全栈 `docker-compose.yml`）；支持在「发布」弹窗中通过 GitHub Git Data API 一键建仓原子推送代码（Token 仅单次内存使用，绝不落库）。
@@ -81,8 +81,8 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 ### 6. Agent 工具调用、视觉自审（Render Critic）与 Fast Apply
 
 - **多步工具调用与 Fast Apply**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改（`patch_file`、`multi_patch_file`、`replace_lines`）、删除文件、构建校验、加载 Skill、生图/搜图与读取附件等内置工具；针对小范围局部微调自动启用 Fast Apply 跳过重规划提速。
-- **结构化设计蓝图预检**：构建模式先由思考模型产出结构化设计蓝图（视觉原型、色彩排版令牌、区块叙事与配图计划），并并行预拉取真实图片素材后再交付执行模型写码。
-- **编译预检与服务端双视口视觉自审（Render Critic）**：服务端使用原生 `esbuild` 做毫秒级语法与 5 项静态视觉质量门禁预检；通过后可在无头 Chrome 中进行桌面（1440×900）与移动（390×844）双视口真实渲染 + `axe-core` WCAG AA 对比度审计（可选叠加多模态视觉模型打分），发现硬伤自动触发最多 1 轮静默修补，无浏览器环境自动优雅降级。
+- **品类成品蓝图、结构化视觉规划与并行预拉图**：无论单模型还是双模型模式，新会话首版自动匹配 6 大高阶品类执行蓝图（音乐节票务、消费品牌旗舰店、街机/互动微工具、数据看板工作台、编辑部作品集、SaaS 发布页），选定风格卡片或完成首版蓝图后立即自动预置 `src/index.css` 令牌并并行预生成 2~3 张高清真实摄影图再交付执行模型写码，同时默认启用整站叙事与导航页脚精修技能包。
+- **编译预检与服务端三视角视觉自审（Render Critic）**：服务端使用原生 `esbuild` 做毫秒级语法与 9 项静态成品质量门禁预检（新增拦截大尺寸手绘 SVG 假写真、中文 `-webkit-text-stroke` 描边、`敬请期待`/`TODO`/空 `onClick` 半成品占位以及视觉场景缺失真实配图）；通过后在无头 Chrome 中执行桌面首屏（1440×900）、长页中段滚动屏与真实移动视口（390×844）三视角渲染 + `axe-core` WCAG AA 对比度审计，多模态视觉模型按 v0.dev 5 条红线打分（通过阈值提升至 4.2/5），发现硬伤自动触发最多 2 轮静默定向修补；`/api/health` 同步暴露无头浏览器就绪状态，无浏览器环境明确记录跳过提示。
 - **实时轨迹**：对话中展示 Agent 的思考过程、工具调用步骤、校验结果、耗时与 Token 用量，并可展开查看。
 - **人工审批**：Skill 脚本与 MCP 工具的执行可按策略弹出内联审批卡片，由用户确认后执行。
 - **断线续传与后台续跑**：生成过程通过 SSE 推送；网络波动或刷新页面后会自动从断点续传进度。
