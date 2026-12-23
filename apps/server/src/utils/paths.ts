@@ -110,6 +110,12 @@ export function getBackupsDir(): string {
   return dir;
 }
 
+export function getPkgCacheDir(): string {
+  const dir = path.join(getDataDir(), 'pkg-cache');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function isPathInsideDir(targetPath: string, rootDir: string): boolean {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);

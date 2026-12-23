@@ -1,13 +1,17 @@
 import type * as esbuild from 'esbuild-wasm';
 import {
+  extractBareImportSpecifiers,
   getDefaultEntryFile,
+  parseNpmPackageSpecifier,
   resolveBuiltinUiKitImport,
   SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_UI_KIT_COMPONENTS,
   SANDBOX_VENDOR_PACKAGES,
   transformVueSfc,
   type BackendStack,
+  type DynamicPackageEntry,
   type FrontendStack,
+  type ResolvePackagesResponse,
 } from '@snapbuild/shared';
 import { getEsbuild } from './esbuildClient';
 import { injectLoopGuard } from './loopGuard';
@@ -21,6 +25,59 @@ export { SANDBOX_VENDOR_PACKAGES };
 
 const VENDOR_SET = new Set<string>(SANDBOX_VENDOR_PACKAGES);
 const SECONDARY_SET = new Set<string>(SANDBOX_SECONDARY_PACKAGES);
+
+// 浏览器端会话级动态包元信息缓存，重复切换预览或微调代码时零额外 HTTP 往返
+const browserDynamicPkgCache = new Map<string, DynamicPackageEntry>();
+
+async function resolveDynamicPackagesViaApi(
+  origin: string,
+  specifiers: string[],
+): Promise<{ entries: Record<string, DynamicPackageEntry>; errors: Record<string, string> }> {
+  const entries: Record<string, DynamicPackageEntry> = {};
+  const errors: Record<string, string> = {};
+  const toFetch: string[] = [];
+
+  for (const raw of specifiers) {
+    const spec = raw.trim();
+    if (!spec) continue;
+    const hit = browserDynamicPkgCache.get(spec);
+    if (hit) {
+      entries[spec] = hit;
+    } else if (!toFetch.includes(spec)) {
+      toFetch.push(spec);
+    }
+  }
+
+  for (let i = 0; i < toFetch.length; i += 15) {
+    const chunk = toFetch.slice(i, i + 15);
+    const resp = await fetch(`${origin.replace(/\/+$/, '')}/api/public/pkg/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ specifiers: chunk }),
+    });
+    if (!resp.ok) {
+      const msg = `服务端动态依赖解析接口返回 HTTP ${resp.status}`;
+      for (const spec of chunk) {
+        errors[spec] = msg;
+      }
+      continue;
+    }
+    const payload = (await resp.json()) as ResolvePackagesResponse;
+    if (payload.packages) {
+      for (const [spec, entry] of Object.entries(payload.packages)) {
+        browserDynamicPkgCache.set(spec, entry);
+        entries[spec] = entry;
+      }
+    }
+    if (payload.errors) {
+      for (const [spec, errMsg] of Object.entries(payload.errors)) {
+        errors[spec] = errMsg;
+      }
+    }
+  }
+
+  return { entries, errors };
+}
 
 export interface SandboxVirtualFile {
   path: string;
@@ -486,8 +543,8 @@ function buildCspContent(
   runtimeProxyBaseUrl?: string | null,
 ): string {
   const scriptSrc = allowEval
-    ? `'unsafe-inline' 'unsafe-eval' ${origin}/sandbox/`
-    : `'unsafe-inline' ${origin}/sandbox/`;
+    ? `'unsafe-inline' 'unsafe-eval' ${origin}/sandbox/ ${origin}/api/public/pkg/`
+    : `'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`;
 
   const resolvedProxy = normalizeRuntimeProxyUrl(origin, runtimeProxyBaseUrl);
   const connectSrc = resolvedProxy
@@ -497,7 +554,7 @@ function buildCspContent(
   return [
     `default-src 'none'`,
     `script-src ${scriptSrc}`,
-    `style-src 'unsafe-inline' ${origin}/sandbox/`,
+    `style-src 'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`,
     `img-src * data: blob:`,
     `font-src data: ${origin}/sandbox/`,
     `connect-src ${connectSrc}`,
@@ -2258,6 +2315,25 @@ export async function compileSandboxHtml(
   const isReactStack = frontendStack === 'react-ts' || frontendStack === 'react-js';
   let usedBuiltinUiKit = false;
   const usedSecondaryPackages = new Set<string>();
+  const usedDynamicPackages = new Map<string, DynamicPackageEntry>();
+
+  // 预扫描工作区裸 npm 依赖并单次批量向服务端解析打包，避免构建阶段串行往返
+  const candidateDynamicSpecs = extractBareImportSpecifiers(fileMap).filter((spec) => {
+    if (VENDOR_SET.has(spec) || SECONDARY_SET.has(spec)) return false;
+    return parseNpmPackageSpecifier(spec).ok;
+  });
+  const preResolveErrors: Record<string, string> = {};
+  if (candidateDynamicSpecs.length > 0) {
+    try {
+      const resolvedBatch = await resolveDynamicPackagesViaApi(origin, candidateDynamicSpecs);
+      Object.assign(preResolveErrors, resolvedBatch.errors);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      for (const spec of candidateDynamicSpecs) {
+        preResolveErrors[spec] = msg;
+      }
+    }
+  }
 
   const virtualEntryId = frontendStack === 'vue-ts' ? 'snap-entry:main.ts' : 'snap-entry:main.tsx';
   const bootstrapCode =
@@ -2280,8 +2356,8 @@ export async function compileSandboxHtml(
         resolveDir: '/',
       }));
 
-      // 2. 路由全部模块引用：白名单包 / 相对路径 / @/ 别名 / 拒绝未知第三方包
-      build.onResolve({ filter: /.*/ }, (args) => {
+      // 2. 路由全部模块引用：白名单包 / 二级扩展 / 相对路径 / @/ 别名 / 同源动态 npm 依赖
+      build.onResolve({ filter: /.*/ }, async (args) => {
         const specifier = args.path;
 
         // 白名单离线包
@@ -2359,11 +2435,45 @@ export async function compileSandboxHtml(
           };
         }
 
-        // 未知第三方依赖：严禁发起外网请求，立即报错并列出白名单便于一键 AI 修复
+        // 同源动态 npm 依赖：经服务端按需安装打包并缓存后挂载至 window.__SNAP_DYN__
+        const checked = parseNpmPackageSpecifier(specifier);
+        if (!checked.ok) {
+          return {
+            errors: [
+              {
+                text: `沙箱不支持外部依赖 "${specifier}"：${checked.reason}。请移除该依赖或点击「交给 AI 一键修复」。`,
+              },
+            ],
+          };
+        }
+
+        let entry = browserDynamicPkgCache.get(specifier);
+        let resolveErr = preResolveErrors[specifier];
+        if (!entry && !resolveErr) {
+          try {
+            const single = await resolveDynamicPackagesViaApi(origin, [specifier]);
+            entry = single.entries[specifier];
+            resolveErr = single.errors[specifier];
+          } catch (err) {
+            resolveErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        if (entry) {
+          usedDynamicPackages.set(specifier, entry);
+          for (const secDep of entry.externalSecondaryDeps) {
+            usedSecondaryPackages.add(secDep);
+          }
+          return {
+            path: specifier,
+            namespace: 'snap-dyn',
+          };
+        }
+
         return {
           errors: [
             {
-              text: `离线沙箱不支持外部依赖包 "${specifier}"。当前内置白名单仅包含：${SANDBOX_VENDOR_PACKAGES.join(', ')}。请移除该依赖或点击「交给 AI 一键修复」。`,
+              text: `无法动态加载外部依赖 "${specifier}"：${resolveErr || '未知解析错误'}。请检查包名是否正确或点击「交给 AI 一键修复」。`,
             },
           ],
         };
@@ -2441,6 +2551,12 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
       // 3c. 按需二级扩展包从 window.__SNAP_EXT__ 加载（仅在源码实际 import 时按需注入脚本）
       build.onLoad({ filter: /.*/, namespace: 'snap-ext' }, (args) => ({
         contents: `module.exports = (window.__SNAP_EXT__ && window.__SNAP_EXT__[${JSON.stringify(args.path)}]) || {};`,
+        loader: 'js',
+      }));
+
+      // 3d. 同源动态 npm 依赖从 window.__SNAP_DYN__ 加载（共享唯一 React/Three 等底座实例）
+      build.onLoad({ filter: /.*/, namespace: 'snap-dyn' }, (args) => ({
+        contents: `module.exports = (window.__SNAP_DYN__ && window.__SNAP_DYN__[${JSON.stringify(args.path)}]) || {};`,
         loader: 'js',
       }));
 
@@ -2575,6 +2691,17 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
       return `${cssTag}<script src="${origin}/sandbox/ext/${pkg}.js"></script>`;
     })
     .join('\n  ');
+  const dynamicPackageTags = Array.from(usedDynamicPackages.values())
+    .sort((a, b) => a.specifier.localeCompare(b.specifier))
+    .map((entry) => {
+      const cssTag = entry.cssUrl
+        ? `<link rel="stylesheet" href="${origin}${entry.cssUrl}" />`
+        : '';
+      const jsTag = entry.isCssOnly ? '' : `<script src="${origin}${entry.jsUrl}"></script>`;
+      return `${cssTag}${jsTag}`;
+    })
+    .filter(Boolean)
+    .join('\n  ');
   const fontFacesCss = buildSandboxFontFacesCss(origin, { enableCjkFonts });
   const baseStyleCss = buildSandboxBaseStyleCss(theme);
   const tailwindConfigCss = buildSandboxTailwindConfigCss();
@@ -2604,6 +2731,7 @@ module.exports = { Fragment: Fragment, jsxDEV: jsxDEV };
   <script src="${vendorUrl}"></script>
   ${usedBuiltinUiKit ? `<script src="${uiKitUrl}"></script>` : ''}
   ${secondaryScripts}
+  ${dynamicPackageTags}
 </head>
 <body>
   <div id="root"></div>

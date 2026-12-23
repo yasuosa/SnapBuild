@@ -1004,6 +1004,21 @@ function runMigrations(db: DatabaseSync): void {
       ).run(Date.now());
     });
   }
+
+  if (!applied.has(14)) {
+    withTransaction(db, () => {
+      db.prepare(
+        `UPDATE skills
+         SET enabled = 1, updated_at = ?
+         WHERE source = 'builtin'
+           AND owner_id IS NULL
+           AND slug = 'interactive-3d-and-canvas'`,
+      ).run(Date.now());
+      db.prepare(
+        `INSERT INTO schema_migrations (version, name, applied_at) VALUES (14, '014_v024_enable_3d_canvas_skill', ?)`,
+      ).run(Date.now());
+    });
+  }
 }
 
 export function initDatabase(customPath?: string): DatabaseSync {

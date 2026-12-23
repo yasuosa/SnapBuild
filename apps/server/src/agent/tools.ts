@@ -26,7 +26,11 @@ import {
   type MediaAspectRatio,
   type StockOrientation,
 } from '../services/mediaAssetService.js';
-import { verifyBuild, type VerifyBuildResult } from '../services/verifyBuild.js';
+import {
+  verifyBuild,
+  type TechAuthenticitySpec,
+  type VerifyBuildResult,
+} from '../services/verifyBuild.js';
 import { autoFormatDenseWorkspaceFiles } from '../services/codeFormatter.js';
 import { runSkillScript } from './skillScriptRunner.js';
 import type { VirtualWorkspace } from './virtualWorkspace.js';
@@ -849,6 +853,8 @@ export interface AgentToolExecutionContext {
   hasMediaServiceConfigured?: boolean;
   expectsRealPhotography?: boolean;
   mediaMissingGateState?: { blockedOnce: boolean };
+  techAuthenticitySpec?: TechAuthenticitySpec | null;
+  techAuthenticityGateState?: { blockedOnce: boolean };
 }
 
 export interface AgentToolExecutionResult {
@@ -1120,6 +1126,11 @@ export async function executeAgentTool(
             ctx.mediaMissingGateState &&
             !ctx.mediaMissingGateState.blockedOnce,
         );
+        const allowTechAuthenticityBlock = Boolean(
+          ctx.techAuthenticitySpec &&
+            ctx.techAuthenticityGateState &&
+            !ctx.techAuthenticityGateState.blockedOnce,
+        );
         const result = await verifyBuild({
           files: ctx.workspace.getFileMap(),
           frontendStack: ctx.frontendStack,
@@ -1130,6 +1141,8 @@ export async function executeAgentTool(
           hasMediaServiceConfigured: ctx.hasMediaServiceConfigured,
           expectsRealPhotography: ctx.expectsRealPhotography,
           allowMediaMissingBlock,
+          techAuthenticitySpec: ctx.techAuthenticitySpec,
+          allowTechAuthenticityBlock,
         });
         if (
           allowMediaMissingBlock &&
@@ -1138,6 +1151,13 @@ export async function executeAgentTool(
         ) {
           ctx.mediaMissingGateState.blockedOnce = true;
         }
+        if (
+          allowTechAuthenticityBlock &&
+          ctx.techAuthenticityGateState &&
+          result.errors.some((e) => e.includes('[QUALITY:TECH_AUTHENTICITY]'))
+        ) {
+          ctx.techAuthenticityGateState.blockedOnce = true;
+        }
 
         const formattedHint =
           autoFormatRes.formatted.length > 0
@@ -1145,11 +1165,15 @@ export async function executeAgentTool(
                 .map((f) => `${f.path} ${f.beforeLines}→${f.afterLines}行`)
                 .join('、')}）`
             : '';
+        const dynamicHint =
+          result.resolvedDynamicPackages && result.resolvedDynamicPackages.length > 0
+            ? `，已动态打包缓存 ${result.resolvedDynamicPackages.join('、')}`
+            : '';
         const warningCount = result.warnings.length;
         const summary = result.ok
           ? warningCount > 0
-            ? `编译预检通过${formattedHint}，含 ${warningCount} 条质量提醒（入口：${result.entryFile}，${result.durationMs}ms）`
-            : `编译预检通过${formattedHint}（入口：${result.entryFile}，${result.durationMs}ms）`
+            ? `编译预检通过${formattedHint}${dynamicHint}，含 ${warningCount} 条质量提醒（入口：${result.entryFile}，${result.durationMs}ms）`
+            : `编译预检通过${formattedHint}${dynamicHint}（入口：${result.entryFile}，${result.durationMs}ms）`
           : `编译与质量预检发现 ${result.errors.length} 处阻塞问题（${result.durationMs}ms）`;
 
         const formattedBlock =

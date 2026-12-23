@@ -3,11 +3,13 @@ import {
   SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
+  parseNpmPackageSpecifier,
   resolveBuiltinUiKitImport,
   transformVueSfc,
   type BackendStack,
   type FrontendStack,
 } from '@snapbuild/shared';
+import { resolveDynamicPackage } from './dynamicPackageService.js';
 
 const VENDOR_SET = new Set<string>([...SANDBOX_VENDOR_PACKAGES, ...SANDBOX_SECONDARY_PACKAGES]);
 
@@ -24,6 +26,12 @@ const IGNORED_EXTENSIONS = new Set([
 
 export type VerifyQualityMode = 'agent' | 'warn_only' | 'off';
 
+export interface TechAuthenticitySpec {
+  label: string;
+  requiredSignals: RegExp[];
+  guidance: string;
+}
+
 export interface VerifyBuildInput {
   files: Map<string, string> | Array<{ path: string; content: string }>;
   frontendStack: FrontendStack;
@@ -38,6 +46,12 @@ export interface VerifyBuildInput {
   expectsRealPhotography?: boolean;
   /** 是否允许本轮因缺少真实摄影图触发一次阻塞（调用方按 run 最多允许 1 次，防止上游故障死循环） */
   allowMediaMissingBlock?: boolean;
+  /** 专业引擎/技术真实性闸门（防 3D/地图/图谱/物理/音频被静态图或 CSS 假实现敷衍） */
+  techAuthenticitySpec?: TechAuthenticitySpec | null;
+  /** 是否允许本轮因技术真实性不达标触发一次阻塞（按 run 最多允许 1 次） */
+  allowTechAuthenticityBlock?: boolean;
+  /** 是否允许动态按需安装并打包浏览器端 npm 依赖（默认 true） */
+  allowDynamicPackages?: boolean;
 }
 
 export interface VerifyBuildResult {
@@ -46,6 +60,7 @@ export interface VerifyBuildResult {
   warnings: string[];
   entryFile: string;
   durationMs: number;
+  resolvedDynamicPackages?: string[];
 }
 
 const NEUTRAL_UI_SYMBOLS = new Set([
@@ -138,6 +153,8 @@ export interface StaticQualityCheckOptions {
   hasMediaServiceConfigured?: boolean;
   expectsRealPhotography?: boolean;
   allowMediaMissingBlock?: boolean;
+  techAuthenticitySpec?: TechAuthenticitySpec | null;
+  allowTechAuthenticityBlock?: boolean;
 }
 
 function stripBlobLiteralsForLineMetrics(source: string): string {
@@ -537,6 +554,22 @@ export function runStaticQualityChecks(
     );
   }
 
+  if (options.techAuthenticitySpec && options.allowTechAuthenticityBlock) {
+    const combinedCode = Array.from(fileMap.entries())
+      .filter(([p]) => /\.(?:tsx|ts|jsx|js|mjs|vue|html)$/i.test(p))
+      .map(([, c]) => stripJsComments(c))
+      .join('\n');
+    const hasAuthenticTechSignal = options.techAuthenticitySpec.requiredSignals.some((re) =>
+      re.test(combinedCode),
+    );
+    if (!hasAuthenticTechSignal) {
+      pushBlockingOrWarn(
+        `[QUALITY:TECH_AUTHENTICITY] 当前需求属于「${options.techAuthenticitySpec.label}」专业技术场景，但工作区源码未检测到对应的真实图形/引擎实现（严禁用平面 <img> 套 CSS 旋转、静态方块或手绘简笔画敷衍）。${options.techAuthenticitySpec.guidance}`,
+        true,
+      );
+    }
+  }
+
   if (
     largeDisplayEmojiHits.length >= 1 ||
     mediaFieldEmojiHits.length >= 3 ||
@@ -923,7 +956,11 @@ export async function verifyBuild(input: VerifyBuildInput): Promise<VerifyBuildR
     hasMediaServiceConfigured: input.hasMediaServiceConfigured,
     expectsRealPhotography: input.expectsRealPhotography,
     allowMediaMissingBlock: input.allowMediaMissingBlock,
+    techAuthenticitySpec: input.techAuthenticitySpec,
+    allowTechAuthenticityBlock: input.allowTechAuthenticityBlock,
   };
+  const allowDynamicPackages = input.allowDynamicPackages !== false;
+  const resolvedDynamicPackages = new Set<string>();
 
   if (input.frontendStack === 'html') {
     return verifyHtmlStack(
@@ -973,7 +1010,7 @@ if (App && typeof document !== 'undefined') {
         resolveDir: '/',
       }));
 
-      build.onResolve({ filter: /.*/ }, (args) => {
+      build.onResolve({ filter: /.*/ }, async (args) => {
         const specifier = args.path;
 
         if (VENDOR_SET.has(specifier)) {
@@ -1038,13 +1075,45 @@ if (App && typeof document !== 'undefined') {
           };
         }
 
-        return {
-          errors: [
-            {
-              text: `离线沙箱不支持外部依赖包 "${specifier}"。允许的白名单依赖仅包含：${SANDBOX_VENDOR_PACKAGES.join(', ')}`,
-            },
-          ],
-        };
+        if (!allowDynamicPackages) {
+          return {
+            errors: [
+              {
+                text: `离线沙箱不支持外部依赖包 "${specifier}"。允许的白名单依赖仅包含：${SANDBOX_VENDOR_PACKAGES.join(', ')}`,
+              },
+            ],
+          };
+        }
+
+        const checked = parseNpmPackageSpecifier(specifier);
+        if (!checked.ok) {
+          return {
+            errors: [
+              {
+                text: `沙箱拒绝外部依赖 "${specifier}"：${checked.reason}`,
+              },
+            ],
+          };
+        }
+
+        try {
+          // 预检阶段即完成按需安装与打包缓存，确保坏包立刻暴露且预览首屏毫秒级命中缓存
+          await resolveDynamicPackage(specifier);
+          resolvedDynamicPackages.add(specifier);
+          return {
+            path: specifier,
+            namespace: 'snap-dyn',
+          };
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          return {
+            errors: [
+              {
+                text: `动态依赖 "${specifier}" 安装或浏览器打包失败：${reason}。请确认包名与子路径存在且支持浏览器环境，或改用内置/纯前端兼容库。`,
+              },
+            ],
+          };
+        }
       });
 
       // 使用 CommonJS stub 兼容默认导出与任意具名导入，避免白名单依赖误报导出错误
@@ -1056,6 +1125,12 @@ if (App && typeof document !== 'undefined') {
       // 内置 shadcn/ui 组件虚拟桩，与前端沙箱 window.__SNAP_UI__ 严格对齐
       build.onLoad({ filter: /.*/, namespace: 'snap-ui-kit' }, (args) => ({
         contents: `module.exports = globalThis.__SNAP_UI__?.[${JSON.stringify(args.path)}] ?? {};`,
+        loader: 'js',
+      }));
+
+      // 按需动态 npm 依赖虚拟桩，与前端沙箱 window.__SNAP_DYN__ 严格对齐
+      build.onLoad({ filter: /.*/, namespace: 'snap-dyn' }, (args) => ({
+        contents: `module.exports = globalThis.__SNAP_DYN__?.[${JSON.stringify(args.path)}] ?? {};`,
         loader: 'js',
       }));
 
@@ -1123,6 +1198,8 @@ if (App && typeof document !== 'undefined') {
     );
     warnings.push(...qualityWarnings);
 
+    const dynamicList = Array.from(resolvedDynamicPackages).sort();
+
     if (qualityErrors.length > 0) {
       return {
         ok: false,
@@ -1130,6 +1207,7 @@ if (App && typeof document !== 'undefined') {
         warnings,
         entryFile: resolvedEntry,
         durationMs: Date.now() - startTime,
+        ...(dynamicList.length > 0 ? { resolvedDynamicPackages: dynamicList } : {}),
       };
     }
 
@@ -1139,6 +1217,7 @@ if (App && typeof document !== 'undefined') {
       warnings,
       entryFile: resolvedEntry,
       durationMs: Date.now() - startTime,
+      ...(dynamicList.length > 0 ? { resolvedDynamicPackages: dynamicList } : {}),
     };
   } catch (err) {
     const errors: string[] = [];

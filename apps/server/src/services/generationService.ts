@@ -1690,6 +1690,12 @@ export async function executeGenerationStream(
           userPrompt: request.prompt,
           frontendStack,
           backendStack,
+          engineContext: domainRecipe.isEngineDriven
+            ? {
+                label: domainRecipe.label,
+                recommendedEngine: domainRecipe.recommendedEngine,
+              }
+            : null,
         });
         const styleStream = styleTarget.runtime.plugin.streamGenerate({
           systemPrompt: styleReq.systemPrompt,
@@ -1776,9 +1782,10 @@ export async function executeGenerationStream(
               wasSkipped: resolvedStyle.wasSkipped,
               seededCssPath,
             });
-            const styleMediaPlan: DesignMediaPlanItem[] =
-              resolvedStyle.selectedCard.mediaPlan &&
-              resolvedStyle.selectedCard.mediaPlan.length > 0
+            const styleMediaPlan: DesignMediaPlanItem[] = domainRecipe.isEngineDriven
+              ? []
+              : resolvedStyle.selectedCard.mediaPlan &&
+                  resolvedStyle.selectedCard.mediaPlan.length > 0
                 ? resolvedStyle.selectedCard.mediaPlan
                 : synthesizeDomainMediaPlan(
                     domainRecipe,
@@ -1789,11 +1796,20 @@ export async function executeGenerationStream(
               styleMediaPlan,
               'style_direction',
             );
-            architectBrief = [
-              styleBriefBase,
-              formatDomainExecutionRecipeBlock(domainRecipe),
-              styleMediaBlock,
-            ]
+            // 专业图形/引擎驱动型应用优先把品类引擎蓝图置于视觉令牌之前，杜绝被皮肤卡片误导成营销官网
+            architectBrief = (
+              domainRecipe.isEngineDriven
+                ? [
+                    formatDomainExecutionRecipeBlock(domainRecipe),
+                    styleBriefBase,
+                    styleMediaBlock,
+                  ]
+                : [
+                    styleBriefBase,
+                    formatDomainExecutionRecipeBlock(domainRecipe),
+                    styleMediaBlock,
+                  ]
+            )
               .filter(Boolean)
               .join('\n\n');
             styleDirectionCompleted = true;
@@ -1952,19 +1968,28 @@ export async function executeGenerationStream(
               }
             }
 
-            const effectiveMediaPlan: DesignMediaPlanItem[] =
-              designBrief && designBrief.mediaPlan.length > 0
+            const effectiveMediaPlan: DesignMediaPlanItem[] = domainRecipe.isEngineDriven
+              ? []
+              : designBrief && designBrief.mediaPlan.length > 0
                 ? designBrief.mediaPlan
                 : synthesizeDomainMediaPlan(domainRecipe, request.prompt);
             const mediaBlock = await runParallelMediaPrefetch(
               effectiveMediaPlan,
               'design_blueprint',
             );
-            architectBrief = [
-              architectBrief,
-              formatDomainExecutionRecipeBlock(domainRecipe),
-              mediaBlock,
-            ]
+            architectBrief = (
+              domainRecipe.isEngineDriven
+                ? [
+                    formatDomainExecutionRecipeBlock(domainRecipe),
+                    architectBrief,
+                    mediaBlock,
+                  ]
+                : [
+                    architectBrief,
+                    formatDomainExecutionRecipeBlock(domainRecipe),
+                    mediaBlock,
+                  ]
+            )
               .filter(Boolean)
               .join('\n\n');
 
@@ -2193,6 +2218,7 @@ export async function executeGenerationStream(
     let renderCriticRounds = 0;
     const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 2;
     const mediaMissingGateState = { blockedOnce: false };
+    const techAuthenticityGateState = { blockedOnce: false };
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
     // Plan 模式多轮修订：取同一会话最近一份已完成的计划卡，供上下文注入与兜底继承
@@ -3969,6 +3995,10 @@ export async function executeGenerationStream(
                   expectsRealPhotography:
                     domainRecipe.expectsRealPhotography && !isFastLocalEditTurn,
                   mediaMissingGateState,
+                  techAuthenticitySpec: isFastLocalEditTurn
+                    ? null
+                    : (domainRecipe.techAuthenticitySpec ?? null),
+                  techAuthenticityGateState,
                 });
               }
             }

@@ -12,6 +12,7 @@ import { createHealthRoutes } from './routes/health.js';
 import { createMarketplaceRoutes } from './routes/marketplace.js';
 import { createMcpRoutes } from './routes/mcp.js';
 import { createMediaRoutes } from './routes/media.js';
+import { createPackageRoutes } from './routes/packages.js';
 import { createProfileRoutes } from './routes/profile.js';
 import { createRuntimeRoutes } from './routes/runtime.js';
 import { createSessionRoutes } from './routes/sessions.js';
@@ -165,7 +166,9 @@ export function createApp(): Hono {
 
   app.onError((err, c) => {
     const isCrossOriginSubresource =
-      c.req.path.startsWith('/api/public/assets/') || c.req.path.startsWith('/sandbox/');
+      c.req.path.startsWith('/api/public/assets/') ||
+      c.req.path.startsWith('/api/public/pkg/') ||
+      c.req.path.startsWith('/sandbox/');
 
     if (err instanceof AppError) {
       if (isCrossOriginSubresource) {
@@ -211,6 +214,7 @@ export function createApp(): Hono {
   app.route('/api', createAttachmentRoutes());
   app.route('/api', createAudioRoutes());
   app.route('/api', createMediaRoutes());
+  app.route('/api', createPackageRoutes());
   app.route('/api', createRuntimeRoutes());
   app.route('/api', createDeployRoutes());
   app.route('/api', createSettingsRoutes());

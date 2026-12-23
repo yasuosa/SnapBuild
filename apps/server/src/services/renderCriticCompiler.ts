@@ -5,12 +5,15 @@ import {
   SANDBOX_SECONDARY_PACKAGES,
   SANDBOX_VENDOR_PACKAGES,
   getDefaultEntryFile,
+  parseNpmPackageSpecifier,
   resolveBuiltinUiKitImport,
   transformVueSfc,
   type BackendStack,
+  type DynamicPackageEntry,
   type FrontendStack,
 } from '@snapbuild/shared';
 import { resolveProjectRoot } from '../utils/paths.js';
+import { resolveDynamicPackage } from './dynamicPackageService.js';
 
 const VENDOR_SET = new Set<string>(SANDBOX_VENDOR_PACKAGES);
 const SECONDARY_SET = new Set<string>(SANDBOX_SECONDARY_PACKAGES);
@@ -482,12 +485,12 @@ function rewriteSandboxAssetUrls(source: string, origin: string, theme: 'dark' |
 
 function buildCspContent(origin: string, allowEval: boolean): string {
   const scriptSrc = allowEval
-    ? `'unsafe-inline' 'unsafe-eval' ${origin}/sandbox/`
-    : `'unsafe-inline' ${origin}/sandbox/`;
+    ? `'unsafe-inline' 'unsafe-eval' ${origin}/sandbox/ ${origin}/api/public/pkg/`
+    : `'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`;
   return [
     `default-src 'none'`,
     `script-src ${scriptSrc}`,
-    `style-src 'unsafe-inline' ${origin}/sandbox/`,
+    `style-src 'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`,
     `img-src * data: blob:`,
     `font-src data: ${origin}/sandbox/`,
     `connect-src 'none'`,
@@ -688,7 +691,12 @@ export interface CompileCriticSrcdocInput {
  */
 export async function compileCriticSrcdoc(
   input: CompileCriticSrcdocInput,
-): Promise<{ srcdoc: string; entryFile: string; detectedTheme: 'dark' | 'light' }> {
+): Promise<{
+  srcdoc: string;
+  entryFile: string;
+  detectedTheme: 'dark' | 'light';
+  usedLibraries: string[];
+}> {
   const fileMap = new Map<string, string>();
   for (const [rawPath, content] of input.files.entries()) {
     const clean = normalizePath(rawPath);
@@ -771,6 +779,7 @@ export async function compileCriticSrcdoc(
       srcdoc: rewriteSandboxAssetUrls(html, origin, detectedTheme),
       entryFile: resolvedEntry,
       detectedTheme,
+      usedLibraries: /<canvas\b/i.test(html) ? ['html-canvas'] : [],
     };
   }
 
@@ -778,6 +787,7 @@ export async function compileCriticSrcdoc(
   const isReactStack = input.frontendStack === 'react-ts' || input.frontendStack === 'react-js';
   let usedBuiltinUiKit = false;
   const usedSecondaryPackages = new Set<string>();
+  const usedDynamicPackages = new Map<string, DynamicPackageEntry>();
   const collectedCss = new Map<string, string>();
   const virtualEntryId =
     input.frontendStack === 'vue-ts' ? 'snap-critic:main.ts' : 'snap-critic:main.tsx';
@@ -821,7 +831,7 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
         resolveDir: '/',
       }));
 
-      build.onResolve({ filter: /.*/ }, (args) => {
+      build.onResolve({ filter: /.*/ }, async (args) => {
         const spec = args.path;
         if (VENDOR_SET.has(spec)) {
           return { path: spec, namespace: 'snap-vendor' };
@@ -856,7 +866,26 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
           }
           return { errors: [{ text: `无法解析别名 ${spec}` }] };
         }
-        return { errors: [{ text: `不支持外部依赖 ${spec}` }] };
+        const checked = parseNpmPackageSpecifier(spec);
+        if (!checked.ok) {
+          return { errors: [{ text: `不支持外部依赖 ${spec}：${checked.reason}` }] };
+        }
+        try {
+          const entry = await resolveDynamicPackage(spec);
+          usedDynamicPackages.set(spec, entry);
+          for (const secDep of entry.externalSecondaryDeps) {
+            usedSecondaryPackages.add(secDep);
+          }
+          return { path: spec, namespace: 'snap-dyn' };
+        } catch (err) {
+          return {
+            errors: [
+              {
+                text: `动态依赖 ${spec} 解析失败：${err instanceof Error ? err.message : String(err)}`,
+              },
+            ],
+          };
+        }
       });
 
       build.onLoad({ filter: /.*/, namespace: 'snap-vendor' }, (args) => {
@@ -879,6 +908,11 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
 
       build.onLoad({ filter: /.*/, namespace: 'snap-ext' }, (args) => ({
         contents: `module.exports = (window.__SNAP_EXT__ && window.__SNAP_EXT__[${JSON.stringify(args.path)}]) || {};`,
+        loader: 'js',
+      }));
+
+      build.onLoad({ filter: /.*/, namespace: 'snap-dyn' }, (args) => ({
+        contents: `module.exports = (window.__SNAP_DYN__ && window.__SNAP_DYN__[${JSON.stringify(args.path)}]) || {};`,
         loader: 'js',
       }));
 
@@ -947,6 +981,17 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
       return `${cssTag}<script src="${origin}/sandbox/ext/${pkg}.js"></script>`;
     })
     .join('\n  ');
+  const dynamicPackageTags = Array.from(usedDynamicPackages.values())
+    .sort((a, b) => a.specifier.localeCompare(b.specifier))
+    .map((entry) => {
+      const cssTag = entry.cssUrl
+        ? `<link rel="stylesheet" href="${origin}${entry.cssUrl}" />`
+        : '';
+      const jsTag = entry.isCssOnly ? '' : `<script src="${origin}${entry.jsUrl}"></script>`;
+      return `${cssTag}${jsTag}`;
+    })
+    .filter(Boolean)
+    .join('\n  ');
   const csp = buildCspContent(origin, input.frontendStack === 'vue-ts');
   const resolvedPlainCss = rewriteSandboxAssetUrls(plainStyles.join('\n\n'), origin, detectedTheme);
   const resolvedTailwindCss = rewriteSandboxAssetUrls(
@@ -973,6 +1018,7 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
   <script src="${vendorUrl}"></script>
   ${usedBuiltinUiKit ? `<script src="${uiKitUrl}"></script>` : ''}
   ${secondaryScripts}
+  ${dynamicPackageTags}
 </head>
 <body>
   <div id="root"></div>
@@ -980,5 +1026,13 @@ requestAnimationFrame(() => window.__SNAP_REPORT_READY__?.());`;
 </body>
 </html>`;
 
-  return { srcdoc, entryFile: resolvedEntry, detectedTheme };
+  const usedLibraries = Array.from(
+    new Set([
+      ...Array.from(usedSecondaryPackages),
+      ...Array.from(usedDynamicPackages.keys()),
+      ...(/<canvas\b/i.test(allCodeText) ? ['canvas'] : []),
+    ]),
+  ).sort();
+
+  return { srcdoc, entryFile: resolvedEntry, detectedTheme, usedLibraries };
 }

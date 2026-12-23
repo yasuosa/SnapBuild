@@ -828,11 +828,11 @@ function getBriefStackConstraintLines(
   const lines: string[] = [`- 默认入口文件：\`${entryFile}\``];
   if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
     lines.push(
-      '- 前端沙箱白名单依赖仅限：`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`framer-motion`、`date-fns`、`zod`（禁止未列入的第三方 npm 包或外部 CSS import）。',
+      '- 前端沙箱具备三层完整生态能力：1) 零延迟内置核心底座（`react`、`react-dom`、`lucide-react`、`recharts`、`clsx`、`tailwind-merge`、`framer-motion`、`date-fns`、`zod`、`@tanstack/react-table`、`canvas-confetti`、`sonner`、`cmdk`、`vaul` 等 + 26 个 `@/components/ui/*` + 14 个 `@/components/motion/*`）；2) 毫秒级按需预打包专业引擎（`three`、`echarts`、`d3`、`leaflet`）；3) **服务端动态按需装包打包任意浏览器端 npm 包、子路径与 CSS/JSON**（如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react`、`@xyflow/react/dist/style.css`、`d3-geo`、`topojson-client`、`world-atlas/countries-110m.json`、`matter-js`、`tone`、`mermaid`、`marked`、`katex`、`cobe`、`gsap` 等；仅禁止 `fs`/`child_process` 等 Node 服务端包）。',
     );
   } else if (frontendStack === 'vue-ts') {
     lines.push(
-      '- Vue 3 运行在浏览器模板编译沙箱中：必须使用 `defineComponent({ setup(), template })`，禁止 `.vue` 单文件 SFC 与 React 图标库。',
+      '- Vue 3 运行在浏览器模板编译沙箱中：必须使用 `defineComponent({ setup(), template })`，禁止 `.vue` 单文件 SFC 与 React 图标库；同样支持按需导入 `three`、`echarts`、`d3`、`leaflet` 与任意浏览器端动态 npm 包。',
     );
   } else {
     lines.push('- 原生 HTML/CSS/JS 零构建直接运行，使用相对路径引用脚本与样式。');
@@ -891,10 +891,14 @@ export function buildThinkerBriefRequest(params: {
     '1. 仅输出清晰简洁的结构化中文架构简报，总字数控制在 600~1800 字（绝不超过 3200 字）。',
     '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（写码将由下游执行模型接力完成）。',
     '3. 请按以下 4 个小节精炼输出，并在末尾附带 1 块结构化 `snap-design-brief` JSON 蓝图：',
-    '   - **一、商用成品模块闭环与首屏设计**：明确 5~7 个节奏交替的页面区块（或完整游戏/工作台交互模块），杜绝首屏大面积留白、空状态首页或半成品骨架。',
-    '   - **二、多文件拆分与模块契约**：规划 5~8 个职责清晰的文件（含 `src/index.css`、`src/data/*` 与独立组件），明确核心数据结构与 props 边界。',
-    '   - **三、丰满预置数据与交互细节**：规划 6~12 条地道贴合行业的初始数据、完整筛选/弹窗/抽屉/表单校验/`localStorage` 持久化与 `sonner` 反馈（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓，禁用 `TODO`/`敬请期待`）。',
-    '   - **四、视觉美学令牌、真实摄影媒体策略与排版避坑**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`，大标题 `text-balance`，严禁对中文标题用 `-webkit-text-stroke`）、内置 `@/components/ui/*` 与 2~3 处 `@/components/motion/*` 焦点选型；**严禁手绘大尺寸 SVG 简笔画冒充摄影或 Emoji 冒充大图**，视觉品类必须规划真实摄影配图（`mediaPlan`）。',
+    domainRecipe.isEngineDriven
+      ? `   - **一、专业引擎选型与沉浸式主舞台布局**：明确声明要采用的真实图形/领域引擎（如 ${domainRecipe.recommendedEngine ?? '专业浏览器引擎'}）与核心渲染/物理/交互管线，规划全视口主舞台 + 克制悬浮 HUD 布局，严禁做成营销官网或用平面图片假冒真实引擎效果。`
+      : '   - **一、商用成品模块闭环与首屏设计**：明确 5~7 个节奏交替的页面区块（或完整游戏/工作台交互模块），杜绝首屏大面积留白、空状态首页或半成品骨架。',
+    '   - **二、多文件拆分与模块契约**：规划 5~8 个职责清晰的文件（含 `src/index.css`、`src/data/*` 与独立引擎/UI 组件），明确核心数据结构、状态与 props 边界。',
+    '   - **三、丰满预置数据与交互细节**：规划 6~14 条地道贴合行业的初始数据、完整筛选/弹窗/抽屉/相机操控/参数调节与状态反馈（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓，禁用 `TODO`/`敬请期待`）。',
+    domainRecipe.isEngineDriven
+      ? '   - **四、HUD 视觉美学令牌与离线可靠性**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配与 HUD 表面层次；3D/画布纹理与数据优先采用程序化 `CanvasTexture`、内置着色器或 npm 离线数据包（零外网 404/CORS 风险），`mediaPlan` 必须留空数组 `[]`。'
+      : '   - **四、视觉美学令牌、真实摄影媒体策略与排版避坑**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`，大标题 `text-balance`，严禁对中文标题用 `-webkit-text-stroke`）、内置 `@/components/ui/*` 与 2~3 处 `@/components/motion/*` 焦点选型；**严禁手绘大尺寸 SVG 简笔画冒充摄影或 Emoji 冒充大图**，视觉品类必须规划真实摄影配图（`mediaPlan`）。',
     '4. 末尾附带一段紧凑的 ` ```snap-design-brief ` JSON（包含精准 hex 颜色令牌、组件选型与 2~3 条高质感英文摄影配图 `mediaPlan`，供下游自动并行预生成真实图片；纯后台看板/小游戏等非摄影品类 `mediaPlan` 可留空数组 `[]`）：',
     '```snap-design-brief',
     '{"archetype":"dark_dashboard|editorial|consumer_lifestyle|playful_interactive|minimal_workspace|luxury_brand","themeMode":"dark|light","visualDirection":"一句话定调","tokens":{"--background":"#09090b","--foreground":"#fafafa","--card":"#141418","--primary":"#f97316","--muted":"#1f1f26","--muted-foreground":"#a1a1aa","--border":"#27272a","--radius":"0.625rem"},"typography":{"display":"Space Grotesk","body":"Plus Jakarta Sans","mono":"JetBrains Mono"},"uiKitComponents":["button","card","tabs","dialog","sheet","sonner"],"motionPrimitives":["blur-fade","marquee","border-beam"],"componentTree":["src/index.css","src/data/mock.ts","src/components/Navbar.tsx","src/components/HeroSection.tsx","src/App.tsx"],"mediaPlan":[{"slot":"hero","mode":"generate","promptOrQuery":"editorial studio photography of ..., dramatic natural lighting, 35mm lens, no text, no watermark","aspectRatio":"16:9"}]}',

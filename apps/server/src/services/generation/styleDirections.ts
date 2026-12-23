@@ -148,9 +148,24 @@ export function buildStyleDirectionsRequest(params: {
   userPrompt: string;
   frontendStack: FrontendStack;
   backendStack: BackendStack;
+  engineContext?: {
+    label: string;
+    recommendedEngine?: string;
+  } | null;
 }): { systemPrompt: string; messages: Array<{ role: 'user'; content: string }> } {
+  const engineDirective = params.engineContext
+    ? [
+        '',
+        '## 专业图形/交互引擎工作台适配（最高优先级）',
+        `- 当前需求属于【${params.engineContext.label}】${params.engineContext.recommendedEngine ? `，将采用真实专业引擎 ${params.engineContext.recommendedEngine} 驱动` : ''}。`,
+        '- 请将 3 套方向构思为 **3 套风格迥异的专业交互工作台/HUD 视觉皮肤**（如：深空遥测暗色 HUD、高对比科研浅色观测台、复古天文仪/琥珀金控台），`navItems` 写工作台图层/模式切换项，`cards` 写核心控制模块或数据图层，**绝不要做成上下滚动的普通品牌营销官网**。',
+        '- 所有方案的 `mediaPlan` 必须留空数组 `[]`（画布/3D 场景由专业引擎实时渲染，严禁预生成 2D 平面假图替代）。',
+      ]
+    : [];
+
   const systemPrompt = [
     '你是 SnapBuild 的首席品牌视觉总监。收到用户的产品需求后，你的唯一任务是快速构思 **3 套风格迥异、各有辨识度的视觉设计方向**，供用户在正式写码前一眼对比选择。',
+    ...engineDirective,
     '',
     '## 严格输出协议',
     '- **只输出**一个 ```snap-style-directions 代码块（严格合法 JSON，不要输出任何额外解释文字或代码）。',
