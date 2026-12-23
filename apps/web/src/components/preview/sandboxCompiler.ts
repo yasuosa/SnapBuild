@@ -614,12 +614,14 @@ function injectHtmlSourceLocs(source: string, filePath: string, startLine = 1): 
     const attrSlice = source.slice(nameEnd, tagEnd);
 
     if (!SKIP_HTML_LOC_TAGS.has(tagNameLower) && !/\bdata-snap-loc\s*=/i.test(attrSlice)) {
+      const lastNewlineBeforeTag = source.lastIndexOf('\n', i - 1);
+      const tagStartCol = i - lastNewlineBeforeTag;
       const insertPos = isSelfClosing ? lastUnquotedNonWsIdx : tagEnd;
       chunks.push(source.slice(lastEmit, insertPos));
       chunks.push(
         isSelfClosing
-          ? ` data-snap-loc="${safePath}:${tagStartLine}" `
-          : ` data-snap-loc="${safePath}:${tagStartLine}"`,
+          ? ` data-snap-loc="${safePath}:${tagStartLine}:${tagStartCol}" `
+          : ` data-snap-loc="${safePath}:${tagStartLine}:${tagStartCol}"`,
       );
       lastEmit = insertPos;
     }
@@ -962,8 +964,132 @@ function buildBridgeScript(
     overlayLabel.style.left = leftPos + 'px';
   }
 
+  var designModeEnabled = false;
+  var selectedDesignEl = null;
+  var inlineEditingEl = null;
+  var inlineEditingOrigText = '';
+
+  function isInteractiveCanvasMode() {
+    return inspectEnabled || designModeEnabled;
+  }
+
+  function isDirectLeafTextElement(el) {
+    if (!el || !el.childNodes) return false;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'img' || tag === 'svg' || tag === 'video' || tag === 'canvas') {
+      return false;
+    }
+    var hasText = false;
+    for (var idx = 0; idx < el.childNodes.length; idx++) {
+      var node = el.childNodes[idx];
+      if (node.nodeType === 1) return false;
+      if (node.nodeType === 3 && (node.nodeValue || '').trim().length > 0) hasText = true;
+    }
+    return hasText;
+  }
+
+  function emitDesignSelect(el) {
+    if (!el) return;
+    selectedDesignEl = el;
+    paintOverlay(el, true);
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    var editable = isDirectLeafTextElement(el);
+    var directText = editable ? (el.textContent || '').trim() : '';
+    post('design_select', {
+      tagName: (el.tagName || 'div').toLowerCase(),
+      sourceLoc: getSourceLoc(el),
+      selectorHint: buildSelectorHint(el),
+      className: getClassString(el),
+      directText: directText.slice(0, 300),
+      isDirectTextEditable: editable,
+      computedStyles: cs ? {
+        fontFamily: cs.fontFamily || '',
+        fontSize: cs.fontSize || '',
+        fontWeight: cs.fontWeight || '',
+        color: cs.color || '',
+        backgroundColor: cs.backgroundColor || '',
+        borderRadius: cs.borderRadius || '',
+        paddingTop: cs.paddingTop || '',
+        paddingRight: cs.paddingRight || '',
+        paddingBottom: cs.paddingBottom || '',
+        paddingLeft: cs.paddingLeft || '',
+        marginBottom: cs.marginBottom || '',
+        textAlign: cs.textAlign || '',
+        borderWidth: cs.borderTopWidth || ''
+      } : {}
+    });
+  }
+
+  function finishInlineTextEdit(commit) {
+    if (!inlineEditingEl) return;
+    var el = inlineEditingEl;
+    var origText = inlineEditingOrigText;
+    inlineEditingEl = null;
+    inlineEditingOrigText = '';
+    el.removeAttribute('contenteditable');
+    el.style.outline = '';
+    el.style.outlineOffset = '';
+    if (!commit) {
+      el.textContent = origText;
+      return;
+    }
+    var nextText = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (nextText !== origText) {
+      post('design_inline_text_commit', {
+        tagName: (el.tagName || 'div').toLowerCase(),
+        sourceLoc: getSourceLoc(el),
+        selectorHint: buildSelectorHint(el),
+        oldText: origText,
+        newText: nextText
+      });
+    }
+    if (selectedDesignEl === el) {
+      emitDesignSelect(el);
+    }
+  }
+
+  function onDesignDblClick(e) {
+    if (!designModeEnabled) return;
+    var target = resolveInspectTarget(e.target) || selectedDesignEl;
+    if (!target || !isDirectLeafTextElement(target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    if (inlineEditingEl && inlineEditingEl !== target) {
+      finishInlineTextEdit(true);
+    }
+    inlineEditingEl = target;
+    inlineEditingOrigText = (target.textContent || '').trim();
+    target.setAttribute('contenteditable', 'true');
+    target.style.outline = '2px solid #22c55e';
+    target.style.outlineOffset = '2px';
+    try { target.focus(); } catch (_) {}
+    var onBlur = function() {
+      target.removeEventListener('blur', onBlur);
+      target.removeEventListener('keydown', onInlineKey);
+      finishInlineTextEdit(true);
+    };
+    var onInlineKey = function(ke) {
+      if (ke.key === 'Escape') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        target.removeEventListener('blur', onBlur);
+        target.removeEventListener('keydown', onInlineKey);
+        finishInlineTextEdit(false);
+      } else if (ke.key === 'Enter' && !ke.shiftKey) {
+        ke.preventDefault();
+        ke.stopPropagation();
+        target.removeEventListener('blur', onBlur);
+        target.removeEventListener('keydown', onInlineKey);
+        finishInlineTextEdit(true);
+      }
+    };
+    target.addEventListener('blur', onBlur);
+    target.addEventListener('keydown', onInlineKey);
+  }
+
   function onPointerMove(e) {
-    if (!inspectEnabled) return;
+    if (!isInteractiveCanvasMode() || inlineEditingEl) return;
     e.stopPropagation();
     var target = resolveInspectTarget(e.target);
     if (target !== hoveredEl) {
@@ -971,25 +1097,36 @@ function buildBridgeScript(
     }
     if (target) {
       paintOverlay(target, false);
+    } else if (designModeEnabled && selectedDesignEl && selectedDesignEl.isConnected) {
+      paintOverlay(selectedDesignEl, false);
     } else if (!isFlashing) {
       hideOverlay();
     }
   }
 
   function onBlockPointer(e) {
-    if (!inspectEnabled) return;
+    if (!isInteractiveCanvasMode()) return;
+    if (inlineEditingEl && (e.target === inlineEditingEl || inlineEditingEl.contains(e.target))) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
   }
 
   function onInspectClick(e) {
-    if (!inspectEnabled) return;
+    if (!isInteractiveCanvasMode()) return;
+    if (inlineEditingEl && (e.target === inlineEditingEl || inlineEditingEl.contains(e.target))) return;
+    if (inlineEditingEl) {
+      finishInlineTextEdit(true);
+    }
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
     var target = resolveInspectTarget(e.target) || hoveredEl;
     if (!target) return;
+    if (designModeEnabled) {
+      emitDesignSelect(target);
+      return;
+    }
     var tagName = (target.tagName || 'div').toLowerCase();
     var sourceLoc = getSourceLoc(target);
     var rawText = (typeof target.innerText === 'string' && target.innerText) || target.textContent || '';
@@ -1008,15 +1145,50 @@ function buildBridgeScript(
   }
 
   function onInspectScrollOrResize() {
-    if (inspectEnabled && hoveredEl && hoveredEl.isConnected && !isFlashing) {
+    if (designModeEnabled && selectedDesignEl && selectedDesignEl.isConnected) {
+      paintOverlay(selectedDesignEl, false);
+    } else if (inspectEnabled && hoveredEl && hoveredEl.isConnected && !isFlashing) {
       paintOverlay(hoveredEl, false);
     }
   }
 
   function onInspectPointerLeave() {
-    if (inspectEnabled && !isFlashing) {
+    if (designModeEnabled && selectedDesignEl && selectedDesignEl.isConnected) {
+      paintOverlay(selectedDesignEl, false);
+    } else if (inspectEnabled && !isFlashing) {
       hoveredEl = null;
       hideOverlay();
+    }
+  }
+
+  function syncCanvasModeListeners() {
+    var active = isInteractiveCanvasMode();
+    var docEl = document.documentElement;
+    if (active) {
+      ensureOverlay();
+      if (docEl) docEl.setAttribute('data-snap-inspect-active', '1');
+      window.addEventListener('pointermove', onPointerMove, true);
+      window.addEventListener('pointerdown', onBlockPointer, true);
+      window.addEventListener('mousedown', onBlockPointer, true);
+      window.addEventListener('click', onInspectClick, true);
+      window.addEventListener('dblclick', onDesignDblClick, true);
+      window.addEventListener('scroll', onInspectScrollOrResize, true);
+      window.addEventListener('resize', onInspectScrollOrResize, true);
+      document.addEventListener('pointerleave', onInspectPointerLeave, true);
+    } else {
+      if (inlineEditingEl) finishInlineTextEdit(true);
+      if (docEl) docEl.removeAttribute('data-snap-inspect-active');
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerdown', onBlockPointer, true);
+      window.removeEventListener('mousedown', onBlockPointer, true);
+      window.removeEventListener('click', onInspectClick, true);
+      window.removeEventListener('dblclick', onDesignDblClick, true);
+      window.removeEventListener('scroll', onInspectScrollOrResize, true);
+      window.removeEventListener('resize', onInspectScrollOrResize, true);
+      document.removeEventListener('pointerleave', onInspectPointerLeave, true);
+      hoveredEl = null;
+      selectedDesignEl = null;
+      if (!isFlashing) hideOverlay();
     }
   }
 
@@ -1024,28 +1196,49 @@ function buildBridgeScript(
     var enabled = Boolean(next);
     if (inspectEnabled === enabled) return;
     inspectEnabled = enabled;
-    var docEl = document.documentElement;
-    if (enabled) {
-      ensureOverlay();
-      if (docEl) docEl.setAttribute('data-snap-inspect-active', '1');
-      window.addEventListener('pointermove', onPointerMove, true);
-      window.addEventListener('pointerdown', onBlockPointer, true);
-      window.addEventListener('mousedown', onBlockPointer, true);
-      window.addEventListener('click', onInspectClick, true);
-      window.addEventListener('scroll', onInspectScrollOrResize, true);
-      window.addEventListener('resize', onInspectScrollOrResize, true);
-      document.addEventListener('pointerleave', onInspectPointerLeave, true);
-    } else {
-      if (docEl) docEl.removeAttribute('data-snap-inspect-active');
-      window.removeEventListener('pointermove', onPointerMove, true);
-      window.removeEventListener('pointerdown', onBlockPointer, true);
-      window.removeEventListener('mousedown', onBlockPointer, true);
-      window.removeEventListener('click', onInspectClick, true);
-      window.removeEventListener('scroll', onInspectScrollOrResize, true);
-      window.removeEventListener('resize', onInspectScrollOrResize, true);
-      document.removeEventListener('pointerleave', onInspectPointerLeave, true);
-      hoveredEl = null;
-      if (!isFlashing) hideOverlay();
+    if (enabled) designModeEnabled = false;
+    syncCanvasModeListeners();
+  }
+
+  function setDesignModeEnabled(next) {
+    var enabled = Boolean(next);
+    if (designModeEnabled === enabled) return;
+    designModeEnabled = enabled;
+    if (enabled) inspectEnabled = false;
+    if (!enabled) selectedDesignEl = null;
+    syncCanvasModeListeners();
+  }
+
+  function applyDesignLiveStyle(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    var el = selectedDesignEl;
+    if ((!el || !el.isConnected) && payload.sourceLoc) {
+      var escapedLoc = String(payload.sourceLoc).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+      try { el = document.querySelector('[data-snap-loc="' + escapedLoc + '"]'); } catch (_) {}
+    }
+    if (!el) return;
+    var styles = payload.styles || {};
+    var keys = Object.keys(styles);
+    for (var k = 0; k < keys.length; k++) {
+      try { el.style[keys[k]] = String(styles[keys[k]]); } catch (_) {}
+    }
+    if (typeof payload.directText === 'string' && isDirectLeafTextElement(el)) {
+      el.textContent = payload.directText;
+    }
+    paintOverlay(el, false);
+  }
+
+  function applyLiveThemeTokens(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    var tokens = payload.tokens || {};
+    var rootEl = document.documentElement;
+    if (!rootEl) return;
+    var keys = Object.keys(tokens);
+    for (var k = 0; k < keys.length; k++) {
+      var key = keys[k];
+      if (key.indexOf('--') === 0) {
+        try { rootEl.style.setProperty(key, String(tokens[key])); } catch (_) {}
+      }
     }
   }
 
@@ -1100,7 +1293,7 @@ function buildBridgeScript(
   }
 
   window.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape' && inspectEnabled) {
+    if (e.key === 'Escape' && (inspectEnabled || designModeEnabled) && !inlineEditingEl) {
       e.preventDefault();
       post('inspect_escape', {});
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'i' || e.key === 'I' || e.code === 'KeyI')) {
@@ -1117,6 +1310,15 @@ function buildBridgeScript(
     if (d.source !== 'snapbuild-host' || d.renderToken !== TOKEN) return;
     if (d.type === 'toggle_inspect') {
       setInspectEnabled(Boolean(d.payload && d.payload.enabled));
+    } else if (d.type === 'toggle_design_mode') {
+      setDesignModeEnabled(Boolean(d.payload && d.payload.enabled));
+    } else if (d.type === 'design_live_style') {
+      applyDesignLiveStyle(d.payload);
+    } else if (d.type === 'design_live_theme_tokens') {
+      applyLiveThemeTokens(d.payload);
+    } else if (d.type === 'design_clear_selection') {
+      selectedDesignEl = null;
+      if (!isFlashing) hideOverlay();
     } else if (d.type === 'highlight_anchor') {
       highlightAnchor(d.payload || null);
     }
@@ -1821,7 +2023,11 @@ function jsxDEV(type, props, key, isStaticChildren, source, self) {
     (!props || props["data-snap-loc"] == null)
   ) {
     nextProps = Object.assign({}, props, {
-      "data-snap-loc": source.fileName + ":" + source.lineNumber
+      "data-snap-loc":
+        source.fileName +
+        ":" +
+        source.lineNumber +
+        (typeof source.columnNumber === "number" ? ":" + source.columnNumber : "")
     });
   }
   if (rawJsxDEV) {

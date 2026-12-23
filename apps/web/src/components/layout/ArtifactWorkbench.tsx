@@ -8,7 +8,9 @@ import {
   Loader2,
   Maximize2,
   Monitor,
+  Palette,
   RotateCw,
+  SlidersHorizontal,
   Smartphone,
   Tablet,
 } from 'lucide-react';
@@ -50,6 +52,10 @@ export function ArtifactWorkbench() {
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const inspectMode = useWorkspaceStore((s) => s.inspectMode);
   const toggleInspectMode = useWorkspaceStore((s) => s.toggleInspectMode);
+  const designMode = useWorkspaceStore((s) => s.designMode);
+  const toggleDesignMode = useWorkspaceStore((s) => s.toggleDesignMode);
+  const themeStudioOpen = useWorkspaceStore((s) => s.themeStudioOpen);
+  const toggleThemeStudio = useWorkspaceStore((s) => s.toggleThemeStudio);
   const draftFiles = useWorkspaceStore((s) => s.draftFiles);
   const draftDeletedPaths = useWorkspaceStore((s) => s.draftDeletedPaths);
 
@@ -272,8 +278,8 @@ export function ArtifactWorkbench() {
                 type="button"
                 disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}
                 onClick={toggleInspectMode}
-                title="视觉点选修改 (Alt+I)"
-                aria-label="视觉点选修改 (Alt+I)"
+                title="视觉点选交由 AI 改码 (Alt+I)"
+                aria-label="视觉点选交由 AI 改码 (Alt+I)"
                 aria-pressed={inspectMode}
                 className={cn(
                   'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
@@ -283,7 +289,43 @@ export function ArtifactWorkbench() {
                 )}
               >
                 <Crosshair className="h-3.5 w-3.5" />
-                <span>点选</span>
+                <span>AI点选</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}
+                onClick={toggleDesignMode}
+                title="设计直调：实时调整字号/颜色/间距与双击改文案（AST 写回源码）"
+                aria-label="设计直调"
+                aria-pressed={designMode}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                  designMode
+                    ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">设计直调</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!viewingVersionId || previewStatus !== 'ready' || isGenerating}
+                onClick={toggleThemeStudio}
+                title="Theme Studio：全局主题预设、主色、圆角与字体实时直调"
+                aria-label="Theme Studio 全局主题"
+                aria-pressed={themeStudioOpen}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                  themeStudioOpen
+                    ? 'border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <Palette className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">主题</span>
               </button>
 
               <button
