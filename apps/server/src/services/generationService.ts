@@ -173,6 +173,7 @@ import {
   buildStuckConsultRequest,
   buildThinkerBriefRequest,
   buildVisionBridgeRequest,
+  computeEffectiveBillableTokens,
   estimateAgentContextTokens,
   extractAndStripInlineSuggestions,
   extractRelevantFilesForConsult,
@@ -183,12 +184,14 @@ import {
   injectVisionReportIntoAgentMessages,
   isLikelyConversationalOnlyPrompt,
   isTargetedLocalEditPrompt,
+  shouldInjectStageWrapUpNudge,
   shouldRunArchitectBriefTurn,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   mergeInheritedPlanSkills,
   pruneOldToolImagesInPlace,
   resolveEntryFile,
+  resolveInitialAgentStageBudget,
   sanitizeInspectAnchors,
   sanitizeMentionedFiles,
   sanitizePlainTextPhaseOutput,
@@ -2176,9 +2179,17 @@ export async function executeGenerationStream(
 
     const progress = new ProgressTracker(workspace.getFileMap());
     let writeStepsSinceLastCheckpoint = 0;
-    let stageEndStep = isPlanMode
-      ? Math.min(maxAgentSteps, 6)
-      : Math.min(maxAgentSteps, maxTotalAgentSteps);
+    const stageBudget = resolveInitialAgentStageBudget({
+      isPlanMode,
+      isFastLocalEditTurn,
+      maxAgentSteps,
+      maxTotalAgentSteps,
+      maxAutoContinuations: effectiveMaxAutoContinuations,
+    });
+    const effectiveStageStepSpan = stageBudget.stageStepSpan;
+    const effectiveMaxTotalAgentSteps = stageBudget.effectiveMaxTotalSteps;
+    const effectiveRunAutoContinuations = stageBudget.effectiveMaxAutoContinuations;
+    let stageEndStep = stageBudget.stageEndStep;
 
     const buildRunCheckpointPayload = (
       stopReason: AgentStopReason,
@@ -2542,10 +2553,10 @@ export async function executeGenerationStream(
       if (!progress.hasPositiveProgressInStage(currentFileMap)) {
         return 'denied';
       }
-      if (continuationCount >= effectiveMaxAutoContinuations) {
+      if (continuationCount >= effectiveRunAutoContinuations) {
         return 'denied';
       }
-      if (currentStepIndex >= maxTotalAgentSteps) {
+      if (currentStepIndex >= effectiveMaxTotalAgentSteps) {
         return 'denied';
       }
       const elapsedSec = getEffectiveElapsedMs() / 1000;
@@ -2567,7 +2578,10 @@ export async function executeGenerationStream(
       }
 
       continuationCount += 1;
-      stageEndStep = Math.min(maxTotalAgentSteps, currentStepIndex + maxAgentSteps);
+      stageEndStep = Math.min(
+        effectiveMaxTotalAgentSteps,
+        currentStepIndex + effectiveStageStepSpan,
+      );
       stageWrapUpNudgeInjected = false;
 
       // 续跑前若上下文估算超 65k Token，先执行一次中间轮次工具输出安全折叠以保留前缀缓存
@@ -2588,7 +2602,7 @@ export async function executeGenerationStream(
         progress,
         changedSummary: workspace.getChangedSummary(),
         nextContinuationIndex: continuationCount,
-        effectiveMaxAutoContinuations,
+        effectiveMaxAutoContinuations: effectiveRunAutoContinuations,
         nextStageEndStep: stageEndStep,
         reason,
       });
@@ -2600,9 +2614,9 @@ export async function executeGenerationStream(
         data: {
           runId,
           continuationIndex: continuationCount,
-          maxContinuations: effectiveMaxAutoContinuations,
+          maxContinuations: effectiveRunAutoContinuations,
           nextStepIndex: currentStepIndex + 1,
-          maxTotalSteps: maxTotalAgentSteps,
+          maxTotalSteps: effectiveMaxTotalAgentSteps,
           reason,
           completedTaskCount: progress.getCompletedTasks().length,
           totalTaskCount: progress.latestTasks.length,
@@ -2640,12 +2654,12 @@ export async function executeGenerationStream(
         },
       });
 
-      const cumulativeTokens = (mergedUsage.inputTokens ?? 0) + (mergedUsage.outputTokens ?? 0);
-      const overSoftBudget = cumulativeTokens >= AGENT_SOFT_TOKEN_BUDGET;
+      const effectiveBillableTokens = computeEffectiveBillableTokens(mergedUsage);
+      const overSoftBudget = effectiveBillableTokens >= AGENT_SOFT_TOKEN_BUDGET;
       if (overSoftBudget && !budgetReminderInjected && stepIndex > 1) {
         budgetReminderInjected = true;
         pushAgentGuidance(
-          `【预算收敛提醒】当前累计 Token 已触及 ${Math.round(AGENT_SOFT_TOKEN_BUDGET / 1000)}k 软上限，请停止进一步发散探索，立刻完成必要代码修补、执行 verify_build 预检并直接输出简明总结结束。`,
+          `【预算收敛提醒】当前有效新增 Token（扣除缓存命中）已触及 ${Math.round(AGENT_SOFT_TOKEN_BUDGET / 1000)}k 软上限，请停止进一步发散探索，立刻完成必要代码修补、执行 verify_build 预检并直接输出简明总结结束。`,
         );
       }
 
@@ -2659,16 +2673,21 @@ export async function executeGenerationStream(
           );
         }
 
-        // 2. 阶段收尾预警：距当前阶段步数上限剩 2 步或距总耗时硬帽剩 45 秒时触发一次收敛提醒
+        // 2. 最终收尾预警：仅在逼近总耗时硬帽（60 秒内），或无剩余自动续跑额度且逼近最终步数硬顶时触发，避免与自动续跑打架
         const elapsedMs = getEffectiveElapsedMs();
         const remainingDurationMs = maxAgentDurationMs - elapsedMs;
         const remainingStepsAfterCurrent = stageEndStep - stepIndex;
-        const nearStageStepLimit =
-          stepIndex > 1 &&
-          (stageEndStep <= 4 ? remainingStepsAfterCurrent <= 1 : remainingStepsAfterCurrent <= 2);
         const nearDurationCap =
           stepIndex > 1 && remainingDurationMs <= STAGE_WRAPUP_REMAINING_SEC * 1000;
-        if ((nearStageStepLimit || nearDurationCap) && !stageWrapUpNudgeInjected) {
+        const needWrapUpNudge = shouldInjectStageWrapUpNudge({
+          stepIndex,
+          stageEndStep,
+          maxTotalAgentSteps: effectiveMaxTotalAgentSteps,
+          continuationCount,
+          effectiveMaxAutoContinuations: effectiveRunAutoContinuations,
+          remainingDurationMs,
+        });
+        if (needWrapUpNudge && !stageWrapUpNudgeInjected) {
           stageWrapUpNudgeInjected = true;
           const remainingTasks = progress.getRemainingTasks();
           const taskBlock =
@@ -2678,8 +2697,11 @@ export async function executeGenerationStream(
                   .map((t) => `- [${t.status}] ${t.title}`)
                   .join('\n')}`
               : '';
+          const reasonPhrase = nearDurationCap
+            ? `距单次任务总耗时上限仅剩约 ${Math.max(1, Math.round(remainingDurationMs / 1000))} 秒（已耗时 ${Math.round(elapsedMs / 1000)}s / 上限 ${maxAgentDurationSec}s）`
+            : `距最终步数上限仅剩 ${Math.max(1, remainingStepsAfterCurrent + 1)} 轮（已耗时 ${Math.round(elapsedMs / 1000)}s / 上限 ${maxAgentDurationSec}s）`;
           pushAgentGuidance(
-            `【阶段收尾预警】距当前阶段步数上限仅剩 ${Math.max(1, remainingStepsAfterCurrent + 1)} 轮（已耗时 ${Math.round(elapsedMs / 1000)}s / 上限 ${maxAgentDurationSec}s）。请立刻补齐当前文件、执行 verify_build 编译预检并调用 update_task_list 更新最新任务进度。${taskBlock}`,
+            `【阶段收尾预警】${reasonPhrase}。请立刻补齐当前文件、执行 verify_build 编译预检并调用 update_task_list 更新最新任务进度。${taskBlock}`,
           );
         }
       }
@@ -4447,7 +4469,8 @@ export async function executeGenerationStream(
         const hitNoProgressStuck = progress.noProgressSteps >= NO_PROGRESS_NUDGE_THRESHOLD;
         const hasMoreStepsPossible =
           stepIndex < stageEndStep ||
-          (continuationCount < effectiveMaxAutoContinuations && stepIndex < maxTotalAgentSteps);
+          (continuationCount < effectiveRunAutoContinuations &&
+            stepIndex < effectiveMaxTotalAgentSteps);
 
         let consultRescuedStep = false;
         const shouldTriggerStuckConsult =

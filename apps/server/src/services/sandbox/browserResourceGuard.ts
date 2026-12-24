@@ -9,10 +9,12 @@ export interface BrowserInspectGuardConfig {
   maxConcurrency: number;
   minFreeMb: number;
   inspectTimeoutMs: number;
+  maxInspectCalls: number;
 }
 
 const DEFAULT_MAX_CONCURRENCY = 1;
 const DEFAULT_INSPECT_TIMEOUT_MS = 90_000;
+const DEFAULT_MAX_INSPECT_CALLS = 8;
 
 function parseEnvBoolean(raw: string | undefined, defaultValue: boolean): boolean {
   if (raw === undefined || raw === null) return defaultValue;
@@ -41,6 +43,7 @@ function parseEnvInt(
  * - SNAPBUILD_INSPECT_MAX_CONCURRENCY: 默认 1（1~8）
  * - SNAPBUILD_INSPECT_MIN_FREE_MB: 默认 0（不限制；设为正数如 384/512 时启前拦截低内存）
  * - SNAPBUILD_INSPECT_TIMEOUT_MS: 默认 90000（15000~300000）
+ * - SNAPBUILD_INSPECT_MAX_CALLS: 单次运行 inspect_preview 调用上限，默认 8（1~24）
  */
 export function getBrowserInspectGuardConfig(): BrowserInspectGuardConfig {
   return {
@@ -57,6 +60,12 @@ export function getBrowserInspectGuardConfig(): BrowserInspectGuardConfig {
       DEFAULT_INSPECT_TIMEOUT_MS,
       15_000,
       300_000,
+    ),
+    maxInspectCalls: parseEnvInt(
+      process.env.SNAPBUILD_INSPECT_MAX_CALLS,
+      DEFAULT_MAX_INSPECT_CALLS,
+      1,
+      24,
     ),
   };
 }

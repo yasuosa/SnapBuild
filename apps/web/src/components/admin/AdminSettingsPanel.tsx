@@ -56,10 +56,10 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   },
   allowPublicShares: true,
   allowStdioMcp: true,
-  maxAgentSteps: 10,
+  maxAgentSteps: 20,
   maxAutoContinuations: 1,
-  maxTotalAgentSteps: 24,
-  maxAgentDurationSec: 420,
+  maxTotalAgentSteps: 40,
+  maxAgentDurationSec: 540,
   generateRateLimitPerMin: 0,
   requireLogin: true,
   allowUserRegistration: true,
@@ -92,10 +92,11 @@ const QUESTION_TIMEOUT_PRESETS: Array<{ label: string; value: number }> = [
 ];
 
 const AGENT_DURATION_PRESETS: Array<{ label: string; value: number }> = [
-  { label: '3分', value: 180 },
-  { label: '5分', value: 300 },
+  { label: '4分', value: 240 },
   { label: '7分', value: 420 },
-  { label: '10分', value: 600 },
+  { label: '9分', value: 540 },
+  { label: '12分', value: 720 },
+  { label: '15分', value: 900 },
 ];
 
 const DAILY_RUN_LIMIT_PRESETS: Array<{ label: string; value: number }> = [
@@ -214,7 +215,7 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
       ...(raw?.announcement ?? {}),
     },
   };
-  const maxAgentSteps = clampInt(merged.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps);
+  const maxAgentSteps = clampInt(merged.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps);
   return {
     ...merged,
     maxAgentSteps,
@@ -227,13 +228,13 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
     maxTotalAgentSteps: clampInt(
       merged.maxTotalAgentSteps,
       maxAgentSteps,
-      40,
+      60,
       Math.max(maxAgentSteps, DEFAULT_CONFIG.maxTotalAgentSteps),
     ),
     maxAgentDurationSec: clampInt(
       merged.maxAgentDurationSec,
       120,
-      600,
+      900,
       DEFAULT_CONFIG.maxAgentDurationSec,
     ),
     generateRateLimitPerMin: clampInt(
@@ -690,8 +691,8 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
     if (savingSettings) return;
 
     const rawMaxAgentSteps = Math.round(Number(draft.maxAgentSteps));
-    if (!Number.isFinite(rawMaxAgentSteps) || rawMaxAgentSteps < 4 || rawMaxAgentSteps > 20) {
-      toast.error('单阶段最大步数无效', 'Agent 单阶段最大工具步数有效范围为 4 ~ 20 步');
+    if (!Number.isFinite(rawMaxAgentSteps) || rawMaxAgentSteps < 4 || rawMaxAgentSteps > 35) {
+      toast.error('单阶段最大步数无效', 'Agent 单阶段最大工具步数有效范围为 4 ~ 35 步');
       return;
     }
     const rawMaxAutoContinuations = Math.round(Number(draft.maxAutoContinuations));
@@ -707,11 +708,11 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
     if (
       !Number.isFinite(rawMaxTotalSteps) ||
       rawMaxTotalSteps < rawMaxAgentSteps ||
-      rawMaxTotalSteps > 40
+      rawMaxTotalSteps > 60
     ) {
       toast.error(
         '总步数硬帽无效',
-        `单次任务总步数硬帽需在 ${rawMaxAgentSteps} ~ 40 步之间（不可小于单阶段步数）`,
+        `单次任务总步数硬帽需在 ${rawMaxAgentSteps} ~ 60 步之间（不可小于单阶段步数）`,
       );
       return;
     }
@@ -719,9 +720,9 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
     if (
       !Number.isFinite(rawMaxDurationSec) ||
       rawMaxDurationSec < 120 ||
-      rawMaxDurationSec > 600
+      rawMaxDurationSec > 900
     ) {
-      toast.error('单次任务耗时硬帽无效', '单次任务总耗时硬帽有效范围为 120 ~ 600 秒');
+      toast.error('单次任务耗时硬帽无效', '单次任务总耗时硬帽有效范围为 120 ~ 900 秒');
       return;
     }
     const rawQuestionTimeoutSec = Math.round(Number(draft.questionTimeoutSec));
@@ -734,7 +735,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       return;
     }
 
-    const clampedMaxAgentSteps = clampInt(rawMaxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps);
+    const clampedMaxAgentSteps = clampInt(rawMaxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps);
     const payload: SiteOpsConfig = {
       ...draft,
       announcement: {
@@ -751,13 +752,13 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       maxTotalAgentSteps: clampInt(
         rawMaxTotalSteps,
         clampedMaxAgentSteps,
-        40,
+        60,
         Math.max(clampedMaxAgentSteps, DEFAULT_CONFIG.maxTotalAgentSteps),
       ),
       maxAgentDurationSec: clampInt(
         rawMaxDurationSec,
         120,
-        600,
+        900,
         DEFAULT_CONFIG.maxAgentDurationSec,
       ),
       generateRateLimitPerMin: clampInt(
@@ -1263,9 +1264,9 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     <input
                       type="range"
                       min={4}
-                      max={20}
+                      max={35}
                       step={1}
-                      value={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
+                      value={clampInt(draft.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps)}
                       onChange={(e) => {
                         const nextSteps = Number(e.target.value);
                         setDraft((prev) => ({
@@ -1279,7 +1280,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     <input
                       type="number"
                       min={4}
-                      max={20}
+                      max={35}
                       value={draft.maxAgentSteps}
                       onChange={(e) => {
                         const val = Number(e.target.value);
@@ -1289,7 +1290,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                             ...prev,
                             maxAgentSteps: nextSteps,
                             maxTotalAgentSteps:
-                              nextSteps >= 4 && nextSteps <= 20
+                              nextSteps >= 4 && nextSteps <= 35
                                 ? Math.max(prev.maxTotalAgentSteps, nextSteps)
                                 : prev.maxTotalAgentSteps,
                           }));
@@ -1299,7 +1300,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     />
                   </div>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    有效范围 4 ~ 20 步，控制 Agent 每个执行阶段内循环调用工具与构建自愈的步数上限。
+                    有效范围 4 ~ 35 步（默认 20），控制 Agent 每个执行阶段内循环调用工具与构建自愈的步数上限。
                   </p>
                 </div>
 
@@ -1407,13 +1408,13 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                   <div className="flex items-center gap-2.5">
                     <input
                       type="range"
-                      min={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
-                      max={40}
+                      min={clampInt(draft.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps)}
+                      max={60}
                       step={1}
                       value={clampInt(
                         draft.maxTotalAgentSteps,
-                        clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps),
-                        40,
+                        clampInt(draft.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps),
+                        60,
                         DEFAULT_CONFIG.maxTotalAgentSteps,
                       )}
                       onChange={(e) =>
@@ -1427,8 +1428,8 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     <input
                       id="site-max-total-agent-steps"
                       type="number"
-                      min={clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)}
-                      max={40}
+                      min={clampInt(draft.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps)}
+                      max={60}
                       value={draft.maxTotalAgentSteps}
                       onChange={(e) => {
                         const val = Number(e.target.value);
@@ -1440,7 +1441,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     />
                   </div>
                   <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                    有效范围 {clampInt(draft.maxAgentSteps, 4, 20, DEFAULT_CONFIG.maxAgentSteps)} ~ 40 步（默认 24），跨自动续跑阶段的累计工具调用硬上限。
+                    有效范围 {clampInt(draft.maxAgentSteps, 4, 35, DEFAULT_CONFIG.maxAgentSteps)} ~ 60 步（默认 40），跨自动续跑阶段的累计工具调用硬上限。
                   </p>
                 </div>
 
@@ -1461,12 +1462,12 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                     <input
                       type="range"
                       min={120}
-                      max={600}
+                      max={900}
                       step={10}
                       value={clampInt(
                         draft.maxAgentDurationSec,
                         120,
-                        600,
+                        900,
                         DEFAULT_CONFIG.maxAgentDurationSec,
                       )}
                       onChange={(e) =>
@@ -1481,7 +1482,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                       id="site-max-agent-duration-sec"
                       type="number"
                       min={120}
-                      max={600}
+                      max={900}
                       step={10}
                       value={draft.maxAgentDurationSec}
                       onChange={(e) => {
@@ -1495,7 +1496,7 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      120 ~ 600 秒（默认 420）
+                      120 ~ 900 秒（默认 540）
                     </span>
                     <div className="flex items-center gap-1">
                       {AGENT_DURATION_PRESETS.map((preset) => {

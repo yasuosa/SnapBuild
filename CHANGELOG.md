@@ -2,6 +2,17 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.28.2
+
+- **对齐前后端 Agent 轮次与耗时配置上限并升级默认值**：
+  - `siteConfigService.ts` 与管理后台 `AdminSettingsPanel.tsx` 全面统一：默认配置调整为 **单阶段 20 步 / 自动续跑 1 次 / 总步数硬帽 40 步 / 单次总耗时硬帽 540 秒（9 分钟）**；放开并同步前后端可配置范围至 **单阶段 4~35 步、自动续跑 0~3 次、总步数硬帽最高 60 步、耗时硬帽 120~900 秒**，修复此前管理端前端仍沿用旧版 20 步 / 40 步 / 600 秒硬截断导致无法热调的问题，并更新耗时快捷预设为 `4分 / 7分 / 9分 / 12分 / 15分`。
+- **修复软预算与阶段收尾提醒在高缓存与自动续跑下的误触发**：
+  - 在 `promptHelpers.ts` 新增 `computeEffectiveBillableTokens(usage)`，将 `AGENT_SOFT_TOKEN_BUDGET` 口径升级为 **有效新增计费 Token（扣除 Prompt Cache 命中的重复前缀输入，软上限 180k）**，避免 88%~96% 缓存命中率下在第 6~8 轮就误报预算催停。
+  - 新增 `shouldInjectStageWrapUpNudge`，将耗时收尾预警阈值从 45 秒放宽至 60 秒，且仅在逼近总耗时硬帽或已无自动续跑额度逼近最终步数硬顶时触发，消除阶段 1 仍有自动续跑额度时提前催停与自动续跑机制互相打架的问题。
+- **按任务类型分级步数预算与 `inspect_preview` 单轮调用上限配置化**：
+  - 新增 `resolveInitialAgentStageBudget`，保持 Plan 模式封顶 6 步，为局部微调通道（画布点选锚点 / `@` 指定文件 / 简短定向修改）设置首阶段 12 步、总步数 20 步、最多 1 次续跑的紧凑预算，新建与复杂整站构建继续吃满站点完整步数配额。
+  - 在 `browserResourceGuard.ts` 与 `tools.ts` 中将 `inspect_preview` 单次运行最大调用次数由硬编码 16 次收紧为默认 **8 次**，并支持通过 `SNAPBUILD_INSPECT_MAX_CALLS`（范围 1~24）环境变量热调。
+
 ## v0.28.1
 
 - **服务启动僵尸状态自动自愈（Startup Reconciliation）**：

@@ -37,9 +37,12 @@ export const MAX_QUESTIONS_PER_RUN = 1;
 export const CONTEXT_FOLD_TOKEN_THRESHOLD = 105_000;
 export const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 85_000;
 export const TOOL_OUTPUT_COMPRESS_THRESHOLD = 1200;
-export const AGENT_SOFT_TOKEN_BUDGET = 240_000;
-export const STAGE_WRAPUP_REMAINING_SEC = 45;
+// 有效新增计费 Token 软上限（扣除 Prompt Cache 命中的重复前缀输入，仅计未缓存输入 + 输出）
+export const AGENT_SOFT_TOKEN_BUDGET = 180_000;
+export const STAGE_WRAPUP_REMAINING_SEC = 60;
 export const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
+export const FAST_LOCAL_EDIT_STAGE_STEPS = 12;
+export const FAST_LOCAL_EDIT_MAX_TOTAL_STEPS = 20;
 export const MAX_EXTERNAL_AGENT_TOOLS = 40;
 export const ARCHITECT_BRIEF_MAX_CHARS = 3500;
 export const VISION_BRIDGE_MAX_CHARS = 4000;
@@ -163,6 +166,100 @@ export function shouldRunArchitectBriefTurn(params: {
 }
 
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
+export function computeEffectiveBillableTokens(usage: TokenUsage | null | undefined): number {
+  if (!usage) return 0;
+  const input = Math.max(0, usage.inputTokens ?? 0);
+  const cached = Math.max(0, Math.min(input, usage.cachedInputTokens ?? 0));
+  const output = Math.max(0, usage.outputTokens ?? 0);
+  return input - cached + output;
+}
+
+export interface AgentStageBudget {
+  stageStepSpan: number;
+  stageEndStep: number;
+  effectiveMaxTotalSteps: number;
+  effectiveMaxAutoContinuations: number;
+}
+
+/**
+ * 按任务类型分配单阶段与整轮步数预算：
+ * - Plan 模式：只读探索与交方案，封顶 6 步且关闭自动续跑；
+ * - 局部微调通道（点选锚点 / @文件 / 简短定向修改）：首阶段封顶 12 步、总步数硬帽 20 步、最多续跑 1 次，避免小改动跑偏膨胀；
+ * - 新建与复杂整站构建：吃满站点配置的完整阶段步数、续跑次数与总步数硬帽。
+ */
+export function resolveInitialAgentStageBudget(params: {
+  isPlanMode: boolean;
+  isFastLocalEditTurn: boolean;
+  maxAgentSteps: number;
+  maxTotalAgentSteps: number;
+  maxAutoContinuations: number;
+}): AgentStageBudget {
+  const safeMaxAgentSteps = Math.max(1, params.maxAgentSteps);
+  const safeMaxTotalSteps = Math.max(safeMaxAgentSteps, params.maxTotalAgentSteps);
+  const safeMaxAutoContinuations = Math.max(0, params.maxAutoContinuations);
+
+  if (params.isPlanMode) {
+    const planSteps = Math.min(safeMaxAgentSteps, 6);
+    return {
+      stageStepSpan: planSteps,
+      stageEndStep: planSteps,
+      effectiveMaxTotalSteps: planSteps,
+      effectiveMaxAutoContinuations: 0,
+    };
+  }
+
+  if (params.isFastLocalEditTurn) {
+    const stageStepSpan = Math.min(safeMaxAgentSteps, FAST_LOCAL_EDIT_STAGE_STEPS);
+    const effectiveMaxTotalSteps = Math.min(
+      safeMaxTotalSteps,
+      Math.max(stageStepSpan, FAST_LOCAL_EDIT_MAX_TOTAL_STEPS),
+    );
+    return {
+      stageStepSpan,
+      stageEndStep: Math.min(stageStepSpan, effectiveMaxTotalSteps),
+      effectiveMaxTotalSteps,
+      effectiveMaxAutoContinuations: Math.min(safeMaxAutoContinuations, 1),
+    };
+  }
+
+  return {
+    stageStepSpan: safeMaxAgentSteps,
+    stageEndStep: Math.min(safeMaxAgentSteps, safeMaxTotalSteps),
+    effectiveMaxTotalSteps: safeMaxTotalSteps,
+    effectiveMaxAutoContinuations: safeMaxAutoContinuations,
+  };
+}
+
+/**
+ * 仅在真正逼近总耗时硬帽，或已无自动续跑额度且逼近最终步数硬顶时，才注入阶段收尾预警；
+ * 避免第一阶段仍有自动续跑额度时过早催停，与同 Run 自动续跑机制打架。
+ */
+export function shouldInjectStageWrapUpNudge(params: {
+  stepIndex: number;
+  stageEndStep: number;
+  maxTotalAgentSteps: number;
+  continuationCount: number;
+  effectiveMaxAutoContinuations: number;
+  remainingDurationMs: number;
+}): boolean {
+  if (params.stepIndex <= 1) {
+    return false;
+  }
+  if (params.remainingDurationMs <= STAGE_WRAPUP_REMAINING_SEC * 1000) {
+    return true;
+  }
+  const hasRemainingAutoContinuations =
+    params.continuationCount < params.effectiveMaxAutoContinuations &&
+    params.stageEndStep < params.maxTotalAgentSteps;
+  if (hasRemainingAutoContinuations) {
+    return false;
+  }
+  const remainingStepsAfterCurrent = params.stageEndStep - params.stepIndex;
+  return params.stageEndStep <= 4
+    ? remainingStepsAfterCurrent <= 1
+    : remainingStepsAfterCurrent <= 2;
+}
+
 export const READ_ONLY_TOOLS = new Set([
   'list_files',
   'read_file',
