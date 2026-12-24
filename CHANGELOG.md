@@ -2,6 +2,18 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.5
+
+- **上游模型接口网络韧性、底层错误可观测与代理支持（零新增外部依赖）**：
+  - 在 `streamHelpers.ts` 中基于 Node 原生 `http`/`https`/`tls`/`zlib` 实现 `upstreamHttpFetch`：突破 `undici` 默认 10 秒建连超时硬编码限制，将 TCP/TLS 建连超时放宽至 30 秒（支持 `SNAPBUILD_LLM_CONNECT_TIMEOUT_MS` 调整），原生支持 `SNAPBUILD_LLM_PROXY` 与标准 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（含 HTTPS `CONNECT` 隧道与 SNI），保持严格禁止 301/302/303/307/308 自动重定向的安全边界，并支持 gzip/deflate/br 透明解压。
+  - `fetchWithStreamTimeouts` 补齐首包前瞬态故障自动重试（默认最多 2 次指数退避，覆盖 `ECONNRESET`、建连超时、`socket hang up` 及 `408`/`502`/`503`/`504`/`520`/`522`/`524`/`529`，重试时强制新建底层连接避开陈旧 keep-alive 套接字；绝不重试 401/403/400、证书错误或重定向拦截），同时补齐 `extractNetworkErrorDetail` 沿 `Error.cause` 链透出真实底层错误码（并在服务端日志脱敏输出 URL 与重试轨迹），统一覆盖 `openaiCompatible`、`claude`、`gemini` 流式调用与连接测试。
+  - `iterateSSELines` 将流中途断连与 `terminated` 统一归类为 `PROVIDER_STREAM_INTERRUPTED` 并附带真实原因；`generationService.ts` 在 Agent 单步尚未产出任何 chunk 前遇上游空流断开时自动无感重试一次。
+- **Agent 中途报错自动保全阶段版本与断点续做**：
+  - `generationService.ts` 新增 `finalizeErrorRecoveryHook`：非规划模式下若多步构建中途遇到上游断连或异常，只要工作区已有可运行文件改动，自动补跑轻量编译校验、落库保存阶段版本、同步磁盘工作区并持久化 `checkpoint_json`，同时通过 `version_created` 与扩展后的 `error` SSE 事件（含 `savedVersionId`、`canContinue`、`checkpointSummary`）通知前端。
+  - 前端 `runStreamProcessor.ts` 与 `ChatMessageItem.tsx` 实时承接中断保存的阶段版本与 `StageHandoffCard`，用户可一键从断点续跑或直接发送消息继续，彻底避免中断后回滚丢失已验证代码。
+- **为 `run_command` 工具描述注入当前沙箱 Shell 环境提示**：
+  - `WorkspaceSandboxManager` 新增 `getRunCommandShellHint()`（区分 Linux Docker `/bin/sh -c`、Windows 本机 `cmd.exe` 与 POSIX `/bin/sh -c`），通过 `getBuiltinAgentTools` 静态注入工具描述（零影响 Prompt Cache），避免模型在 Windows 本机工作区盲猜 `ls` / `Get-ChildItem` 浪费步数。
+
 ## v0.27.4
 
 - **修复模型自定义 `vite.config.ts` 未读取 `SNAPBUILD_BASE_PATH` 导致「Vite 实时」预览白屏与模块 MIME 报错**：
