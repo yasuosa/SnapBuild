@@ -403,4 +403,31 @@ export interface ExportGitHubRepoResponse {
   filesCount: number;
 }
 
+export interface WorkspaceEnvEntry {
+  key: string;
+  value: string;
+}
+
+export interface WorkspaceEnvResponse {
+  entries: WorkspaceEnvEntry[];
+}
+
+export interface WorkspaceSqliteDbInfo {
+  relativePath: string;
+  sizeBytes: number;
+  tables: Array<{ name: string; rowCount: number }>;
+}
+
+export interface WorkspaceSqliteDatabasesResponse {
+  databases: WorkspaceSqliteDbInfo[];
+}
+
+export interface WorkspaceSqliteTablePreview {
+  relativePath: string;
+  tableName: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  totalRows: number;
+}
+
 

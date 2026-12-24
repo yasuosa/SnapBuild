@@ -56,6 +56,7 @@ import {
   type VersionSource,
 } from '@snapbuild/shared';
 import { decryptSecrets, maskSecret } from '../../security/keyVault.js';
+import { getShareStaticPreviewUrl } from '../../utils/sharePaths.js';
 
 export type Row = Record<string, unknown>;
 
@@ -1050,7 +1051,10 @@ export function toSharedArtifact(record: ShareRecord): SharedArtifact {
     snapshotFiles: _files,
     ...pub
   } = record;
-  return pub;
+  return {
+    ...pub,
+    staticPreviewUrl: getShareStaticPreviewUrl(record.slug),
+  };
 }
 
 export function toAdminShareItem(record: ShareRecord): AdminShareItem {
@@ -1104,6 +1108,7 @@ export function toPublicShareMeta(record: ShareRecord, likedByMe?: boolean): Pub
     exploreStatus: record.exploreStatus ?? 'none',
     exploreCategory: record.exploreCategory ?? 'other',
     exploreTags: record.exploreTags ?? [],
+    staticPreviewUrl: getShareStaticPreviewUrl(record.slug),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };

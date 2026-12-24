@@ -14,7 +14,9 @@
     "dev": "node scripts/ensure-sandbox.mjs && concurrently -n SERVER,WEB -c cyan,magenta \"npm run dev:server\" \"npm run dev:web\"",
     "typecheck": "npm --workspace=@snapbuild/shared run typecheck && npm --workspace=@snapbuild/sandbox-ui-kit run typecheck && npm --workspace=@snapbuild/server run typecheck && npm --workspace=@snapbuild/web run typecheck",
     "build": "npm run build:sandbox && npm --workspace=@snapbuild/web run build && npm --workspace=@snapbuild/server run build",
-    "start": "node scripts/run-server.mjs start"
+    "start": "node scripts/run-server.mjs start",
+    "eval:benchmark": "node evals/ui-benchmark/run-benchmark.mjs --strict",
+    "eval:vite": "node evals/ui-benchmark/run-vite-workspace-eval.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

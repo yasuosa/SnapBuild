@@ -182,6 +182,7 @@ import {
   injectVisionReportIntoAgentMessages,
   isLikelyConversationalOnlyPrompt,
   isTargetedLocalEditPrompt,
+  shouldRunArchitectBriefTurn,
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   mergeInheritedPlanSkills,
@@ -1154,33 +1155,24 @@ export async function executeGenerationStream(
     const mediaCapabilities = imageConfigService.getCapabilities(db);
     const hasMediaServiceConfigured =
       mediaCapabilities.imageGenerationEnabled || mediaCapabilities.stockSearchEnabled;
-    const isFreshFirstBuildTurn =
-      activeMode === 'agent' &&
-      baseVersion === null &&
-      !stackChanged &&
-      !approvedPlanText &&
-      !isPureConversationalTurn &&
-      !isFastLocalEditTurn &&
-      !isContinuation &&
-      !parentRunId &&
-      initialContinuationDepth === 0 &&
-      request.errorContext?.autoHeal !== true;
-    const shouldRunThinkerBrief =
-      activeMode === 'agent' &&
-      effectiveEnableDualAgent &&
-      !approvedPlanText &&
-      !isPureConversationalTurn &&
-      !isFastLocalEditTurn &&
-      !isContinuation &&
-      !parentRunId &&
-      initialContinuationDepth === 0 &&
-      request.errorContext?.autoHeal !== true &&
-      hasDistinctThinkingModel &&
-      thinkingTarget.runtime.isConfigured;
-    // 单模型首版同样启用架构与媒体蓝图阶段，彻底消灭单模型模式下 Design Brief 与并行预生图成为死代码的问题
-    const shouldRunDesignBlueprint =
-      shouldRunThinkerBrief || (isFreshFirstBuildTurn && executionTarget.runtime.isConfigured);
-    const blueprintTarget = shouldRunThinkerBrief ? thinkingTarget : executionTarget;
+    const shouldRunThinkerBrief = shouldRunArchitectBriefTurn({
+      activeMode,
+      effectiveEnableDualAgent,
+      hasDistinctThinkingModel,
+      thinkingModelConfigured: thinkingTarget.runtime.isConfigured,
+      hasBaseVersion: baseVersion !== null,
+      stackChanged,
+      prompt: request.prompt,
+      approvedPlanText,
+      isPureConversationalTurn,
+      isFastLocalEditTurn,
+      isContinuation,
+      hasParentRun: Boolean(parentRunId),
+      initialContinuationDepth,
+      isAutoHeal: request.errorContext?.autoHeal === true,
+    });
+    const shouldRunDesignBlueprint = shouldRunThinkerBrief;
+    const blueprintTarget = thinkingTarget;
 
     // ==================== 视觉组合桥接前置阶段（Vision Bridge · 覆盖 agent / plan / fast 全模式） ====================
     const needsVisionBridgeForDownstream =

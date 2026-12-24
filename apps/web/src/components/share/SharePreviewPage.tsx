@@ -286,9 +286,17 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
-  // 就绪态编译离线隔离沙箱 srcdoc
+  // 就绪态：优先加载服务端 Vite 真实静态构建产物，旧版分享回退至离线隔离沙箱 srcdoc
   useEffect(() => {
-    if (status !== 'ready' || !share || files.length === 0) return;
+    if (status !== 'ready' || !share) return;
+    if (share.staticPreviewUrl) {
+      setSrcdoc('');
+      setSandboxStatus('compiling');
+      setSandboxError(null);
+      setIframeKey((k) => k + 1);
+      return;
+    }
+    if (files.length === 0) return;
 
     let cancelled = false;
     const nextToken = createRenderToken();
@@ -909,7 +917,28 @@ export function SharePreviewPage({ slug, onNavigate }: SharePreviewPageProps) {
             viewport === 'desktop' ? 'p-0' : 'p-0 sm:p-6',
           )}
         >
-          {srcdoc ? (
+          {share?.staticPreviewUrl ? (
+            <div
+              className={cn(
+                'relative overflow-hidden bg-white dark:bg-[#09090b] transition-all duration-200',
+                viewport === 'desktop' && 'h-full w-full',
+                viewport === 'tablet' &&
+                  'h-full w-full sm:max-h-[1024px] sm:w-[768px] sm:max-w-full sm:rounded-xl sm:border sm:border-[var(--border-default)] sm:shadow-2xl',
+                viewport === 'mobile' &&
+                  'h-full w-full sm:h-[844px] sm:max-h-full sm:w-[390px] sm:max-w-full sm:rounded-[28px] sm:border-[4px] sm:border-[var(--border-strong)] sm:shadow-2xl',
+              )}
+            >
+              <iframe
+                key={`static-${iframeKey}-${share.staticPreviewUrl}`}
+                ref={iframeRef}
+                title={share.title || 'SnapBuild 公开作品预览'}
+                sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
+                src={share.staticPreviewUrl}
+                onLoad={() => setSandboxStatus('ready')}
+                className="h-full w-full border-0 bg-transparent"
+              />
+            </div>
+          ) : srcdoc ? (
             <div
               className={cn(
                 'relative overflow-hidden bg-white dark:bg-[#09090b] transition-all duration-200',

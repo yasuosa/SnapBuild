@@ -167,7 +167,7 @@ function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string):
     case 'react-ts':
       return [
         `- 前端栈：标准 Vite + React 19 + TypeScript + Tailwind CSS v4 真实磁盘工程，默认入口 \`${entryFile}\`（\`export default function App()\`）。`,
-        '- 依赖管理：可自由通过 `run_command` 执行 `npm install <package>`（或直接写入 `package.json` 并在源码 `import`）安装任意 npm 包、样式与数据依赖，无私有白名单限制；如需快速复用 shadcn/ui 原语，可直接导入 `@/components/ui/*`、`@/components/motion/*`、`@/lib/utils`（系统会自动将真实源码落盘到工作区）。',
+        '- 依赖管理：安装第三方 npm 包请优先调用专用工具 `install_packages({ packages: [...] })`（自动走离线缓存与镜像并同步 `package.json`），无私有白名单限制；如需快速复用 shadcn/ui 原语，可直接导入 `@/components/ui/*`、`@/components/motion/*`、`@/lib/utils`（系统会自动将真实源码落盘到工作区）。',
         '- 静态资源：项目自带真实 `public/` 目录，可通过 `run_command`、`fetch_media_asset`、`generate_image` 或 `search_stock_image` 将任意图片、贴图、3D 模型（`.glb`/`.gltf`）、音频或数据集保存到 `public/` 后直接用根路径 `/assets/...` 引用。',
       ].join('\n');
 
@@ -520,7 +520,7 @@ export function buildAgentSystemPrompt(
   // 并将稳定的「可用技能目录」「外部工具列表」按字典序排在动态「已显式挂载技能」之前以最大化命中 Prompt Cache
   const workflowLines: string[] = [
     '1. **先摸清工作区与外部文档**：已有项目先用 `list_files` / `read_file` / `search_files` 了解现有结构；不确定最新库 API、开源贴图/模型直链或领域参考时，优先调用 `web_search` 与 `fetch_url` 查证。',
-    '2. **磁盘优先实时工程开发**：`write_file` / `patch_file` / `multi_patch_file` / `replace_lines` 会实时直写真实工作区磁盘并驱动 Vite HMR；需要安装 npm/Python/Go 依赖、运行脚本、用 `curl` 下载公开开源资源到 `public/` 或探测本地预览服务时直接调用 `run_command`；需要查看开发服务器/后端日志时可直接 `read_file({ path: ".snapbuild/dev.log" })`。',
+    '2. **磁盘优先实时工程开发**：`write_file` / `patch_file` / `multi_patch_file` / `replace_lines` 会实时直写真实工作区磁盘并驱动 Vite HMR；安装 npm 依赖请优先使用专用工具 `install_packages`；运行脚本、Python/Go 依赖、用 `curl` 下载公开开源资源到 `public/` 或探测本地预览服务时调用 `run_command`；需要查看开发服务器/后端日志时可直接 `read_file({ path: ".snapbuild/dev.log" })`。',
     '3. **按需加载技能包**：下方「可用技能目录」中契合当前任务的工艺规范可按需调用 `load_skill` 查阅。',
     '4. **真实构建与持久化实机浏览器自检**：完成核心改动后先调用 `verify_build`（真实 `tsc --noEmit` + `vite build` + 后端检查）；随后调用 `inspect_preview` 在持久化无头 Chrome（支持 SwiftShader WebGL）中验收真实页面：',
     '   - 先用默认 `mode: "audit"` 审视多视口渲染、实拍截图、`@e1/@e2` 可交互元素树、`canvases` 缓冲明细与控制台/网络报错；',

@@ -4,6 +4,12 @@ import { getDb } from '../db/index.js';
 import { getSession } from '../db/repositories.js';
 import { getEffectiveOwnerId, requireAuthenticatedUser } from '../security/userAuth.js';
 import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
+import {
+  listWorkspaceSqliteDatabases,
+  queryWorkspaceSqliteTable,
+  readWorkspaceEnvVars,
+  writeWorkspaceEnvVars,
+} from '../services/sandbox/workspaceOpsService.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -17,6 +23,17 @@ const execSandboxSchema = z.object({
   command: z.string().trim().min(1).max(2000),
   cwdSubdir: z.string().trim().max(180).optional(),
   timeoutMs: z.number().int().min(1000).max(120_000).optional(),
+});
+
+const updateEnvSchema = z.object({
+  entries: z
+    .array(
+      z.object({
+        key: z.string().trim().min(1).max(64),
+        value: z.string().max(2000),
+      }),
+    )
+    .max(60),
 });
 
 export function createWorkspaceSandboxRoutes(): Hono {
@@ -94,6 +111,86 @@ export function createWorkspaceSandboxRoutes(): Hono {
       signal: c.req.raw.signal,
     });
     return c.json(result);
+  });
+
+  // ==================== 会话私有 .env 环境变量配置（绝不随 ZIP/GitHub 导出） ====================
+
+  router.get('/sandbox/:sessionId/env', (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('sessionId');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+    }
+    return c.json({ entries: readWorkspaceEnvVars(sessionId) });
+  });
+
+  router.put('/sandbox/:sessionId/env', async (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('sessionId');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+    }
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const body = updateEnvSchema.parse(raw);
+    const entries = writeWorkspaceEnvVars(sessionId, body.entries);
+    return c.json({ entries });
+  });
+
+  // ==================== 工作区 SQLite 只读数据表检视 ====================
+
+  router.get('/sandbox/:sessionId/databases', (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('sessionId');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+    }
+    return c.json({ databases: listWorkspaceSqliteDatabases(sessionId) });
+  });
+
+  router.get('/sandbox/:sessionId/databases/table', (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('sessionId');
+    const session = getSession(db, sessionId, ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+    }
+    const file = (c.req.query('file') ?? '').trim();
+    const table = (c.req.query('table') ?? '').trim();
+    const rawLimit = Number(c.req.query('limit') ?? 50);
+    if (!file || !table) {
+      throw new AppError(400, 'MISSING_DB_PARAMS', '请提供 file 与 table 查询参数');
+    }
+    const preview = queryWorkspaceSqliteTable(
+      sessionId,
+      file,
+      table,
+      Number.isFinite(rawLimit) ? rawLimit : 50,
+    );
+    return c.json(preview);
   });
 
   return router;

@@ -55,6 +55,7 @@ import {
   ensureWorkspaceScaffold,
   getBaseTemplatePackageJson,
 } from './workspaceTemplates.js';
+import { readWorkspaceEnvRecord } from './workspaceOpsService.js';
 
 const DEFAULT_MAX_WORKSPACES = 6;
 const SANDBOX_IDLE_TTL_MS = 30 * 60 * 1000;
@@ -825,7 +826,11 @@ class LocalProcessSandboxProvider implements SandboxProvider {
     // 1. 若有真实后端目录，先按需装包并启动后端服务
     if (params.backendDir && params.backendPort && params.backendStack !== 'none') {
       const bPortStr = String(params.backendPort);
+      const userEnv = readWorkspaceEnvRecord(params.workDir);
+      delete userEnv.PORT;
+      delete userEnv.HOST;
       const bEnv = buildSafeSandboxEnv({
+        ...userEnv,
         PORT: bPortStr,
         HOST: '127.0.0.1',
       });
@@ -1165,6 +1170,20 @@ class DockerSandboxProvider implements SandboxProvider {
     const userAndEnvArgs = buildDockerUserAndEnvArgs({
       npmRegistry: getConfiguredRegistries()[0],
     });
+    const workspaceUserEnvArgs: string[] = [];
+    for (const [k, v] of Object.entries(readWorkspaceEnvRecord(params.workDir))) {
+      if (
+        k === 'PORT' ||
+        k === 'HOST' ||
+        k === 'HOME' ||
+        k === 'PATH' ||
+        k.startsWith('SNAPBUILD_') ||
+        k.toLowerCase().startsWith('npm_config_')
+      ) {
+        continue;
+      }
+      workspaceUserEnvArgs.push('-e', `${k}=${v}`);
+    }
     // CLI --base "$SNAPBUILD_BASE_PATH" 优先级高于用户自定义 vite.config.ts 中的 base 配置
     const viteBootCmd = `([ -f node_modules/vite/bin/vite.js ] && exec node node_modules/vite/bin/vite.js --host 0.0.0.0 --port ${params.vitePort} --strictPort --base "$SNAPBUILD_BASE_PATH" || exec npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort --base "$SNAPBUILD_BASE_PATH")`;
     const startupCmd = hasNodeBackend
@@ -1188,6 +1207,7 @@ class DockerSandboxProvider implements SandboxProvider {
         '-e',
         `SNAPBUILD_BASE_PATH=${normalizedBase}`,
         ...apiEnvArgs,
+        ...workspaceUserEnvArgs,
         '-v',
         `${path.resolve(params.workDir)}:/workspace`,
         '-w',
@@ -1274,6 +1294,42 @@ class DockerSandboxProvider implements SandboxProvider {
       isViteAlive: () => alive,
     };
   }
+}
+
+const NPM_PACKAGE_SPEC_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}(?:@[a-zA-Z0-9*^~.=<>|-]{1,32})?$/;
+
+export function validateNpmPackageSpecifiers(rawPackages: unknown): {
+  ok: true;
+  packages: string[];
+} | {
+  ok: false;
+  reason: string;
+} {
+  if (!Array.isArray(rawPackages) || rawPackages.length === 0) {
+    return { ok: false, reason: 'packages 必须为非空字符串数组，例如 ["three", "@types/three"]' };
+  }
+  if (rawPackages.length > 20) {
+    return { ok: false, reason: '单次最多安装 20 个依赖包' };
+  }
+  const dedup = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawPackages) {
+    if (typeof raw !== 'string') {
+      return { ok: false, reason: '每个包名都必须为字符串' };
+    }
+    const spec = raw.trim();
+    if (!spec || spec.startsWith('-') || spec.includes('..') || !NPM_PACKAGE_SPEC_RE.test(spec)) {
+      return {
+        ok: false,
+        reason: `非法的 npm 包名格式：${spec || '(空)'}（仅允许标准包名或带版本号如 three@0.170.0、@types/three）`,
+      };
+    }
+    if (!dedup.has(spec)) {
+      dedup.add(spec);
+      out.push(spec);
+    }
+  }
+  return { ok: true, packages: out };
 }
 
 export function formatRunCommandShellHint(
@@ -1789,7 +1845,13 @@ export class WorkspaceSandboxManager {
         return;
       }
       for (const ent of entries) {
-        if (SKIP_SYNC_DIRS.has(ent.name) || ent.name === 'package-lock.json' || ent.name === 'pnpm-lock.yaml') {
+        if (
+          SKIP_SYNC_DIRS.has(ent.name) ||
+          ent.name === 'package-lock.json' ||
+          ent.name === 'pnpm-lock.yaml' ||
+          ent.name === '.env' ||
+          /^\.env\.(?:local|development|production|test)(?:\.local)?$/i.test(ent.name)
+        ) {
           continue;
         }
         const full = path.join(dir, ent.name);
@@ -1972,6 +2034,260 @@ export class WorkspaceSandboxManager {
     await runNpmInstall(frontendDir, [], onLog, signal);
     fs.mkdirSync(nmDir, { recursive: true });
     fs.writeFileSync(markerPath, depsHash, 'utf8');
+  }
+
+  /**
+   * 结构化依赖安装工具底座（供 Agent `install_packages` 调用）：
+   * 强校验 npm 包名杜绝命令注入，自动走离线缓存与多源镜像，并同步返回最新 `package.json`。
+   */
+  async installPackages(params: {
+    sessionId: string;
+    packages: string[];
+    dev?: boolean;
+    cwdSubdir?: string;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    files: Map<string, string>;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    installed: string[];
+    packageJsonRelPath: string;
+    packageJsonContent: string | null;
+    durationMs: number;
+    output: string;
+    error?: string;
+  }> {
+    const startedAt = Date.now();
+    const checked = validateNpmPackageSpecifiers(params.packages);
+    if (!checked.ok) {
+      return {
+        ok: false,
+        installed: [],
+        packageJsonRelPath: 'package.json',
+        packageJsonContent: null,
+        durationMs: Date.now() - startedAt,
+        output: '',
+        error: checked.reason,
+      };
+    }
+
+    const synced = this.syncWorkspaceFromFiles({
+      sessionId: params.sessionId,
+      files: params.files,
+      frontendStack: params.frontendStack,
+      backendStack: params.backendStack,
+    });
+
+    const targetDir = params.cwdSubdir
+      ? resolveSafeWorkspaceCwd(synced.workDir, params.cwdSubdir)
+      : synced.frontendDir;
+    const isFrontendDir = path.resolve(targetDir) === path.resolve(synced.frontendDir);
+    if (isFrontendDir) {
+      await this.ensureFrontendDependencies(
+        synced.frontendDir,
+        params.frontendStack,
+        undefined,
+        params.signal,
+      );
+    }
+
+    const extraArgs = [...(params.dev ? ['--save-dev'] : ['--save']), ...checked.packages];
+    const logLines: string[] = [];
+    const inst = this.instances.get(params.sessionId);
+    try {
+      await runNpmInstall(
+        targetDir,
+        extraArgs,
+        (line, stream) => {
+          const clean = line.trim();
+          if (clean) {
+            logLines.push(clean.slice(0, 300));
+            if (logLines.length > 30) logLines.shift();
+          }
+          if (inst) {
+            this.pushLog(inst, { ts: Date.now(), stream, source: 'exec', text: clean.slice(0, 400) });
+          }
+        },
+        params.signal,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        installed: [],
+        packageJsonRelPath: path.relative(synced.workDir, path.join(targetDir, 'package.json')).replace(/\\/g, '/'),
+        packageJsonContent: null,
+        durationMs: Date.now() - startedAt,
+        output: logLines.join('\n'),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const pkgPath = path.join(targetDir, 'package.json');
+    const nmDir = path.join(targetDir, 'node_modules');
+    const depsHash = computeDepsHash(pkgPath);
+    if (depsHash) {
+      try {
+        fs.mkdirSync(nmDir, { recursive: true });
+        fs.writeFileSync(path.join(nmDir, DEPS_HASH_FILENAME), depsHash, 'utf8');
+      } catch {
+        // ignore
+      }
+    }
+
+    const packageJsonRelPath = path.relative(synced.workDir, pkgPath).replace(/\\/g, '/');
+    const packageJsonContent = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf8') : null;
+    return {
+      ok: true,
+      installed: checked.packages,
+      packageJsonRelPath,
+      packageJsonContent,
+      durationMs: Date.now() - startedAt,
+      output: logLines.slice(-10).join('\n'),
+    };
+  }
+
+  /**
+   * 使用真实 Vite 执行静态构建到指定目录（供公开分享 `/share-assets/:slug/` 原生承载）：
+   * 同步源码 + 物化 `/__snap_asset__/` + 确保依赖 + `vite build --base <basePath> --outDir <outDir>`，
+   * 并在产出 `index.html` 中注入根路径兼容 shim 与主题滚动条样式，保证 `public/assets/*` 与签名图均无缝加载。
+   */
+  async buildStaticBundleToDir(params: {
+    db?: DatabaseSync;
+    sessionId: string;
+    files: Map<string, string> | Array<{ path: string; content: string }>;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    entryFile?: string | null;
+    title?: string;
+    basePath: string;
+    outDir: string;
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; durationMs: number; error?: string }> {
+    const startedAt = Date.now();
+    const synced = this.syncWorkspaceFromFiles({
+      sessionId: params.sessionId,
+      files: params.files,
+      frontendStack: params.frontendStack,
+      backendStack: params.backendStack,
+      entryFile: params.entryFile,
+      title: params.title,
+      pruneRemovedSources: false,
+      db: params.db,
+    });
+
+    try {
+      await this.ensureFrontendDependencies(
+        synced.frontendDir,
+        params.frontendStack,
+        undefined,
+        params.signal,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: `安装分享构建依赖失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const viteBin = path.join(synced.frontendDir, 'node_modules', 'vite', 'bin', 'vite.js');
+    if (!fs.existsSync(viteBin)) {
+      return {
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: '工作区缺少 Vite 构建入口',
+      };
+    }
+
+    const normalizedBase = params.basePath.endsWith('/') ? params.basePath : `${params.basePath}/`;
+    const res = await execBinaryDirect(
+      synced.frontendDir,
+      process.execPath,
+      [viteBin, 'build', '--base', normalizedBase, '--outDir', params.outDir, '--emptyOutDir'],
+      {
+        timeoutMs: 60_000,
+        signal: params.signal,
+        env: { SNAPBUILD_BASE_PATH: normalizedBase },
+      },
+    );
+    if (res.exitCode !== 0) {
+      const detail = `${res.stderr}\n${res.stdout}`
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(-8)
+        .join(' | ');
+      return {
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: detail || `vite build 失败 (code=${res.exitCode})`,
+      };
+    }
+
+    const outIndex = path.join(params.outDir, 'index.html');
+    if (fs.existsSync(outIndex)) {
+      try {
+        let html = fs.readFileSync(outIndex, 'utf8');
+        const tags: string[] = [];
+        if (normalizedBase !== '/' && !html.includes('data-snapbuild-base-shim')) {
+          const shim = buildPreviewBasePathShimScript(normalizedBase);
+          if (shim) tags.push(`<script data-snapbuild-base-shim="1">${shim}</script>`);
+        }
+        if (!html.includes('data-snapbuild-scrollbar-base')) {
+          tags.push(DEFAULT_HTML_SCROLLBAR_STYLE_TAG.trim());
+        }
+        if (tags.length > 0) {
+          const block = tags.join('\n');
+          html = /<head[^>]*>/i.test(html)
+            ? html.replace(/<head[^>]*>/i, (m) => `${m}\n${block}`)
+            : `${block}\n${html}`;
+          fs.writeFileSync(outIndex, html, 'utf8');
+        }
+      } catch {
+        // ignore post-process error
+      }
+    }
+
+    return { ok: true, durationMs: Date.now() - startedAt };
+  }
+
+  listActiveSandboxes(): Array<{
+    sessionId: string;
+    ownerId: string;
+    providerKind: WorkspaceSandboxProviderKind;
+    status: WorkspaceSandboxStatus;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    vitePort: number | null;
+    backendPort: number | null;
+    backendRunning: boolean;
+    startedAt: number | null;
+    lastAccessAt: number;
+    expiresAt: number;
+    errorMessage: string | null;
+  }> {
+    return Array.from(this.instances.values())
+      .map((inst) => ({
+        sessionId: inst.sessionId,
+        ownerId: inst.ownerId,
+        providerKind: inst.providerKind,
+        status: inst.status,
+        frontendStack: inst.frontendStack,
+        backendStack: inst.backendStack,
+        vitePort: inst.vitePort,
+        backendPort: inst.backendPort,
+        backendRunning: Boolean(inst.isBackendAlive?.()),
+        startedAt: inst.startedAt,
+        lastAccessAt: inst.lastAccessAt,
+        expiresAt: inst.expiresAt,
+        errorMessage: inst.errorMessage,
+      }))
+      .sort((a, b) => b.lastAccessAt - a.lastAccessAt);
+  }
+
+  getActiveSessionIdSet(): Set<string> {
+    return new Set(this.instances.keys());
   }
 
   async execCommand(
@@ -2548,7 +2864,7 @@ export class WorkspaceSandboxManager {
         }
       }
       if (!html.includes('data-snapbuild-inspect-bridge')) {
-        const inspectBridge = buildLivePreviewInspectBridgeScript(inst.proxyToken);
+        const inspectBridge = buildLivePreviewInspectBridgeScript(inst.proxyToken, inst.basePath);
         if (inspectBridge) {
           injectTags.push(`<script data-snapbuild-inspect-bridge="1">${inspectBridge}</script>`);
         }

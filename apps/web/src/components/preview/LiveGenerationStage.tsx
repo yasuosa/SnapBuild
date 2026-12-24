@@ -18,11 +18,13 @@ import { useWorkspaceStore } from '../../stores/useWorkspaceStore';
 
 interface LiveGenerationStageProps {
   hasPreviousPreview: boolean;
+  previewToggleLabel?: string;
   onShowPreviousPreview?: () => void;
 }
 
 export function LiveGenerationStage({
   hasPreviousPreview,
+  previewToggleLabel,
   onShowPreviousPreview,
 }: LiveGenerationStageProps) {
   const streamingStartedAt = useStreamStore((s) => s.streamingStartedAt);
@@ -268,7 +270,7 @@ export function LiveGenerationStage({
               className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Eye className="h-3 w-3" />
-              <span>看上一版预览</span>
+              <span>{previewToggleLabel || '看上一版预览'}</span>
             </button>
           )}
         </div>

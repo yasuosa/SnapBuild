@@ -32,6 +32,7 @@ import {
 } from '../db/repositories.js';
 import { deriveSubKey } from '../security/keyVault.js';
 import { AppError } from '../utils/httpError.js';
+import { removeShareStaticBundle } from '../utils/sharePaths.js';
 import { siteConfigService } from './siteConfigService.js';
 
 const SLUG_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -607,6 +608,7 @@ export function deleteShareByOwner(
   const strictOwner = siteConfigService.getConfig(db).requireLogin;
   assertShareOwner(existing, ownerId, strictOwner);
   softDeleteShare(db, existing.id);
+  removeShareStaticBundle(existing.slug);
 }
 
 // ========================= 公开访客接口服务 =========================
