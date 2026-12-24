@@ -286,7 +286,7 @@ export function SandboxPreviewStage({
         setLiveSandboxStarting(false);
         if (status.engineMode === 'legacy') {
           setPreferLiveSandbox(false);
-        } else if (status.status === 'running' && status.previewUrl) {
+        } else if (status.status === 'running' && (status.previewUrl || status.proxyPreviewUrl)) {
           setPreviewStatus('ready');
           setPreviewError(null);
         }
@@ -312,12 +312,26 @@ export function SandboxPreviewStage({
       !shouldUseLiveSandbox ||
       !liveSandbox ||
       liveSandbox.status !== 'running' ||
-      !liveSandbox.previewUrl ||
       liveSandbox.sessionId !== currentSession?.id
     ) {
       return null;
     }
-    const base = liveSandbox.previewUrl.replace(/\/+$/, '');
+    const rawCandidate = liveSandbox.previewUrl || liveSandbox.proxyPreviewUrl;
+    if (!rawCandidate) {
+      return null;
+    }
+    const isLoopbackUrl = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+      rawCandidate,
+    );
+    const pageIsLocalhost =
+      typeof window !== 'undefined' &&
+      /^(?:127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname);
+    // 公网或 HTTPS 页面严禁将 iframe 指向 127.0.0.1，强制回退到同源反向代理路径 proxyPreviewUrl
+    const resolvedBase =
+      isLoopbackUrl && !pageIsLocalhost && liveSandbox.proxyPreviewUrl
+        ? liveSandbox.proxyPreviewUrl
+        : rawCandidate;
+    const base = resolvedBase.replace(/\/+$/, '');
     const suffix = livePath.startsWith('/') || livePath.startsWith('#') ? livePath : `/${livePath}`;
     return `${base}${suffix}`;
   }, [shouldUseLiveSandbox, liveSandbox, currentSession?.id, livePath]);

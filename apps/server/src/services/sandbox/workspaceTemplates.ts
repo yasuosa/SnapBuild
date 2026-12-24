@@ -270,17 +270,66 @@ export function materializeMissingUiKitSources(frontendDir: string, sourceFiles:
   return created;
 }
 
+/**
+ * 构造注入于子路径反向代理预览 HTML <head> 顶部的轻量运行时前缀桥接脚本：
+ * 在 /preview/<sessionId>/<token>/ 下自动把用户代码中根相对的 fetch('/api/...')、
+ * TextureLoader/img src="/assets/..."、XHR 与 EventSource 透明重写到当前预览前缀，
+ * 导出或以根路径 '/' 运行时零注入、零入侵。
+ */
+export function buildPreviewBasePathShimScript(basePath: string): string {
+  const cleanBase = basePath.replace(/\/+$/, '');
+  if (!cleanBase || cleanBase === '/') return '';
+  return `(function(){var B=${JSON.stringify(cleanBase)};function rw(u){if(typeof u!=="string")return u;if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();`;
+}
+
 function buildViteConfigSource(frontendStack: FrontendStack): string {
   const isTs = frontendStack === 'react-ts' || frontendStack === 'vue-ts';
-  const apiProxyBlock = `    proxy: process.env.SNAPBUILD_API_TARGET
-      ? {
-          '/api': {
-            target: process.env.SNAPBUILD_API_TARGET,
-            changeOrigin: true,
-            ws: true,
+  const sharedHelpersBlock = `const rawBasePath = process.env.SNAPBUILD_BASE_PATH || '/';
+const normalizedBasePath = rawBasePath.endsWith('/') ? rawBasePath : rawBasePath + '/';
+const basePrefix = normalizedBasePath === '/' ? '' : normalizedBasePath.slice(0, -1);
+
+function snapbuildBaseShimPlugin() {
+  return {
+    name: 'snapbuild-base-shim',
+    apply: 'serve',
+    transformIndexHtml(html) {
+      if (!basePrefix || html.includes('data-snapbuild-base-shim')) return html;
+      const shim = '(function(){var B=' + JSON.stringify(basePrefix) + ';function rw(u){if(typeof u!=="string")return u;if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();';
+      return {
+        html,
+        tags: [
+          {
+            tag: 'script',
+            attrs: { 'data-snapbuild-base-shim': '1' },
+            children: shim,
+            injectTo: 'head-prepend',
           },
-        }
-      : undefined,`;
+        ],
+      };
+    },
+  };
+}
+
+const apiTarget = process.env.SNAPBUILD_API_TARGET;
+const apiProxy = apiTarget
+  ? {
+      '/api': {
+        target: apiTarget,
+        changeOrigin: true,
+        ws: true,
+      },
+      ...(basePrefix
+        ? {
+            [basePrefix + '/api']: {
+              target: apiTarget,
+              changeOrigin: true,
+              ws: true,
+              rewrite: (p) => p.slice(basePrefix.length) || '/',
+            },
+          }
+        : {}),
+    }
+  : undefined;`;
 
   if (frontendStack === 'vue-ts') {
     return `import path from 'node:path';
@@ -290,10 +339,11 @@ import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+${sharedHelpersBlock}
 
 export default defineConfig({
-  base: process.env.SNAPBUILD_BASE_PATH || '/',
-  plugins: [vue(), tailwindcss()],
+  base: normalizedBasePath,
+  plugins: [vue(), tailwindcss(), snapbuildBaseShimPlugin()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -304,7 +354,7 @@ export default defineConfig({
     host: '127.0.0.1',
     allowedHosts: true,
     cors: true,
-${apiProxyBlock}
+    proxy: apiProxy,
   },
 });
 `;
@@ -312,14 +362,16 @@ ${apiProxyBlock}
 
   if (frontendStack === 'html') {
     return `import { defineConfig } from 'vite';
+${sharedHelpersBlock}
 
 export default defineConfig({
-  base: process.env.SNAPBUILD_BASE_PATH || '/',
+  base: normalizedBasePath,
+  plugins: [snapbuildBaseShimPlugin()],
   server: {
     host: '127.0.0.1',
     allowedHosts: true,
     cors: true,
-${apiProxyBlock}
+    proxy: apiProxy,
   },
 });
 `;
@@ -332,10 +384,11 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+${sharedHelpersBlock}
 
 export default defineConfig({
-  base: process.env.SNAPBUILD_BASE_PATH || '/',
-  plugins: [react(), tailwindcss()],
+  base: normalizedBasePath,
+  plugins: [react(), tailwindcss(), snapbuildBaseShimPlugin()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -345,7 +398,7 @@ export default defineConfig({
     host: '127.0.0.1',
     allowedHosts: true,
     cors: true,
-${apiProxyBlock}
+    proxy: apiProxy,
   },
 });
 ${isTs ? '' : ''}`;

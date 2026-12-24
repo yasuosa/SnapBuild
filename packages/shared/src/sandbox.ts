@@ -39,10 +39,12 @@ export interface WorkspaceSandboxStatusResponse {
   frontendStack: FrontendStack | null;
   backendStack: BackendStack | null;
   status: WorkspaceSandboxStatus;
-  /** 优先使用独立回环端口/子域的原生根路径预览地址（支持完整 /api 与 /assets 根路径与 HMR） */
+  /** 浏览器可直接访问的实时预览地址（配置泛域名时为独立子域 https://<token>.<domain>/，否则为同源反代 /preview/<sessionId>/<token>/） */
   previewUrl: string | null;
-  /** 宿主同源反向代理兜底路径（单端口部署场景使用） */
+  /** 宿主同源反向代理路径（/preview/<sessionId>/<token>/，适用于单域名 HTTPS 与单端口部署） */
   proxyPreviewUrl: string | null;
+  /** 仅限服务端内部无头浏览器自检与沙箱命令行直连的本机回环地址（http://127.0.0.1:<vitePort><basePath>） */
+  internalPreviewUrl?: string | null;
   vitePort: number | null;
   backendPort: number | null;
   backendRunning: boolean;

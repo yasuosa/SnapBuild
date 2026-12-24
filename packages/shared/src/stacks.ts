@@ -251,8 +251,11 @@ function stripCodeCommentsLight(source: string): string {
     .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
 }
 
+const TOOLING_CONFIG_FILE_RE =
+  /(?:^|\/)(?:vite|vitest|tailwind|postcss|eslint|prettier|webpack|rollup|babel|next|nuxt|jest)\.config\.[^/]+$/i;
+
 /**
- * 从虚拟工作区前端源码中快速预扫描全部裸 npm 模块标识（自动跳过相对路径、@/ 别名与注释）。
+ * 从虚拟工作区前端源码中快速预扫描全部裸 npm 模块标识（自动跳过相对路径、@/ 别名、构建工具配置与注释）。
  */
 export function extractBareImportSpecifiers(
   files: Map<string, string> | Array<{ path: string; content: string }>,
@@ -266,6 +269,7 @@ export function extractBareImportSpecifiers(
   for (const [rawPath, content] of entries) {
     const cleanPath = rawPath.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
     if (!cleanPath || cleanPath.startsWith('backend/')) continue;
+    if (TOOLING_CONFIG_FILE_RE.test(cleanPath) || cleanPath.endsWith('.d.ts')) continue;
     if (!/\.(?:tsx|ts|jsx|js|mjs|vue)$/i.test(cleanPath)) continue;
     if (!content) continue;
 

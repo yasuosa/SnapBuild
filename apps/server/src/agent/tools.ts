@@ -1128,6 +1128,44 @@ function asOptionalInt(val: unknown): number | undefined {
   return undefined;
 }
 
+function hydrateMissingWorkspaceFilesFromDisk(ctx: AgentToolExecutionContext): void {
+  if (
+    ctx.planModeOnly ||
+    !ctx.sessionId ||
+    workspaceSandboxManager.getEngineMode() !== 'workspace'
+  ) {
+    return;
+  }
+  try {
+    const diskFiles = workspaceSandboxManager.readWorkspaceTextFiles(ctx.sessionId);
+    ctx.workspace.seedBaselineFiles(diskFiles);
+  } catch {
+    // 忽略磁盘兜底同步异常
+  }
+}
+
+function hydrateSingleWorkspaceFileFromDiskIfMissing(
+  ctx: AgentToolExecutionContext,
+  rawPath: string,
+): void {
+  if (
+    ctx.planModeOnly ||
+    !ctx.sessionId ||
+    workspaceSandboxManager.getEngineMode() !== 'workspace'
+  ) {
+    return;
+  }
+  if (ctx.workspace.hasFile(rawPath)) return;
+  try {
+    const loaded = workspaceSandboxManager.readSingleWorkspaceTextFile(ctx.sessionId, rawPath);
+    if (loaded) {
+      ctx.workspace.seedBaselineFile(loaded.path, loaded.content);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export async function executeAgentTool(
   call: LLMToolCall,
   ctx: AgentToolExecutionContext,
@@ -1150,6 +1188,7 @@ export async function executeAgentTool(
   try {
     switch (call.name) {
       case 'list_files': {
+        hydrateMissingWorkspaceFilesFromDisk(ctx);
         const dir = asString(args.dir).trim() || undefined;
         const files = ctx.workspace.listFiles(dir);
         const lines = files.map(
@@ -1189,6 +1228,7 @@ export async function executeAgentTool(
         }
         const startLine = asOptionalInt(args.start_line ?? args.startLine);
         const endLine = asOptionalInt(args.end_line ?? args.endLine);
+        hydrateSingleWorkspaceFileFromDiskIfMissing(ctx, targetPath);
         const readRes = ctx.workspace.readFile(targetPath, startLine, endLine);
         const truncationNotice = readRes.truncated
           ? readRes.endLine < readRes.totalLines
@@ -1208,6 +1248,7 @@ export async function executeAgentTool(
       }
 
       case 'search_files': {
+        hydrateMissingWorkspaceFilesFromDisk(ctx);
         const query = asString(args.query);
         const pathPrefix = asString(args.path_prefix ?? args.pathPrefix).trim() || undefined;
         const isRegex = Boolean(args.is_regex ?? args.isRegex);
@@ -1263,6 +1304,7 @@ export async function executeAgentTool(
         if (typeof args.replace !== 'string') {
           throw new Error('缺少必填参数 replace（必须为字符串）');
         }
+        hydrateSingleWorkspaceFileFromDiskIfMissing(ctx, targetPath);
         const patchRes = ctx.workspace.patchFile(targetPath, search, args.replace);
         return {
           ok: true,
@@ -1295,6 +1337,7 @@ export async function executeAgentTool(
           }
           return { search: rec.search, replace: rec.replace };
         });
+        hydrateSingleWorkspaceFileFromDiskIfMissing(ctx, targetPath);
         const res = ctx.workspace.patchFileMulti(targetPath, edits);
         return {
           ok: true,
@@ -1327,6 +1370,7 @@ export async function executeAgentTool(
         if (content === null) {
           throw new Error('缺少必填参数 content（必须为字符串）');
         }
+        hydrateSingleWorkspaceFileFromDiskIfMissing(ctx, targetPath);
         const res = ctx.workspace.replaceLines(targetPath, startLine, endLine, content);
         return {
           ok: true,
@@ -2319,7 +2363,7 @@ export async function executeAgentTool(
           signal: ctx.signal,
         });
 
-        // 回读被命令新增或改写的文本文件（如 npm install 更新 package.json、脚本生成源码），同步回工作区快照
+        // 回读被命令新增、改写或删除的文本文件，并补齐此前仅存于磁盘脚手架的文件，保持双向一致
         const afterDisk = workspaceSandboxManager.readWorkspaceTextFiles(ctx.sessionId);
         const syncedBack: string[] = [];
         for (const [relPath, content] of afterDisk.entries()) {
@@ -2329,6 +2373,18 @@ export async function executeAgentTool(
               syncedBack.push(relPath);
             } catch {
               // 跳过超限或非源码文件
+            }
+          } else if (!ctx.workspace.hasFile(relPath)) {
+            ctx.workspace.seedBaselineFile(relPath, content);
+          }
+        }
+        for (const oldPath of beforeDisk.keys()) {
+          if (!afterDisk.has(oldPath) && ctx.workspace.hasFile(oldPath)) {
+            try {
+              ctx.workspace.deleteFile(oldPath);
+              syncedBack.push(`${oldPath} (deleted)`);
+            } catch {
+              // ignore
             }
           }
         }
@@ -2508,7 +2564,8 @@ export async function executeAgentTool(
             backendStack: ctx.backendStack,
             signal: ctx.signal,
           });
-          if (sandbox.status !== 'running' || !sandbox.previewUrl) {
+          const targetInspectUrl = sandbox.internalPreviewUrl || sandbox.previewUrl;
+          if (sandbox.status !== 'running' || !targetInspectUrl) {
             return {
               ok: false,
               toolName: call.name,
@@ -2529,7 +2586,7 @@ export async function executeAgentTool(
 
           const directVisionEnabled = ctx.executionSupportsVision !== false;
           const live = await inspectLivePreviewUrl({
-            baseUrl: sandbox.previewUrl,
+            baseUrl: targetInspectUrl,
             runId: ctx.runId ?? null,
             mode: effectiveMode,
             urlPath: effectiveMode === 'step' ? urlPathArg || undefined : urlPathArg || '/',

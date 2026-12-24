@@ -39,6 +39,7 @@ import type {
   SandboxProvider,
 } from './types.js';
 import {
+  buildPreviewBasePathShimScript,
   ensureWorkspaceScaffold,
   getBaseTemplatePackageJson,
 } from './workspaceTemplates.js';
@@ -109,6 +110,7 @@ interface ManagedWorkspaceSandbox {
   ownerId: string;
   versionId: string | null;
   proxyToken: string;
+  basePath: string;
   workDir: string;
   frontendDir: string;
   backendDir: string | null;
@@ -1196,6 +1198,7 @@ export class WorkspaceSandboxManager {
   getRunningPreviewInfo(sessionId: string): {
     status: WorkspaceSandboxStatus;
     previewUrl: string | null;
+    publicPreviewUrl: string | null;
     vitePort: number | null;
     backendPort: number | null;
     devLogPath: string;
@@ -1205,7 +1208,9 @@ export class WorkspaceSandboxManager {
     const urls = this.buildPreviewUrls(inst);
     return {
       status: inst.status,
-      previewUrl: urls.previewUrl,
+      // run_command 在宿主机/工作区沙箱内执行，返回本机回环地址便于直接 curl 探测
+      previewUrl: urls.internalPreviewUrl,
+      publicPreviewUrl: urls.previewUrl,
       vitePort: inst.vitePort,
       backendPort: inst.backendPort,
       devLogPath: DEV_LOG_REL_PATH,
@@ -1255,23 +1260,28 @@ export class WorkspaceSandboxManager {
   private buildPreviewUrls(inst: ManagedWorkspaceSandbox): {
     previewUrl: string | null;
     proxyPreviewUrl: string | null;
+    internalPreviewUrl: string | null;
   } {
     if (inst.status !== 'running' || !inst.vitePort) {
-      return { previewUrl: null, proxyPreviewUrl: null };
+      return { previewUrl: null, proxyPreviewUrl: null, internalPreviewUrl: null };
     }
     const proxyPreviewUrl = `/preview/${inst.sessionId}/${inst.proxyToken}/`;
+    const internalPreviewUrl = `http://127.0.0.1:${inst.vitePort}${inst.basePath}`;
     const wildcardDomain = process.env.SNAPBUILD_PREVIEW_DOMAIN?.trim().replace(/^\.+/, '');
     if (wildcardDomain) {
       const scheme = process.env.SNAPBUILD_PREVIEW_SCHEME?.trim() || 'https';
       return {
         previewUrl: `${scheme}://${inst.proxyToken}.${wildcardDomain}/`,
         proxyPreviewUrl,
+        internalPreviewUrl,
       };
     }
-    // 本机单机默认直连独立回环端口（原生 `/` 根路径 + 独立 Origin 隔离 + 原生 HMR + 原生 `/api` 代理）
+    // 未配置泛域名时一律返回同源反向代理路径 /preview/<sessionId>/<token>/，
+    // 确保公网 HTTPS 域名（如 https://snapbuild.rpy99.top）与本地单端口均能直接加载且零 127.0.0.1 泄漏。
     return {
-      previewUrl: `http://127.0.0.1:${inst.vitePort}/`,
+      previewUrl: proxyPreviewUrl,
       proxyPreviewUrl,
+      internalPreviewUrl,
     };
   }
 
@@ -1287,6 +1297,7 @@ export class WorkspaceSandboxManager {
       status: inst.status,
       previewUrl: urls.previewUrl,
       proxyPreviewUrl: urls.proxyPreviewUrl,
+      internalPreviewUrl: urls.internalPreviewUrl,
       vitePort: inst.vitePort,
       backendPort: inst.backendPort,
       backendRunning: Boolean(inst.isBackendAlive?.()),
@@ -1310,6 +1321,7 @@ export class WorkspaceSandboxManager {
         status: 'stopped',
         previewUrl: null,
         proxyPreviewUrl: null,
+        internalPreviewUrl: null,
         vitePort: null,
         backendPort: null,
         backendRunning: false,
@@ -1464,6 +1476,33 @@ export class WorkspaceSandboxManager {
     };
     walk(workDir, '');
     return out;
+  }
+
+  /**
+   * 按安全相对路径按需从真实磁盘工作区读取单个文本文件，供 read_file/patch_file 在内存视图缺口时兜底同步。
+   */
+  readSingleWorkspaceTextFile(
+    sessionId: string,
+    rawPath: string,
+  ): { path: string; content: string } | null {
+    let cleanRel: string;
+    try {
+      cleanRel = sanitizeFilePath(rawPath);
+    } catch {
+      return null;
+    }
+    const workDir = this.getSessionWorkDir(sessionId);
+    const full = path.resolve(workDir, cleanRel);
+    if (!isPathInsideDir(full, workDir)) return null;
+    try {
+      const stat = fs.statSync(full);
+      if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
+      const buf = fs.readFileSync(full);
+      if (buf.includes(0)) return null;
+      return { path: cleanRel, content: buf.toString('utf8') };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1875,6 +1914,8 @@ export class WorkspaceSandboxManager {
     const provider = this.resolveProvider();
     const now = Date.now();
     const proxyToken = crypto.randomBytes(16).toString('hex');
+    const wildcardDomain = process.env.SNAPBUILD_PREVIEW_DOMAIN?.trim().replace(/^\.+/, '');
+    const basePath = wildcardDomain ? '/' : `/preview/${params.sessionId}/${proxyToken}/`;
     const vitePort = await allocateLoopbackPort();
     const hasBackendFiles = Boolean(
       synced.backendDir &&
@@ -1889,6 +1930,7 @@ export class WorkspaceSandboxManager {
       ownerId: params.ownerId,
       versionId,
       proxyToken,
+      basePath,
       workDir: synced.workDir,
       frontendDir: synced.frontendDir,
       backendDir: hasBackendFiles ? synced.backendDir : null,
@@ -1936,7 +1978,7 @@ export class WorkspaceSandboxManager {
         backendStack,
         vitePort,
         backendPort,
-        basePath: '/',
+        basePath,
         onLog: (entry) => this.pushLog(inst, entry),
       });
 
@@ -1948,7 +1990,7 @@ export class WorkspaceSandboxManager {
         ts: Date.now(),
         stream: 'system',
         source: 'system',
-        text: `实时工作区沙箱已就绪：http://127.0.0.1:${vitePort}/`,
+        text: `实时工作区沙箱已就绪：http://127.0.0.1:${vitePort}${basePath}`,
       });
       return this.toStatusResponse(inst);
     } catch (err) {
@@ -1964,8 +2006,21 @@ export class WorkspaceSandboxManager {
     }
   }
 
+  private stripHostAuthCookies(cookieHeader: string): string {
+    return cookieHeader
+      .split(';')
+      .map((part) => part.trim())
+      .filter((part) => {
+        if (!part) return false;
+        const eqIdx = part.indexOf('=');
+        const name = (eqIdx === -1 ? part : part.slice(0, eqIdx)).trim().toLowerCase();
+        return name !== 'sb_user_session' && name !== 'sb_admin_session' && name !== 'sb_anon_id';
+      })
+      .join('; ');
+  }
+
   /**
-   * 代理 /preview/:sessionId/:token/* 的 HTTP 请求（流式透传，完整保留 Cookie / Authorization / SSE）。
+   * 代理 /preview/:sessionId/:token/* 的 HTTP 请求（流式透传，保留业务 Cookie / Authorization / SSE，剥离宿主鉴权 Cookie）。
    */
   async proxyHttpRequest(params: {
     sessionId: string;
@@ -1984,12 +2039,25 @@ export class WorkspaceSandboxManager {
     inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
 
     const cleanSub = params.subPath.startsWith('/') ? params.subPath : `/${params.subPath}`;
-    const targetUrl = `http://127.0.0.1:${inst.vitePort}${cleanSub}`;
+    const cleanSubPathOnly = cleanSub.split('?')[0] ?? '/';
+    const isApiRoute = cleanSubPathOnly === '/api' || cleanSubPathOnly.startsWith('/api/');
+    // /api/* 直接发给 Vite server.proxy['/api']，兼容历史工作区未重写前缀的 vite.config.ts；
+    // 其余页面/模块/静态资源保留 inst.basePath 前缀，与 Vite base 原生匹配。
+    const upstreamPath =
+      isApiRoute || inst.basePath === '/'
+        ? cleanSub
+        : `${inst.basePath.replace(/\/+$/, '')}${cleanSub}`;
+    const targetUrl = `http://127.0.0.1:${inst.vitePort}${upstreamPath}`;
 
     const forwardHeaders = new Headers();
     for (const [k, v] of params.headers.entries()) {
       const lower = k.toLowerCase();
       if (lower === 'host' || lower === 'connection' || lower === 'content-length') continue;
+      if (lower === 'cookie') {
+        const sanitizedCookie = this.stripHostAuthCookies(v);
+        if (sanitizedCookie) forwardHeaders.set(k, sanitizedCookie);
+        continue;
+      }
       forwardHeaders.set(k, v);
     }
     forwardHeaders.set('host', `127.0.0.1:${inst.vitePort}`);
@@ -2009,6 +2077,25 @@ export class WorkspaceSandboxManager {
     const outHeaders = new Headers(upstream.headers);
     outHeaders.delete('content-encoding');
     outHeaders.delete('content-length');
+    outHeaders.delete('x-frame-options');
+
+    // 兜底：若目标工作区使用历史 vite.config.ts 未自动注入 base-path shim，则在反代返回 HTML 时补注一次
+    const contentType = (outHeaders.get('content-type') ?? '').toLowerCase();
+    if (inst.basePath !== '/' && contentType.includes('text/html') && params.method === 'GET') {
+      const html = await upstream.text();
+      if (!html.includes('data-snapbuild-base-shim')) {
+        const shim = buildPreviewBasePathShimScript(inst.basePath);
+        if (shim) {
+          const tag = `<script data-snapbuild-base-shim="1">${shim}</script>`;
+          const patched = /<head[^>]*>/i.test(html)
+            ? html.replace(/<head[^>]*>/i, (m) => `${m}\n${tag}`)
+            : `${tag}\n${html}`;
+          return new Response(patched, { status: upstream.status, headers: outHeaders });
+        }
+      }
+      return new Response(html, { status: upstream.status, headers: outHeaders });
+    }
+
     return new Response(upstream.body, {
       status: upstream.status,
       headers: outHeaders,
@@ -2033,13 +2120,23 @@ export class WorkspaceSandboxManager {
       return true;
     }
 
+    const subPathOnly = subPath.split('?')[0] ?? '/';
+    const isApiWs = subPathOnly === '/api' || subPathOnly.startsWith('/api/');
+    const upstreamWsPath = isApiWs || inst.basePath === '/' ? subPath : rawUrl;
+
     const upstream = net.connect(inst.vitePort, '127.0.0.1', () => {
-      const lines = [`${req.method || 'GET'} ${subPath} HTTP/1.1`];
+      const lines = [`${req.method || 'GET'} ${upstreamWsPath} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const k = req.rawHeaders[i];
         const v = req.rawHeaders[i + 1];
-        if (k.toLowerCase() === 'host') {
+        const lower = k.toLowerCase();
+        if (lower === 'host') {
           lines.push(`Host: 127.0.0.1:${inst.vitePort}`);
+        } else if (lower === 'origin') {
+          lines.push(`Origin: http://127.0.0.1:${inst.vitePort}`);
+        } else if (lower === 'cookie') {
+          const sanitizedCookie = this.stripHostAuthCookies(v);
+          if (sanitizedCookie) lines.push(`${k}: ${sanitizedCookie}`);
         } else {
           lines.push(`${k}: ${v}`);
         }

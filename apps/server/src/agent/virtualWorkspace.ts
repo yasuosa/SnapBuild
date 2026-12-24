@@ -192,6 +192,44 @@ export class VirtualWorkspace {
     this.diskMirror = mirror;
   }
 
+  /**
+   * 将真实磁盘工作区中已存在的基准/脚手架文件同步为初始基线：
+   * - 让 list_files / read_file / search_files / patch_file 与磁盘视图保持 100% 一致；
+   * - 不覆盖已存在于内存中的修改，也不触发 hasChanges() 误判为空会话有代码变更。
+   */
+  seedBaselineFile(rawPath: string, content: string): boolean {
+    try {
+      const cleanPath = sanitizeFilePath(rawPath);
+      if (this.files.has(cleanPath)) return false;
+      const text = typeof content === 'string' ? content : '';
+      if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) return false;
+      if (this.files.size + 1 > MAX_FILES_PER_VERSION) return false;
+      if (!this.initialFiles.has(cleanPath)) {
+        this.initialFiles.set(cleanPath, text);
+      }
+      this.files.set(cleanPath, text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  seedBaselineFiles(
+    files: Map<string, string> | Array<{ path: string; content: string }>,
+  ): number {
+    const entries =
+      files instanceof Map
+        ? Array.from(files.entries())
+        : files.map((f) => [f.path, f.content] as const);
+    let added = 0;
+    for (const [filePath, content] of entries) {
+      if (this.seedBaselineFile(filePath, content)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
   private mirrorWrite(cleanPath: string, content: string): void {
     if (!this.diskMirror?.onWriteFile) return;
     try {
