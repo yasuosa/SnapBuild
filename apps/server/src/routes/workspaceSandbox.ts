@@ -110,12 +110,17 @@ export function createPreviewProxyRoutes(): Hono {
     const token = c.req.param('token') ?? '';
     const urlObj = new URL(c.req.url);
     const prefix = `/preview/${sessionId}/${token}`;
+    const method = c.req.method.toUpperCase();
+    // 缺少尾部斜杠时统一 302 补齐，确保相对路径资源与路由始终解析在预览前缀之内
+    if (urlObj.pathname === prefix && (method === 'GET' || method === 'HEAD')) {
+      return c.redirect(`${prefix}/${urlObj.search}`, 302);
+    }
     const subPath = `${urlObj.pathname.startsWith(prefix) ? urlObj.pathname.slice(prefix.length) || '/' : '/'}${urlObj.search}`;
     return workspaceSandboxManager.proxyHttpRequest({
       sessionId,
       proxyToken: token,
       subPath,
-      method: c.req.method.toUpperCase(),
+      method,
       headers: c.req.raw.headers,
       body: c.req.raw.body,
       signal: c.req.raw.signal,

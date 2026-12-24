@@ -2,6 +2,15 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.1
+
+- **修复真实工作区 `list_files` / `read_file` 与 `run_command` 磁盘文件视图不同步**：
+  - `VirtualWorkspace` 新增 `seedBaselineFiles` / `seedBaselineFile`，`generationService.ts` 在新建会话落盘初始化 Vite 脚手架后立刻将磁盘基准文件同步为内存基线（不误触发 `hasChanges()`，且空会话首轮仍要求实际改写可执行前端文件才创建版本）。
+  - `tools.ts` 为 `list_files`、`read_file`、`search_files`、`patch_file`、`multi_patch_file`、`replace_lines` 增加磁盘缺失文件按需同步，并将 `run_command` 升级为新增、改写与删除全量双向同步；`extractBareImportSpecifiers` 自动跳过 `vite.config.*` 等构建配置与 `.d.ts`，确保离线快照模式零污染。
+- **修复公网 HTTPS 访问时「Vite 实时」预览 iframe 指向 `http://127.0.0.1:<port>/` 导致拒绝连接**：
+  - 未配置独立泛域名（`SNAPBUILD_PREVIEW_DOMAIN`）时，`WorkspaceSandboxManager` 统一以 `/preview/<sessionId>/<token>/` 作为 Vite `base` 与浏览器可见 `previewUrl`（彻底杜绝向外网暴露 `127.0.0.1`），服务端 `inspect_preview` 与 `run_command` 使用独立 `internalPreviewUrl` 直连回环端口。
+  - 在生成的 `vite.config.ts`（仅 `serve` 开发态生效，导出构建零入侵）与 `/preview/:sessionId/:token/*` 反向代理层补齐运行时 `base-path` 桥接脚本、`/api` 双前缀代理、缺尾斜杠 302 补齐、WebSocket HMR `Host`/`Origin` 重写以及宿主鉴权 Cookie（`sb_user_session`/`sb_admin_session`/`sb_anon_id`）剥离隔离；前端 `SandboxPreviewStage.tsx` 增加非本地主机禁止加载回环 URL 的防御兜底，同时在 `apps/web/vite.config.ts` 增加 `/preview` 本地开发代理。
+
 ## v0.27.0
 
 - **持久化有状态浏览器调试会话与主编码模型直接多模态看图**：

@@ -1542,6 +1542,9 @@ export async function executeGenerationStream(
           title: session.title,
           pruneRemovedSources: stackChanged,
         });
+        // 将磁盘工作区预生成的标准脚手架文件同步回 VirtualWorkspace 基线，确保 list_files / read_file / patch_file 与 run_command 视图 100% 一致
+        const initialDiskFiles = workspaceSandboxManager.readWorkspaceTextFiles(session.id);
+        workspace.seedBaselineFiles(initialDiskFiles);
         workspace.setDiskMirror({
           onWriteFile: (relPath, content) =>
             workspaceSandboxManager.writeWorkspaceFileDirect(session.id, relPath, content),
@@ -2029,9 +2032,10 @@ export async function executeGenerationStream(
           }
         : attachmentsPayload;
 
+    const initialPromptFiles = workspace.getAllFiles();
     const baseAgentMessages: LLMAgentMessage[] = buildAgentInitialMessages({
       userPrompt: request.prompt,
-      baseFiles: workspaceSeedFiles,
+      baseFiles: initialPromptFiles,
       history: historyForLlm,
       stackChanged,
       contextSummary: contextSummaryText || undefined,
@@ -3009,9 +3013,10 @@ export async function executeGenerationStream(
                   title: session.title,
                   signal: abortController.signal,
                 });
-                if (liveSb.status === 'running' && liveSb.previewUrl) {
+                const targetCriticUrl = liveSb.internalPreviewUrl || liveSb.previewUrl;
+                if (liveSb.status === 'running' && targetCriticUrl) {
                   const live = await inspectLivePreviewUrl({
-                    baseUrl: liveSb.previewUrl,
+                    baseUrl: targetCriticUrl,
                     runId,
                     mode: 'audit',
                     includeTablet: true,
@@ -4944,12 +4949,17 @@ export async function executeGenerationStream(
       return 'completed';
     };
 
-    const hasExecutableFrontendFile = workspace.getAllFiles().some((f) => {
-      const lower = f.path.toLowerCase();
+    const isExecutableFrontendPath = (filePath: string): boolean => {
+      const lower = filePath.toLowerCase();
       if (lower.startsWith('backend/')) return false;
       if (frontendStack === 'html') return lower.endsWith('.html');
       return /\.(?:tsx|ts|jsx|js|mjs|vue)$/i.test(lower);
-    });
+    };
+    const finalChangeSummary = workspace.getChangedSummary();
+    const hasExecutableFrontendFile =
+      baseVersion === null
+        ? [...finalChangeSummary.created, ...finalChangeSummary.modified].some(isExecutableFrontendPath)
+        : workspace.getAllFiles().some((f) => isExecutableFrontendPath(f.path));
 
     // 严禁在仅预置了 src/index.css 却没有任何可执行入口源码时落盘残缺版本（根除 v1 CSS-only 引发 React #130 崩溃）
     if (!workspace.hasChanges() || !hasExecutableFrontendFile) {

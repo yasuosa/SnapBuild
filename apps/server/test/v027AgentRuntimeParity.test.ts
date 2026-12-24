@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { extractBareImportSpecifiers } from '@snapbuild/shared';
+import { executeAgentTool } from '../src/agent/tools.js';
 import { VirtualWorkspace } from '../src/agent/virtualWorkspace.js';
 import type { LLMAgentMessage } from '../src/llm/plugin.js';
+import { createPreviewProxyRoutes } from '../src/routes/workspaceSandbox.js';
 import { ProgressTracker } from '../src/services/generation/progressTracker.js';
 import {
   extractAndStripInlineSuggestions,
@@ -83,6 +86,105 @@ test('pruneOldToolImagesInPlace 仅保留最近 2 轮工具截图，且 inline s
   ]);
   const comment = serializeSuggestionsComment(extracted.suggestions);
   assert.ok(comment.startsWith('<!-- snap_suggestions:'));
+});
+
+test('新会话磁盘脚手架与 list_files / read_file / patch_file / run_command 视图 100% 同步且不误判变更', async () => {
+  const sessionId = `test-v0271-sync-${Date.now()}`;
+  const workDir = workspaceSandboxManager.getSessionWorkDir(sessionId);
+  try {
+    // 复现线上问题 1：新建空会话先在磁盘生成 Vite 脚手架，VirtualWorkspace 初始为空
+    workspaceSandboxManager.syncWorkspaceFromFiles({
+      sessionId,
+      files: [],
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      title: 'Sync Probe',
+    });
+
+    const workspace = new VirtualWorkspace([], {
+      onWriteFile: (relPath, content) =>
+        workspaceSandboxManager.writeWorkspaceFileDirect(sessionId, relPath, content),
+      onDeleteFile: (relPath) => workspaceSandboxManager.deleteWorkspaceFileDirect(sessionId, relPath),
+    });
+
+    const toolCtx = {
+      db: {} as never,
+      workspace,
+      frontendStack: 'react-ts' as const,
+      backendStack: 'none' as const,
+      sessionId,
+      ownerId: 'test-owner',
+    };
+
+    // 1. list_files 必须立刻看到磁盘脚手架文件（不再返回 0 个文件）
+    const listRes = await executeAgentTool(
+      { id: 'c-list', name: 'list_files', arguments: {} },
+      toolCtx,
+    );
+    assert.equal(listRes.ok, true);
+    for (const expected of ['index.html', 'vite.config.ts', 'src/main.tsx', 'src/index.css', 'package.json']) {
+      assert.ok(listRes.llmOutput.includes(expected), `list_files 应包含 ${expected}`);
+    }
+
+    // 2. 逐个 read_file 读取 5 个脚手架文件必须全部成功（不再报“文件不存在”）
+    for (const filePath of ['index.html', 'vite.config.ts', 'src/main.tsx', 'src/index.css', 'package.json']) {
+      const readRes = await executeAgentTool(
+        { id: `c-read-${filePath}`, name: 'read_file', arguments: { path: filePath } },
+        toolCtx,
+      );
+      assert.equal(readRes.ok, true, `read_file(${filePath}) 不应失败: ${readRes.llmOutput}`);
+      assert.ok(readRes.llmOutput.includes(`File: ${filePath}`));
+    }
+
+    // 仅同步/读取磁盘脚手架绝不能误判为“已有代码变更”
+    assert.equal(workspace.hasChanges(), false, '读取脚手架不应误触发 hasChanges()');
+
+    // 验证 vite.config.ts 不会污染离线沙箱的裸 npm 依赖预扫描
+    const bareSpecs = extractBareImportSpecifiers(workspace.getFileMap());
+    assert.equal(bareSpecs.includes('vite'), false);
+    assert.equal(bareSpecs.includes('@vitejs/plugin-react'), false);
+    assert.equal(bareSpecs.includes('@tailwindcss/vite'), false);
+
+    // 3. 通过 run_command 在磁盘新增与删除文件，read_file / list_files 必须实时同步
+    const addCmd = await executeAgentTool(
+      {
+        id: 'c-add',
+        name: 'run_command',
+        arguments: {
+          command: 'node -e "require(\'fs\').writeFileSync(\'src/fromShell.ts\', \'export const ANSWER = 42;\\n\')"',
+        },
+      },
+      toolCtx,
+    );
+    assert.equal(addCmd.ok, true, `run_command add failed: ${addCmd.llmOutput}`);
+    assert.equal(workspace.hasChanges(), true);
+
+    const readShellFile = await executeAgentTool(
+      { id: 'c-read-shell', name: 'read_file', arguments: { path: 'src/fromShell.ts' } },
+      toolCtx,
+    );
+    assert.equal(readShellFile.ok, true);
+    assert.ok(readShellFile.llmOutput.includes('ANSWER = 42'));
+
+    const delCmd = await executeAgentTool(
+      {
+        id: 'c-del',
+        name: 'run_command',
+        arguments: {
+          command: 'node -e "require(\'fs\').unlinkSync(\'src/fromShell.ts\')"',
+        },
+      },
+      toolCtx,
+    );
+    assert.equal(delCmd.ok, true);
+    assert.equal(workspace.hasFile('src/fromShell.ts'), false);
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup lock
+    }
+  }
 });
 
 test(
@@ -178,7 +280,7 @@ export default function App() {
       ws.deleteFile('src/probeNote.ts');
       assert.equal(fs.existsSync(path.join(workDir, 'src/probeNote.ts')), false);
 
-      // 3. 启动真实 Vite Dev Server 并检查 .snapbuild/dev.log 落盘与快照隔离
+      // 3. 启动真实 Vite Dev Server 并检查 .snapbuild/dev.log 落盘、同源 /preview/ 反代与快照隔离
       const liveSb = await workspaceSandboxManager.ensureLivePreview({
         sessionId,
         ownerId: 'test-user',
@@ -188,7 +290,21 @@ export default function App() {
         title: 'v0.27 Parity Probe',
       });
       assert.equal(liveSb.status, 'running');
-      assert.ok(liveSb.previewUrl);
+      assert.ok(liveSb.previewUrl && liveSb.proxyPreviewUrl && liveSb.internalPreviewUrl);
+      assert.equal(liveSb.previewUrl, liveSb.proxyPreviewUrl);
+      assert.ok(liveSb.previewUrl.startsWith(`/preview/${sessionId}/`));
+      assert.ok(!liveSb.previewUrl.includes('127.0.0.1'));
+
+      // 校验 /preview/:sessionId/:token 缺尾斜杠时 302 跳转补齐，带斜杠时 200 返回含 shim 的 HTML
+      const proxyRoutes = createPreviewProxyRoutes();
+      const noSlashPath = liveSb.previewUrl.replace(/\/+$/, '');
+      const redirRes = await proxyRoutes.request(`https://snapbuild.rpy99.top${noSlashPath}`);
+      assert.equal(redirRes.status, 302);
+      assert.equal(redirRes.headers.get('location'), `${noSlashPath}/`);
+
+      const okRes = await proxyRoutes.request(`https://snapbuild.rpy99.top${liveSb.previewUrl}`);
+      assert.equal(okRes.status, 200);
+      assert.match(await okRes.text(), /data-snapbuild-base-shim/);
 
       const devLogTail = workspaceSandboxManager.readDevLogTail(sessionId, 30);
       assert.ok(devLogTail.length > 0, '.snapbuild/dev.log 应记录真实 Vite 启动日志');
@@ -196,12 +312,13 @@ export default function App() {
       assert.equal(snapshotFiles.has('.snapbuild/dev.log'), false, '.snapbuild 不得泄漏到版本快照');
 
       const runningInfo = workspaceSandboxManager.getRunningPreviewInfo(sessionId);
-      assert.equal(runningInfo?.previewUrl, liveSb.previewUrl);
+      assert.equal(runningInfo?.previewUrl, liveSb.internalPreviewUrl);
+      assert.equal(runningInfo?.publicPreviewUrl, liveSb.previewUrl);
       assert.equal(runningInfo?.devLogPath, '.snapbuild/dev.log');
 
       // 4. 持久化有状态浏览器：第 1 次 audit 冷启 + 截图 + canvases 明细
       const auditRes = await inspectLivePreviewUrl({
-        baseUrl: liveSb.previewUrl!,
+        baseUrl: liveSb.internalPreviewUrl!,
         runId,
         mode: 'audit',
         includeTablet: false,
@@ -220,7 +337,7 @@ export default function App() {
 
         // 5. 第 2 次 step 模式复用同一 Chrome 会话，连续执行 click + drag + eval + screenshot
         const stepRes = await inspectLivePreviewUrl({
-          baseUrl: liveSb.previewUrl!,
+          baseUrl: liveSb.internalPreviewUrl!,
           runId,
           mode: 'step',
           actions: [

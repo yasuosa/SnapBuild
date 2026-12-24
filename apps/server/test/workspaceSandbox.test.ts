@@ -151,7 +151,8 @@ export default function App() {
     const pubFiles = manager.collectWorkspacePublicFiles(sessionId);
     assert.ok(pubFiles.some((f) => f.path === 'public/assets/hello.txt'));
 
-    // 4. Real Vite Dev Server serves `/` and `/assets/hello.txt` cleanly
+    // 4. Real Vite Dev Server returns public-safe same-origin /preview/<sid>/<tok>/ URL (never bare 127.0.0.1!)
+    //    and serves HTML + public/assets/hello.txt through both internal loopback & /preview proxy!
     const live = await manager.ensureLivePreview({
       sessionId,
       ownerId: 'test-owner',
@@ -161,21 +162,52 @@ export default function App() {
       entryFile: 'src/App.tsx',
     });
     assert.equal(live.status, 'running', `sandbox failed: ${live.errorMessage}`);
-    assert.ok(live.previewUrl && live.vitePort);
+    assert.ok(live.previewUrl && live.proxyPreviewUrl && live.internalPreviewUrl && live.vitePort);
+    assert.equal(live.previewUrl, live.proxyPreviewUrl);
+    assert.match(live.previewUrl, new RegExp(`^/preview/${sessionId}/[0-9a-f]+/$`));
+    assert.ok(!live.previewUrl.includes('127.0.0.1'), 'previewUrl must never expose server loopback 127.0.0.1');
 
-    const htmlResp = await fetch(live.previewUrl);
+    const tokenMatch = /\/preview\/[^/]+\/([0-9a-f]+)\//.exec(live.previewUrl);
+    assert.ok(tokenMatch?.[1]);
+    const proxyToken = tokenMatch![1];
+
+    // Direct internal loopback URL (used by headless Chrome & run_command)
+    const htmlResp = await fetch(live.internalPreviewUrl);
     assert.equal(htmlResp.status, 200);
-    assert.match(await htmlResp.text(), /<div id="root"><\/div>/);
+    const htmlBody = await htmlResp.text();
+    assert.match(htmlBody, /<div id="root"><\/div>/);
+    assert.match(htmlBody, /data-snapbuild-base-shim/);
 
-    const assetResp = await fetch(`${live.previewUrl}assets/hello.txt`);
+    const assetResp = await fetch(`${live.internalPreviewUrl}assets/hello.txt`);
     assert.equal(assetResp.status, 200);
     assert.equal((await assetResp.text()).trim(), 'snapbuild-public-asset-ok');
+
+    // Public HTTPS reverse proxy path (/preview/<sid>/<tok>/ & /preview/<sid>/<tok>/assets/hello.txt)
+    const proxiedHtml = await manager.proxyHttpRequest({
+      sessionId,
+      proxyToken,
+      subPath: '/',
+      method: 'GET',
+      headers: new Headers({ host: 'snapbuild.rpy99.top' }),
+    });
+    assert.equal(proxiedHtml.status, 200);
+    assert.match(await proxiedHtml.text(), /<div id="root"><\/div>/);
+
+    const proxiedAsset = await manager.proxyHttpRequest({
+      sessionId,
+      proxyToken,
+      subPath: '/assets/hello.txt',
+      method: 'GET',
+      headers: new Headers({ host: 'snapbuild.rpy99.top' }),
+    });
+    assert.equal(proxiedAsset.status, 200);
+    assert.equal((await proxiedAsset.text()).trim(), 'snapbuild-public-asset-ok');
 
     // 5. Real Headless Chrome Live Browser Inspector tests @e1/@e2 interactive refs + fill + click!
     const chromePath = findHeadlessChromePath();
     if (chromePath) {
       const inspected = await inspectLivePreviewUrl({
-        baseUrl: live.previewUrl,
+        baseUrl: live.internalPreviewUrl,
         includeTablet: true,
         includeMobile: true,
         actions: [
@@ -252,7 +284,11 @@ const port = Number(process.env.PORT || 4000);
 const server = http.createServer((req, res) => {
   if (req.url === '/api/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, auth: req.headers['authorization'] || null }));
+    res.end(JSON.stringify({
+      ok: true,
+      auth: req.headers['authorization'] || null,
+      cookie: req.headers['cookie'] || null,
+    }));
     return;
   }
   res.writeHead(404);
@@ -272,15 +308,40 @@ server.listen(port, '127.0.0.1');
     });
     assert.equal(liveFs.status, 'running', `fullstack sandbox failed: ${liveFs.errorMessage}`);
     assert.equal(liveFs.backendRunning, true);
-    assert.ok(liveFs.previewUrl);
+    assert.ok(liveFs.previewUrl && liveFs.internalPreviewUrl);
+    assert.ok(!liveFs.previewUrl.includes('127.0.0.1'));
 
-    const apiResp = await fetch(`${liveFs.previewUrl}api/ping`, {
+    const apiResp = await fetch(`${liveFs.internalPreviewUrl}api/ping`, {
       headers: { Authorization: 'Bearer real-jwt-token' },
     });
     assert.equal(apiResp.status, 200);
     const body = (await apiResp.json()) as { ok: boolean; auth: string | null };
     assert.equal(body.ok, true);
     assert.equal(body.auth, 'Bearer real-jwt-token');
+
+    // Verify public /preview/<sid>/<tok>/api/ping proxy forwards Authorization & business cookie while stripping host auth cookies
+    const fsTok = /\/preview\/[^/]+\/([0-9a-f]+)\//.exec(liveFs.previewUrl)?.[1] ?? '';
+    assert.ok(fsTok);
+    const proxiedApi = await manager.proxyHttpRequest({
+      sessionId: fullstackSessionId,
+      proxyToken: fsTok,
+      subPath: '/api/ping',
+      method: 'GET',
+      headers: new Headers({
+        host: 'snapbuild.rpy99.top',
+        authorization: 'Bearer public-https-token',
+        cookie: 'sb_user_session=HOST_SECRET; sb_admin_session=ADMIN_SECRET; app_pref=dark',
+      }),
+    });
+    assert.equal(proxiedApi.status, 200);
+    const proxiedBody = (await proxiedApi.json()) as {
+      ok: boolean;
+      auth: string | null;
+      cookie: string | null;
+    };
+    assert.equal(proxiedBody.ok, true);
+    assert.equal(proxiedBody.auth, 'Bearer public-https-token');
+    assert.equal(proxiedBody.cookie, 'app_pref=dark', 'Host auth cookies must be stripped from preview proxy');
   } finally {
     await manager.stopAll();
     fs.rmSync(manager.getSessionWorkDir(vueSessionId), { recursive: true, force: true });
