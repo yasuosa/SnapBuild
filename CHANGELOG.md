@@ -2,6 +2,14 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.3
+
+- **修复 Linux 生产环境 Docker 沙箱「Vite 实时」预览报错 `EACCES` 与 `500 INTERNAL_ERROR`**：
+  - **补齐非 root 运行身份与可写缓存目录**：`DockerSandboxProvider`（`execInWorkspace` 与 `startDevProcesses`）在 POSIX 宿主机下自动附加 `--user <uid>:<gid>`、`-e HOME=/tmp`、`-e npm_config_cache=/tmp/.npm`、`-e XDG_CACHE_HOME=/tmp/.cache` 及配置的 `npm_config_registry`，在保留 `--cap-drop=ALL` 最小权限隔离的同时彻底消除容器内写 `/workspace/node_modules/.vite-temp` 报 `EACCES` 与写 `/root/.npm` 失败的问题，并优先直启工作区本地 `vite.js` 降低启动开销。
+  - **替换纯 TCP 检测为真实 HTTP 响应头就绪探测（`waitForHttpReady`）**：Docker 与本机 Vite 启动改为轮询 HTTP 请求直到收到有效响应头，彻底消除宿主机 `docker-proxy` 提前 accept TCP 导致的假就绪误判；每次轮询校验进程/容器存活状态，提前崩溃时立即 fail-fast 并携带 stderr 报错摘要。
+  - **为 `/preview/:sessionId/:token/*` 反代补齐上游容错**：`proxyHttpRequest` 完整捕获上游连接断开、拒绝连接、超时及流中断异常，并先检容器存活态，统一返回可读的 `502`/`503`（HTML 导航返回友好错误页与重载按钮，子资源返回纯文本），杜绝未捕获 `fetch failed` 落入全局错误处理返回 `500 INTERNAL_ERROR`。
+  - **默认 Docker 沙箱镜像切换为 `node:22-slim`（Debian glibc）**：消除 `node:22-alpine`（musl）与主流 Linux 宿主机已安装 `node_modules`（`@rollup/rollup-linux-x64-gnu` 等）的 ABI 不兼容，并同步更新 `.env.example` 与 `deploy/nginx.conf.example`（补充 `/preview/` WebSocket Upgrade 配置）。
+
 ## v0.27.2
 
 - **Agent 轨迹支持图片素材缩略图直展与大图灯箱预览**：
