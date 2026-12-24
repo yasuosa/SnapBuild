@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,8 +11,169 @@ import {
   validateSandboxCommand,
 } from '../src/services/sandbox/commandGuard.js';
 import { inspectLivePreviewUrl } from '../src/services/sandbox/liveBrowserInspector.js';
-import { WorkspaceSandboxManager } from '../src/services/sandbox/workspaceSandboxManager.js';
+import {
+  buildDockerUserAndEnvArgs,
+  DEFAULT_SANDBOX_DOCKER_IMAGE,
+  waitForHttpReady,
+  WorkspaceSandboxManager,
+} from '../src/services/sandbox/workspaceSandboxManager.js';
 import { findHeadlessChromePath } from '../src/services/renderCriticService.js';
+
+test('Docker sandbox defaults to glibc node:22-slim, injects POSIX --user + HOME=/tmp, and waitForHttpReady rejects docker-proxy TCP-only stubs', async () => {
+  assert.equal(DEFAULT_SANDBOX_DOCKER_IMAGE, 'node:22-slim');
+
+  const posixArgs = buildDockerUserAndEnvArgs({
+    uid: 999,
+    gid: 987,
+    npmRegistry: 'https://registry.npmmirror.com',
+  });
+  assert.deepEqual(posixArgs, [
+    '--user',
+    '999:987',
+    '-e',
+    'HOME=/tmp',
+    '-e',
+    'npm_config_cache=/tmp/.npm',
+    '-e',
+    'XDG_CACHE_HOME=/tmp/.cache',
+    '-e',
+    'npm_config_registry=https://registry.npmmirror.com',
+  ]);
+
+  const winArgs = buildDockerUserAndEnvArgs({ uid: null, gid: null });
+  assert.equal(winArgs.includes('--user'), false);
+  assert.ok(winArgs.includes('HOME=/tmp'));
+  assert.ok(winArgs.includes('npm_config_cache=/tmp/.npm'));
+
+  // 1. Simulate docker-proxy accepting TCP and closing socket immediately (no HTTP server inside container yet)
+  const fakeProxy = net.createServer((sock) => {
+    sock.destroy();
+  });
+  await new Promise<void>((resolve) => fakeProxy.listen(0, '127.0.0.1', resolve));
+  const fakePort = (fakeProxy.address() as net.AddressInfo).port;
+  try {
+    let containerAlive = true;
+    setTimeout(() => {
+      containerAlive = false;
+    }, 280);
+    const t0 = Date.now();
+    const res = await waitForHttpReady({
+      port: fakePort,
+      basePath: '/preview/s1/tok/',
+      timeoutMs: 5000,
+      intervalMs: 100,
+      isAlive: () => containerAlive,
+      getFailureDetail: () => 'exit=1: Error: EACCES: permission denied',
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, false, 'TCP-only docker-proxy reset must NOT be treated as ready');
+    assert.equal(res.exitedEarly, true, 'must fail fast once container exits');
+    assert.ok(elapsed < 2500, `expected fast fail-fast (<2500ms), got ${elapsed}ms`);
+    assert.match(res.reason ?? '', /EACCES/);
+  } finally {
+    await new Promise<void>((resolve) => fakeProxy.close(() => resolve()));
+  }
+
+  // 2. Real HTTP server speaking HTTP/1.1 succeeds immediately
+  const realHttp = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body>ok</body></html>');
+  });
+  await new Promise<void>((resolve) => realHttp.listen(0, '127.0.0.1', resolve));
+  const httpPort = (realHttp.address() as net.AddressInfo).port;
+  try {
+    const okRes = await waitForHttpReady({
+      port: httpPort,
+      basePath: '/preview/s1/tok/',
+      timeoutMs: 3000,
+      isAlive: () => true,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.statusCode, 200);
+  } finally {
+    await new Promise<void>((resolve) => realHttp.close(() => resolve()));
+  }
+
+  // 3. proxyHttpRequest returns clean 502/503 instead of throwing uncaught 500 INTERNAL_ERROR when upstream is unreachable
+  const manager = new WorkspaceSandboxManager();
+  const deadSrv = net.createServer();
+  await new Promise<void>((resolve) => deadSrv.listen(0, '127.0.0.1', resolve));
+  const closedPort = (deadSrv.address() as net.AddressInfo).port;
+  await new Promise<void>((resolve) => deadSrv.close(() => resolve()));
+
+  const sid = `test-dead-upstream-${Date.now()}`;
+  const tok = '0123456789abcdef0123456789abcdef';
+  const workDir = manager.getSessionWorkDir(sid);
+  try {
+    // Inject a running instance pointing to a closed loopback port to test proxy resilience
+    (
+      manager as unknown as { instances: Map<string, Record<string, unknown>> }
+    ).instances.set(sid, {
+      sessionId: sid,
+      ownerId: 'owner',
+      versionId: null,
+      proxyToken: tok,
+      basePath: `/preview/${sid}/${tok}/`,
+      workDir,
+      frontendDir: workDir,
+      backendDir: null,
+      frontendPrefix: '',
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      providerKind: 'docker',
+      status: 'running',
+      vitePort: closedPort,
+      backendPort: null,
+      startedAt: Date.now(),
+      lastAccessAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      errorMessage: null,
+      logs: [],
+      stopHandles: null,
+      isBackendAlive: () => false,
+      isViteAlive: () => true,
+    });
+
+    const htmlErrResp = await manager.proxyHttpRequest({
+      sessionId: sid,
+      proxyToken: tok,
+      subPath: '/',
+      method: 'GET',
+      headers: new Headers({ accept: 'text/html,application/xhtml+xml' }),
+    });
+    assert.equal(htmlErrResp.status, 502);
+    assert.match(htmlErrResp.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await htmlErrResp.text(), /HTTP 502/);
+
+    const jsErrResp = await manager.proxyHttpRequest({
+      sessionId: sid,
+      proxyToken: tok,
+      subPath: '/src/main.tsx',
+      method: 'GET',
+      headers: new Headers({ accept: '*/*' }),
+    });
+    assert.equal(jsErrResp.status, 502);
+    assert.match(jsErrResp.headers.get('content-type') ?? '', /text\/plain/);
+
+    // When container/process already exited, proxy returns 503 and transitions instance status to error
+    const instRef = (
+      manager as unknown as { instances: Map<string, Record<string, unknown>> }
+    ).instances.get(sid)!;
+    instRef.isViteAlive = () => false;
+    const deadResp = await manager.proxyHttpRequest({
+      sessionId: sid,
+      proxyToken: tok,
+      subPath: '/',
+      method: 'GET',
+      headers: new Headers({ accept: 'text/html' }),
+    });
+    assert.equal(deadResp.status, 503);
+    assert.equal(instRef.status, 'error');
+  } finally {
+    await manager.stopAll();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
 
 test('commandGuard blocks host escape commands and strips server secrets from sandbox env', () => {
   assert.equal(validateSandboxCommand('npm install three').ok, true);

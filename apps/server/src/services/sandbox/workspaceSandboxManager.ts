@@ -53,6 +53,7 @@ const BACKEND_STARTUP_TIMEOUT_MS = 20_000;
 const NPM_INSTALL_TIMEOUT_MS = 90_000;
 const DEFAULT_PRIMARY_REGISTRY = 'https://registry.npmmirror.com';
 const FALLBACK_PUBLIC_REGISTRY = 'https://registry.npmjs.org';
+export const DEFAULT_SANDBOX_DOCKER_IMAGE = 'node:22-slim';
 const DEPS_HASH_FILENAME = '.snapbuild-deps-hash';
 const SKIP_SYNC_DIRS = new Set([
   'node_modules',
@@ -181,6 +182,164 @@ async function waitForPortOpen(port: number, timeoutMs: number): Promise<boolean
     await new Promise((r) => setTimeout(r, 200));
   }
   return false;
+}
+
+export interface HttpReadyProbeResult {
+  ok: boolean;
+  exitedEarly: boolean;
+  statusCode?: number;
+  reason?: string;
+}
+
+/**
+ * 轮询探测 HTTP 响应头就绪（替代纯 TCP 连通检测）：
+ * - 在 Docker `-p` 场景下，宿主机 `docker-proxy` 会立刻 accept TCP 连接并断开空 socket，
+ *   只有真正收到任意 HTTP 响应头（100~599）才代表容器内 Vite 已启动就绪；
+ * - 每次轮询前检查 `isAlive()`，容器或进程提前崩溃退出时立即 fail-fast 并携带错误摘要。
+ */
+export async function waitForHttpReady(params: {
+  port: number;
+  basePath?: string;
+  timeoutMs: number;
+  isAlive?: () => boolean;
+  getFailureDetail?: () => string;
+  probeTimeoutMs?: number;
+  intervalMs?: number;
+}): Promise<HttpReadyProbeResult> {
+  const probePath = params.basePath
+    ? params.basePath.startsWith('/')
+      ? params.basePath
+      : `/${params.basePath}`
+    : '/';
+  const probeTimeoutMs = Math.max(300, params.probeTimeoutMs ?? 1500);
+  const intervalMs = Math.max(80, params.intervalMs ?? 250);
+  const deadline = Date.now() + params.timeoutMs;
+  let lastError = '';
+
+  while (Date.now() < deadline) {
+    if (params.isAlive && !params.isAlive()) {
+      return {
+        ok: false,
+        exitedEarly: true,
+        reason: params.getFailureDetail?.().trim() || lastError || '服务进程在就绪前已退出',
+      };
+    }
+
+    const probe = await new Promise<{ ok: boolean; statusCode?: number; error?: string }>((resolve) => {
+      let settled = false;
+      const done = (res: { ok: boolean; statusCode?: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: params.port,
+          path: probePath,
+          method: 'GET',
+          headers: {
+            Host: `127.0.0.1:${params.port}`,
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          const code = res.statusCode ?? 0;
+          res.resume();
+          req.destroy();
+          if (code >= 100 && code < 600) {
+            done({ ok: true, statusCode: code });
+          } else {
+            done({ ok: false, error: `无效 HTTP 状态码 ${code}` });
+          }
+        },
+      );
+
+      req.setTimeout(probeTimeoutMs, () => {
+        req.destroy(new Error('HTTP 探测超时'));
+      });
+      req.once('error', (err) => {
+        done({ ok: false, error: err.message });
+      });
+      req.end();
+    });
+
+    if (probe.ok) {
+      return { ok: true, exitedEarly: false, statusCode: probe.statusCode };
+    }
+    if (probe.error) {
+      lastError = probe.error;
+    }
+
+    if (params.isAlive && !params.isAlive()) {
+      return {
+        ok: false,
+        exitedEarly: true,
+        reason: params.getFailureDetail?.().trim() || lastError || '服务进程在就绪前已退出',
+      };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(intervalMs, remaining)));
+  }
+
+  return {
+    ok: false,
+    exitedEarly: false,
+    reason: params.getFailureDetail?.().trim() || lastError || `在 ${Math.round(params.timeoutMs / 1000)}s 内未收到 HTTP 响应`,
+  };
+}
+
+/**
+ * 构造 Docker 容器非 root 运行身份与可写缓存环境变量参数：
+ * 在 POSIX 宿主机下以宿主机服务进程的 `uid:gid` 运行容器，配合 `--cap-drop=ALL` 保持最小权限隔离，
+ * 同时避免 `uid 0` 失去 `CAP_DAC_OVERRIDE` 后写入宿主挂载目录报 `EACCES` 及写 `/root/.npm` 失败。
+ */
+export function buildDockerUserAndEnvArgs(options?: {
+  uid?: number | null;
+  gid?: number | null;
+  npmRegistry?: string | null;
+}): string[] {
+  const uid =
+    options?.uid !== undefined
+      ? options.uid
+      : typeof process.getuid === 'function'
+        ? process.getuid()
+        : null;
+  const gid =
+    options?.gid !== undefined
+      ? options.gid
+      : typeof process.getgid === 'function'
+        ? process.getgid()
+        : null;
+
+  const args: string[] = [];
+  if (typeof uid === 'number' && typeof gid === 'number') {
+    args.push('--user', `${uid}:${gid}`);
+  }
+  args.push(
+    '-e',
+    'HOME=/tmp',
+    '-e',
+    'npm_config_cache=/tmp/.npm',
+    '-e',
+    'XDG_CACHE_HOME=/tmp/.cache',
+  );
+  const registry = options?.npmRegistry?.trim();
+  if (registry) {
+    args.push('-e', `npm_config_registry=${registry}`);
+  }
+  return args;
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function killProcessTree(proc: ChildProcess | null | undefined): void {
@@ -765,21 +924,50 @@ class LocalProcessSandboxProvider implements SandboxProvider {
         windowsHide: true,
       },
     );
+    const recentViteStderr: string[] = [];
+    let viteExitCode: number | null = null;
     viteAlive = true;
     viteProc.stdout?.on('data', (c: Buffer) => emitLines('vite', 'stdout', c.toString('utf8')));
-    viteProc.stderr?.on('data', (c: Buffer) => emitLines('vite', 'stderr', c.toString('utf8')));
+    viteProc.stderr?.on('data', (c: Buffer) => {
+      const raw = c.toString('utf8');
+      emitLines('vite', 'stderr', raw);
+      for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed) {
+          recentViteStderr.push(trimmed.slice(0, 240));
+          if (recentViteStderr.length > 10) recentViteStderr.shift();
+        }
+      }
+    });
     viteProc.once('exit', (code) => {
       viteAlive = false;
+      viteExitCode = code;
       emitLines('vite', 'system', `Vite Dev Server 已退出 (code=${code ?? 'null'})`);
     });
 
-    const viteReady = await waitForPortOpen(params.vitePort, VITE_STARTUP_TIMEOUT_MS);
-    if (!viteReady) {
+    const viteReady = await waitForHttpReady({
+      port: params.vitePort,
+      basePath: params.basePath || '/',
+      timeoutMs: VITE_STARTUP_TIMEOUT_MS,
+      isAlive: () => viteAlive,
+      getFailureDetail: () => {
+        const tail = recentViteStderr.slice(-4).join(' | ');
+        return tail
+          ? `exit=${viteExitCode ?? 'null'}: ${tail}`
+          : `exit=${viteExitCode ?? 'null'}`;
+      },
+    });
+    if (!viteReady.ok) {
       killProcessTree(viteProc);
       killProcessTree(backendProc);
       viteAlive = false;
       backendAlive = false;
-      throw new Error(`Vite Dev Server 在 ${VITE_STARTUP_TIMEOUT_MS / 1000}s 内未就绪`);
+      const detail = viteReady.reason ? `（${viteReady.reason.slice(0, 260)}）` : '';
+      throw new Error(
+        viteReady.exitedEarly
+          ? `Vite Dev Server 启动后提前退出${detail}`
+          : `Vite Dev Server 在 ${VITE_STARTUP_TIMEOUT_MS / 1000}s 内未就绪${detail}`,
+      );
     }
 
     return {
@@ -797,7 +985,8 @@ class LocalProcessSandboxProvider implements SandboxProvider {
 
 class DockerSandboxProvider implements SandboxProvider {
   readonly kind: WorkspaceSandboxProviderKind = 'docker';
-  private readonly image = process.env.SNAPBUILD_SANDBOX_DOCKER_IMAGE?.trim() || 'node:22-alpine';
+  private readonly image =
+    process.env.SNAPBUILD_SANDBOX_DOCKER_IMAGE?.trim() || DEFAULT_SANDBOX_DOCKER_IMAGE;
   private readonly containersBySession = new Map<string, string>();
 
   isAvailable(): boolean {
@@ -840,9 +1029,12 @@ class DockerSandboxProvider implements SandboxProvider {
           .replace(/\\/g, '/')
       : '';
     const containerWorkdir = relSubdir ? `/workspace/${relSubdir}` : '/workspace';
+    const userAndEnvArgs = buildDockerUserAndEnvArgs({
+      npmRegistry: getConfiguredRegistries()[0],
+    });
 
     const dockerArgs = containerName
-      ? ['exec', '-w', containerWorkdir, containerName, 'sh', '-c', checked.command]
+      ? ['exec', ...userAndEnvArgs, '-w', containerWorkdir, containerName, 'sh', '-c', checked.command]
       : [
           'run',
           '--rm',
@@ -850,6 +1042,7 @@ class DockerSandboxProvider implements SandboxProvider {
           '--cpus=1',
           '--pids-limit=128',
           '--cap-drop=ALL',
+          ...userAndEnvArgs,
           '-v',
           `${path.resolve(workDir)}:/workspace`,
           '-w',
@@ -937,9 +1130,13 @@ class DockerSandboxProvider implements SandboxProvider {
     const apiEnvArgs = hasNodeBackend
       ? ['-e', `SNAPBUILD_API_TARGET=http://127.0.0.1:${params.backendPort}`]
       : [];
+    const userAndEnvArgs = buildDockerUserAndEnvArgs({
+      npmRegistry: getConfiguredRegistries()[0],
+    });
+    const viteBootCmd = `([ -f node_modules/vite/bin/vite.js ] && exec node node_modules/vite/bin/vite.js --host 0.0.0.0 --port ${params.vitePort} --strictPort || exec npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort)`;
     const startupCmd = hasNodeBackend
-      ? `cd /workspace/backend && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && PORT=${params.backendPort} npx -y tsx src/index.ts & cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort`
-      : `cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort`;
+      ? `cd /workspace/backend && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && PORT=${params.backendPort} npx -y tsx src/index.ts & cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && ${viteBootCmd}`
+      : `cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && ${viteBootCmd}`;
 
     const proc = spawn(
       'docker',
@@ -952,6 +1149,7 @@ class DockerSandboxProvider implements SandboxProvider {
         '--cpus=1',
         '--pids-limit=128',
         '--cap-drop=ALL',
+        ...userAndEnvArgs,
         '-p',
         `127.0.0.1:${params.vitePort}:${params.vitePort}`,
         '-e',
@@ -971,10 +1169,16 @@ class DockerSandboxProvider implements SandboxProvider {
 
     this.containersBySession.set(params.sessionId, containerName);
     let alive = true;
+    let exitCode: number | null = null;
+    const recentStderr: string[] = [];
     const emit = (stream: 'stdout' | 'stderr' | 'system', raw: string) => {
       for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
         const trimmed = line.trimEnd();
         if (!trimmed) continue;
+        if (stream === 'stderr') {
+          recentStderr.push(trimmed.trim().slice(0, 260));
+          if (recentStderr.length > 12) recentStderr.shift();
+        }
         params.onLog({ ts: Date.now(), stream, source: 'vite', text: trimmed.slice(0, 600) });
       }
     };
@@ -982,12 +1186,24 @@ class DockerSandboxProvider implements SandboxProvider {
     proc.stderr?.on('data', (c: Buffer) => emit('stderr', c.toString('utf8')));
     proc.once('exit', (code) => {
       alive = false;
+      exitCode = code;
       this.containersBySession.delete(params.sessionId);
       emit('system', `Docker 容器已退出 (code=${code ?? 'null'})`);
     });
 
-    const ready = await waitForPortOpen(params.vitePort, VITE_STARTUP_TIMEOUT_MS + 15_000);
-    if (!ready) {
+    const ready = await waitForHttpReady({
+      port: params.vitePort,
+      basePath: params.basePath || '/',
+      timeoutMs: VITE_STARTUP_TIMEOUT_MS + 15_000,
+      isAlive: () => alive,
+      getFailureDetail: () => {
+        const tail = recentStderr.slice(-4).join(' | ');
+        return tail ? `exit=${exitCode ?? 'null'}: ${tail}` : `exit=${exitCode ?? 'null'}`;
+      },
+    });
+    if (!ready.ok) {
+      alive = false;
+      this.containersBySession.delete(params.sessionId);
       try {
         execFileSync('docker', ['rm', '-f', containerName], {
           stdio: 'ignore',
@@ -997,7 +1213,13 @@ class DockerSandboxProvider implements SandboxProvider {
       } catch {
         // ignore
       }
-      throw new Error(`Docker Vite 容器在超时窗口内未监听端口 ${params.vitePort}`);
+      killProcessTree(proc);
+      const detail = ready.reason ? `（${ready.reason.slice(0, 320)}）` : '';
+      throw new Error(
+        ready.exitedEarly
+          ? `Docker Vite 容器提前退出${detail}`
+          : `Docker Vite 容器在超时窗口内未响应 HTTP 请求（端口 ${params.vitePort}）${detail}`,
+      );
     }
 
     return {
@@ -2020,6 +2242,51 @@ export class WorkspaceSandboxManager {
       .join('; ');
   }
 
+  private buildProxyErrorResponse(status: number, message: string, acceptHeader: string): Response {
+    if (acceptHeader.toLowerCase().includes('text/html')) {
+      const safeMsg = escapeHtmlText(message);
+      const html = `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>实时预览暂不可用 (${status})</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: system-ui, -apple-system, "PingFang SC", sans-serif; background: #09090b; color: #e4e4e7; padding: 24px; box-sizing: border-box; }
+      .card { max-width: 520px; width: 100%; border: 1px solid #27272a; background: #18181b; border-radius: 12px; padding: 20px 22px; }
+      h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; color: #fafafa; }
+      p { margin: 0 0 16px; font-size: 13px; line-height: 1.6; color: #a1a1aa; word-break: break-word; }
+      button { appearance: none; border: 1px solid #3f3f46; background: #27272a; color: #fafafa; border-radius: 8px; padding: 7px 14px; font-size: 12.5px; cursor: pointer; }
+      button:hover { background: #3f3f46; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>实时预览服务暂不可用（HTTP ${status}）</h1>
+      <p>${safeMsg}</p>
+      <button type="button" onclick="location.reload()">重新加载</button>
+    </div>
+  </body>
+</html>`;
+      return new Response(html, {
+        status,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    return new Response(message, {
+      status,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
   /**
    * 代理 /preview/:sessionId/:token/* 的 HTTP 请求（流式透传，保留业务 Cookie / Authorization / SSE，剥离宿主鉴权 Cookie）。
    */
@@ -2032,9 +2299,19 @@ export class WorkspaceSandboxManager {
     body?: ReadableStream<Uint8Array> | null;
     signal?: AbortSignal;
   }): Promise<Response> {
+    const acceptHeader = params.headers.get('accept') ?? '';
     const inst = this.resolveVerifiedProxyInstance(params.sessionId, params.proxyToken);
     if (!inst || inst.status !== 'running' || !inst.vitePort) {
-      return new Response('Workspace sandbox is not running', { status: 503 });
+      return this.buildProxyErrorResponse(
+        503,
+        inst?.errorMessage || '实时工作区沙箱当前未运行，请点击刷新启动预览。',
+        acceptHeader,
+      );
+    }
+    if (inst.isViteAlive && !inst.isViteAlive()) {
+      inst.status = 'error';
+      inst.errorMessage = inst.errorMessage || '实时预览服务已退出，请点击刷新重启沙箱。';
+      return this.buildProxyErrorResponse(503, inst.errorMessage, acceptHeader);
     }
     inst.lastAccessAt = Date.now();
     inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
@@ -2073,7 +2350,39 @@ export class WorkspaceSandboxManager {
       fetchInit.body = params.body as unknown as RequestInit['body'];
       fetchInit.duplex = 'half';
     }
-    const upstream = await fetch(targetUrl, fetchInit);
+
+    let upstream: Response;
+    try {
+      upstream = await fetch(targetUrl, fetchInit);
+    } catch (err) {
+      if (params.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return new Response('Client closed preview request', {
+          status: 499,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+        });
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const causeCode =
+        err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+          ? String((err.cause as { code?: unknown }).code ?? '')
+          : '';
+      const alive = inst.isViteAlive ? inst.isViteAlive() : true;
+      const detail = causeCode ? `${causeCode}: ${errMsg}` : errMsg;
+      const reason = !alive
+        ? `实时预览服务已退出（${inst.errorMessage || detail}），请点击刷新重启沙箱。`
+        : `实时预览上游暂不可达（${detail}），请稍候刷新重试。`;
+      this.pushLog(inst, {
+        ts: Date.now(),
+        stream: 'stderr',
+        source: 'system',
+        text: `预览反代上游请求失败 (${targetUrl}): ${detail}`.slice(0, 500),
+      });
+      if (!alive) {
+        inst.status = 'error';
+        inst.errorMessage = reason;
+      }
+      return this.buildProxyErrorResponse(alive ? 502 : 503, reason, acceptHeader);
+    }
 
     const outHeaders = new Headers(upstream.headers);
     outHeaders.delete('content-encoding');
@@ -2083,7 +2392,17 @@ export class WorkspaceSandboxManager {
     // 兜底：若目标工作区使用历史 vite.config.ts 或未包含主题自适应滚动条底座，则在反代返回 HTML 时补注一次
     const contentType = (outHeaders.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/html') && params.method === 'GET') {
-      let html = await upstream.text();
+      let html: string;
+      try {
+        html = await upstream.text();
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        return this.buildProxyErrorResponse(
+          502,
+          `读取实时预览页面响应中断（${errMsg}），请刷新重试。`,
+          acceptHeader,
+        );
+      }
       const injectTags: string[] = [];
       if (inst.basePath !== '/' && !html.includes('data-snapbuild-base-shim')) {
         const shim = buildPreviewBasePathShimScript(inst.basePath);
