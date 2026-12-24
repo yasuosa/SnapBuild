@@ -172,7 +172,6 @@ export function SandboxPreviewStage({
   const [preferLiveSandbox, setPreferLiveSandbox] = useState<boolean>(true);
   const [liveSandbox, setLiveSandbox] = useState<WorkspaceSandboxStatusResponse | null>(null);
   const [liveSandboxStarting, setLiveSandboxStarting] = useState<boolean>(false);
-  const [livePath, setLivePath] = useState<string>('/');
   const [committingDraft, setCommittingDraft] = useState<boolean>(false);
   const [selectedDesignEl, setSelectedDesignEl] = useState<SelectedDesignElement | null>(null);
   const [activeRuntimeProxyUrl, setActiveRuntimeProxyUrl] = useState<string | null>(null);
@@ -267,6 +266,33 @@ export function SandboxPreviewStage({
     unsavedFileCount === 0 &&
     !isGenerating;
 
+  // 生成期间定期探测 Disk-First 后台预热的 Vite 实时沙箱，一旦就绪即可一键切看实时 HMR 画布
+  useEffect(() => {
+    if (!isGenerating || !preferLiveSandbox || !currentSession?.id) {
+      return;
+    }
+    const sid = currentSession.id;
+    let cancelled = false;
+    const poll = () => {
+      void api
+        .getWorkspaceSandboxStatus(sid)
+        .then((st) => {
+          if (cancelled) return;
+          setLiveSandbox(st);
+          if (st.engineMode === 'legacy') {
+            setPreferLiveSandbox(false);
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 3500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isGenerating, preferLiveSandbox, currentSession?.id]);
+
   const refreshLiveSandboxStatus = useCallback(() => {
     if (!currentSession?.id) return;
     void api
@@ -312,8 +338,10 @@ export function SandboxPreviewStage({
   ]);
 
   const activeLivePreviewUrl = useMemo(() => {
+    const canAttachLiveWhileGenerating =
+      isGenerating && preferLiveSandbox && !designMode && unsavedFileCount === 0;
     if (
-      !shouldUseLiveSandbox ||
+      (!shouldUseLiveSandbox && !canAttachLiveWhileGenerating) ||
       !liveSandbox ||
       liveSandbox.status !== 'running' ||
       liveSandbox.sessionId !== currentSession?.id
@@ -336,9 +364,8 @@ export function SandboxPreviewStage({
         ? liveSandbox.proxyPreviewUrl
         : rawCandidate;
     const base = resolvedBase.replace(/\/+$/, '');
-    const suffix = livePath.startsWith('/') || livePath.startsWith('#') ? livePath : `/${livePath}`;
-    return `${base}${suffix}`;
-  }, [shouldUseLiveSandbox, liveSandbox, currentSession?.id, livePath]);
+    return `${base}/`;
+  }, [shouldUseLiveSandbox, isGenerating, preferLiveSandbox, designMode, unsavedFileCount, liveSandbox, currentSession?.id]);
 
   const liveProxyToken = useMemo(() => {
     const candidate = liveSandbox?.proxyPreviewUrl || liveSandbox?.previewUrl || '';
@@ -941,6 +968,11 @@ export function SandboxPreviewStage({
       return;
     }
 
+    // 处于 Vite 实时沙箱模式（且未报错降级）时跳过后台离线编译，避免双轨重复编译消耗 CPU 与内存
+    if (shouldUseLiveSandbox && (!liveSandbox || liveSandbox.status !== 'error')) {
+      return;
+    }
+
     if (effectiveFiles.length === 0) {
       setSrcdoc('');
       setPreviewStatus('error');
@@ -1042,7 +1074,9 @@ export function SandboxPreviewStage({
     effectiveFiles,
     enableSandboxCjkFonts,
     isViewingHistory,
+    liveSandbox?.status,
     sandboxRestartKey,
+    shouldUseLiveSandbox,
     setPreviewError,
     setPreviewStatus,
     setVisualHealth,
@@ -1194,12 +1228,12 @@ export function SandboxPreviewStage({
   }, [navState.canGoForward, postToSandbox, previewStatus]);
 
   const handleNavHome = useCallback(() => {
+    if (previewStatus !== 'ready') return;
     if (activeLivePreviewUrl) {
-      setLivePath('/');
       setAddressInput('/');
+      postToSandbox('nav_go', { path: '/' });
       return;
     }
-    if (previewStatus !== 'ready') return;
     postToSandbox('nav_go', { path: '/' });
   }, [activeLivePreviewUrl, postToSandbox, previewStatus]);
 
@@ -1207,11 +1241,11 @@ export function SandboxPreviewStage({
     (e: FormEvent) => {
       e.preventDefault();
       const target = addressInput.trim() || '/';
+      if (previewStatus !== 'ready') return;
       if (activeLivePreviewUrl) {
-        setLivePath(target);
+        postToSandbox('nav_go', { path: target });
         return;
       }
-      if (previewStatus !== 'ready') return;
       postToSandbox('nav_go', { path: target });
     },
     [activeLivePreviewUrl, addressInput, postToSandbox, previewStatus],
@@ -1245,7 +1279,8 @@ export function SandboxPreviewStage({
       {showLiveStage ? (
         <div className="relative z-20 flex h-full w-full">
           <LiveGenerationStage
-            hasPreviousPreview={Boolean(srcdoc)}
+            hasPreviousPreview={Boolean(srcdoc || activeLivePreviewUrl)}
+            previewToggleLabel={activeLivePreviewUrl ? '看实时预览' : '看上一版预览'}
             onShowPreviousPreview={() => setLiveBuildOverlayMode('preview')}
           />
           {isResizingPane && (
@@ -1340,7 +1375,7 @@ export function SandboxPreviewStage({
                     <Home className="h-3 w-3" />
                   </button>
                 )}
-                {navState.length > 1 && !activeLivePreviewUrl && (
+                {navState.length > 1 && (
                   <span
                     title={`预览浏览历史：第 ${navState.index + 1} 步 / 共 ${navState.length} 步`}
                     className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]"
@@ -1504,8 +1539,8 @@ export function SandboxPreviewStage({
               </div>
             )}
 
-            {/* 多轮生成期间保留旧画布时，右上角提供一键切入实时写码直播 */}
-            {isGenerating && srcdoc && <GeneratingOverlayPill />}
+            {/* 生成期间查看旧画布或实时 HMR 画布时，右上角提供一键切回实时写码直播 */}
+            {isGenerating && (srcdoc || activeLivePreviewUrl) && <GeneratingOverlayPill />}
 
             {/* 编译或历史版本切换加载胶囊 */}
             {!isGenerating &&

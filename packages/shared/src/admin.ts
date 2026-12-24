@@ -385,3 +385,51 @@ export interface AdminTestSmtpResponse {
   message: string;
   latencyMs: number;
 }
+
+export interface AdminSandboxInstanceItem {
+  sessionId: string;
+  ownerId: string;
+  providerKind: 'local' | 'docker' | 'cloud';
+  status: 'stopped' | 'starting' | 'running' | 'error';
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  vitePort: number | null;
+  backendPort: number | null;
+  backendRunning: boolean;
+  startedAt: number | null;
+  lastAccessAt: number;
+  expiresAt: number;
+  errorMessage: string | null;
+}
+
+export interface AdminSandboxesResponse {
+  capabilities: {
+    engineMode: 'workspace' | 'legacy';
+    preferredProvider: 'local' | 'docker' | 'cloud';
+    dockerAvailable: boolean;
+    nodeAvailable: boolean;
+    pythonAvailable: boolean;
+    goAvailable: boolean;
+    activeWorkspaces: number;
+    maxWorkspaces: number;
+  };
+  activeSandboxes: AdminSandboxInstanceItem[];
+  diskSummary: {
+    totalBytes: number;
+    workspaceCount: number;
+    entries: Array<{
+      sessionId: string;
+      sizeBytes: number;
+      mtimeMs: number;
+    }>;
+  };
+}
+
+export interface AdminPruneSandboxesResponse {
+  ok: true;
+  removedWorkspaces: number;
+  freedBytes: number;
+  removedShareBundles: number;
+  remainingWorkspaces: number;
+  remainingTotalBytes: number;
+}

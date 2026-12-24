@@ -1,26 +1,31 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Box,
   Check,
   Copy,
+  HardDrive,
   Loader2,
   Plug,
   Puzzle,
   RefreshCw,
   RotateCw,
   ShieldAlert,
+  Square,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import type {
   AdminMcpHealthItem,
   AdminPluginHealthItem,
   AdminPluginHealthResponse,
+  AdminSandboxesResponse,
 } from '@snapbuild/shared';
 import { api, ApiClientError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { formatRelativeTime } from '../../lib/time';
 import { toast } from '../../stores/useToastStore';
-import { formatDateTime, truncateHash } from './adminFormat';
+import { formatBytes, formatDateTime, truncateHash } from './adminFormat';
 
 interface AdminHealthPanelProps {
   onUnauthorized: () => void;
@@ -32,26 +37,72 @@ export function AdminHealthPanel({
   onNavigateSettings,
 }: AdminHealthPanelProps) {
   const [data, setData] = useState<AdminPluginHealthResponse | null>(null);
+  const [sandboxes, setSandboxes] = useState<AdminSandboxesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [restartingId, setRestartingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [stoppingSandboxId, setStoppingSandboxId] = useState<string | null>(null);
+  const [pruningSandboxes, setPruningSandboxes] = useState(false);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   const loadHealth = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.getAdminPluginsHealth();
+      const [res, sbRes] = await Promise.all([
+        api.getAdminPluginsHealth(),
+        api.getAdminSandboxes().catch(() => null),
+      ]);
       setData(res);
+      if (sbRes) setSandboxes(sbRes);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      toast.error('加载插件与 MCP 健康状态失败', err instanceof Error ? err.message : undefined);
+      toast.error('加载运行健康状态失败', err instanceof Error ? err.message : undefined);
     } finally {
       setLoading(false);
     }
   }, [onUnauthorized]);
+
+  const handleStopSandbox = async (sessionId: string) => {
+    if (stoppingSandboxId) return;
+    setStoppingSandboxId(sessionId);
+    try {
+      await api.stopAdminSandbox(sessionId);
+      toast.success('已强制停止该工作区沙箱', sessionId.slice(0, 12));
+      await loadHealth();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('停止沙箱失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setStoppingSandboxId(null);
+    }
+  };
+
+  const handlePruneSandboxes = async () => {
+    if (pruningSandboxes) return;
+    setPruningSandboxes(true);
+    try {
+      const res = await api.pruneAdminSandboxes();
+      toast.success(
+        '工作区磁盘与孤立分享清理完成',
+        `清理 ${res.removedWorkspaces} 个过期工作区（释放 ${formatBytes(res.freedBytes)}），清理 ${res.removedShareBundles} 个孤立分享产物`,
+      );
+      await loadHealth();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      toast.error('清理工作区失败', err instanceof Error ? err.message : undefined);
+    } finally {
+      setPruningSandboxes(false);
+    }
+  };
 
   useEffect(() => {
     void loadHealth();
@@ -518,6 +569,137 @@ export function AdminHealthPanel({
                             <Zap className="h-3 w-3 text-[var(--accent-focus)]" />
                           )}
                           <span>一键测活</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 区块 3：真实工作区沙箱监控与磁盘配额清理 */}
+      <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Box className="h-4 w-4 text-[var(--text-secondary)]" />
+            <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+              实时工作区沙箱与磁盘治理
+            </h3>
+            {sandboxes && (
+              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                {sandboxes.capabilities.engineMode} · {sandboxes.capabilities.preferredProvider}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-3 text-[11.5px] text-[var(--text-muted)]">
+            {sandboxes && (
+              <>
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <span>活跃实例</span>
+                  <strong className="text-[var(--text-primary)]">
+                    {sandboxes.capabilities.activeWorkspaces}/{sandboxes.capabilities.maxWorkspaces}
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <HardDrive className="h-3.5 w-3.5" />
+                  <span>
+                    {sandboxes.diskSummary.workspaceCount} 个目录 ·{' '}
+                    {formatBytes(sandboxes.diskSummary.totalBytes)}
+                  </span>
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              disabled={pruningSandboxes}
+              onClick={() => void handlePruneSandboxes()}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+            >
+              {pruningSandboxes ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Trash2 className="h-3 w-3 text-[var(--text-secondary)]" />
+              )}
+              <span>立即清理过期工作区</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-[12.5px]">
+            <thead>
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 text-[11px] font-medium text-[var(--text-muted)]">
+                <th className="px-4 py-2.5">会话 ID</th>
+                <th className="px-3 py-2.5">技术栈 / Provider</th>
+                <th className="px-3 py-2.5">状态 / 端口</th>
+                <th className="px-3 py-2.5">最近活跃</th>
+                <th className="px-4 py-2.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {!sandboxes || sandboxes.activeSandboxes.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                    当前无运行中的实时工作区沙箱实例
+                  </td>
+                </tr>
+              ) : (
+                sandboxes.activeSandboxes.map((sb) => {
+                  const busy = stoppingSandboxId === sb.sessionId;
+                  return (
+                    <tr key={sb.sessionId} className="hover:bg-[var(--bg-hover)]/45 transition-colors">
+                      <td className="px-4 py-2.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                        {sb.sessionId}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                          {sb.frontendStack}
+                          {sb.backendStack !== 'none' ? ` + ${sb.backendStack}` : ''}
+                        </span>
+                        <span className="ml-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {sb.providerKind}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap font-mono text-[11.5px]">
+                        <span
+                          className={cn(
+                            'inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px]',
+                            sb.status === 'running'
+                              ? 'border-[var(--status-success)]/30 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                              : 'border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] text-[var(--status-danger)]',
+                          )}
+                        >
+                          {sb.status}
+                        </span>
+                        {sb.vitePort && (
+                          <span className="ml-2 text-[var(--text-muted)]">
+                            vite:{sb.vitePort}
+                            {sb.backendPort ? ` / api:${sb.backendPort}` : ''}
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className="px-3 py-2.5 text-[11.5px] text-[var(--text-muted)] whitespace-nowrap"
+                        title={formatDateTime(sb.lastAccessAt)}
+                      >
+                        {formatRelativeTime(sb.lastAccessAt)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleStopSandbox(sb.sessionId)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)] disabled:opacity-40 cursor-pointer"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Square className="h-3 w-3" />
+                          )}
+                          <span>停止</span>
                         </button>
                       </td>
                     </tr>

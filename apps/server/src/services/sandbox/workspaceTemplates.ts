@@ -327,19 +327,22 @@ export function buildPreviewBasePathShimScript(basePath: string): string {
 }
 
 /**
- * 构造注入于 `/preview/<sessionId>/<token>/` 实时 Vite 预览 HTML 中的轻量级 AI 视觉点选与主题联动桥接脚本：
+ * 构造注入于 `/preview/<sessionId>/<token>/` 实时 Vite 预览 HTML 中的完整运行时桥接脚本：
  * - 仅在 iframe 嵌入态（window !== window.top）激活，独立新标签页或无头 Chrome 打开时零入侵直接退出；
  * - 复用与宿主工作台一致的 `snapbuild-host` / `snapbuild-sandbox` + `proxyToken` 令牌鉴权协议，
- *   支持 AI 点选（悬浮蓝紫框、点击选中并拦截页面默认事件、Shift 多选、Esc 退出、Alt+I 切换）、
- *   锚点悬浮高亮回跳、React/Vue 开发态组件与源码定位提取、以及 Theme Studio 实时变量预览。
+ *   统一补齐 AI 点选、锚点悬浮高亮、React/Vue 源码定位、Theme Studio 实时变量、
+ *   浏览器 Console 捕获、运行时错误与视觉健康巡检上报、以及前进/后退/地址栏导航桥接。
  */
-export function buildLivePreviewInspectBridgeScript(proxyToken: string): string {
+export function buildLivePreviewInspectBridgeScript(proxyToken: string, basePath = '/'): string {
   const safeToken = proxyToken.trim();
   if (!safeToken) return '';
+  const cleanBase = basePath.replace(/\/+$/, '');
+  const effectiveBase = cleanBase === '/' ? '' : cleanBase;
   return `(function(){
 if(window.__SNAP_LIVE_INSPECT_BRIDGE__||window===window.top)return;
 window.__SNAP_LIVE_INSPECT_BRIDGE__=true;
 var TOKEN=${JSON.stringify(safeToken)};
+var BASE=${JSON.stringify(effectiveBase)};
 var inspectEnabled=false;
 var hoveredEl=null;
 var overlayBox=null;
@@ -352,6 +355,172 @@ function post(type,payload){
   try{window.parent.postMessage({source:'snapbuild-sandbox',renderToken:TOKEN,type:type,payload:payload||{}},'*');}catch(_){}
 }
 
+// ==================== 1. Console 与运行时错误捕获 ====================
+function formatConsoleArg(arg){
+  if(arg===null)return 'null';
+  if(arg===undefined)return 'undefined';
+  var t=typeof arg;
+  if(t==='string')return arg.slice(0,600);
+  if(t==='number'||t==='boolean'||t==='bigint')return String(arg);
+  if(arg instanceof Error)return (arg.name?arg.name+': ':'')+(arg.message||String(arg));
+  try{return JSON.stringify(arg).slice(0,600);}catch(_){return String(arg).slice(0,300);}
+}
+(function hookConsole(){
+  var levels=['log','warn','error'];
+  for(var i=0;i<levels.length;i++){
+    (function(lvl){
+      var orig=console[lvl];
+      if(typeof orig!=='function')return;
+      console[lvl]=function(){
+        try{
+          var args=[];
+          for(var j=0;j<arguments.length&&j<8;j++){args.push(formatConsoleArg(arguments[j]));}
+          var joined=args.join(' ');
+          if(joined.indexOf('[vite] connected')===-1&&joined.indexOf('[vite] connecting')===-1){
+            post('console',{level:lvl,args:args,timestamp:Date.now()});
+          }
+        }catch(_){}
+        return orig.apply(console,arguments);
+      };
+    })(levels[i]);
+  }
+})();
+
+window.addEventListener('error',function(ev){
+  try{
+    var msg=(ev&&ev.message)||'页面运行时发生未捕获错误';
+    if(typeof msg==='string'&&msg.indexOf('ResizeObserver loop')!==-1)return;
+    var stack=(ev&&ev.error&&ev.error.stack)?String(ev.error.stack).slice(0,1200):undefined;
+    post('runtime_error',{message:String(msg).slice(0,400),stack:stack});
+  }catch(_){}
+});
+
+window.addEventListener('unhandledrejection',function(ev){
+  try{
+    var reason=ev?ev.reason:null;
+    var msg=reason instanceof Error?reason.message:String(reason||'Promise 未处理拒绝');
+    var stack=reason instanceof Error&&reason.stack?String(reason.stack).slice(0,1200):undefined;
+    post('runtime_error',{message:String(msg).slice(0,400),stack:stack});
+  }catch(_){}
+});
+
+// ==================== 2. 路由历史导航桥接（上一步 / 下一步 / 地址栏） ====================
+function getCleanRoutePath(){
+  var p=location.pathname||'/';
+  if(BASE&&p.indexOf(BASE)===0){
+    p=p.slice(BASE.length)||'/';
+  }
+  if(p.charAt(0)!=='/')p='/'+p;
+  return p+(location.search||'')+(location.hash||'');
+}
+var navStack=[getCleanRoutePath()];
+var navIndex=0;
+var suppressNavRecord=false;
+function emitNavState(){
+  post('nav_state',{
+    canGoBack:navIndex>0,
+    canGoForward:navIndex<navStack.length-1,
+    currentPath:navStack[navIndex]||getCleanRoutePath(),
+    index:navIndex,
+    length:navStack.length
+  });
+}
+function recordNavPath(replace){
+  if(suppressNavRecord)return;
+  var cur=getCleanRoutePath();
+  if(replace){
+    navStack[navIndex]=cur;
+  }else if(navStack[navIndex]!==cur){
+    navStack=navStack.slice(0,navIndex+1);
+    navStack.push(cur);
+    if(navStack.length>40){navStack.shift();}
+    navIndex=navStack.length-1;
+  }
+  emitNavState();
+}
+try{
+  var origPush=history.pushState;
+  var origReplace=history.replaceState;
+  if(typeof origPush==='function'){
+    history.pushState=function(){
+      var r=origPush.apply(history,arguments);
+      recordNavPath(false);
+      return r;
+    };
+  }
+  if(typeof origReplace==='function'){
+    history.replaceState=function(){
+      var r=origReplace.apply(history,arguments);
+      recordNavPath(true);
+      return r;
+    };
+  }
+}catch(_){}
+window.addEventListener('popstate',function(){
+  if(suppressNavRecord){suppressNavRecord=false;emitNavState();return;}
+  var cur=getCleanRoutePath();
+  var found=-1;
+  for(var i=navStack.length-1;i>=0;i--){if(navStack[i]===cur){found=i;break;}}
+  if(found>=0){navIndex=found;emitNavState();}else{recordNavPath(false);}
+});
+window.addEventListener('hashchange',function(){recordNavPath(false);});
+
+function navigateToTargetPath(rawPath){
+  var target=typeof rawPath==='string'&&rawPath.trim()?rawPath.trim():'/';
+  if(target.charAt(0)==='#'){
+    location.hash=target;
+    return;
+  }
+  if(target.charAt(0)!=='/')target='/'+target;
+  var full=(BASE||'')+target;
+  try{
+    history.pushState(null,'',full);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }catch(_){
+    location.href=full;
+  }
+}
+
+// ==================== 3. 视觉健康巡检上报 ====================
+var visualHealthSent=false;
+function reportVisualHealth(){
+  if(visualHealthSent)return;
+  visualHealthSent=true;
+  try{
+    var rootEl=document.getElementById('root')||document.getElementById('app')||document.body;
+    var rootH=rootEl?Math.round(rootEl.getBoundingClientRect().height):0;
+    var vw=window.innerWidth||0;
+    var vh=window.innerHeight||0;
+    var overflow=Math.max(0,Math.round((document.documentElement.scrollWidth||0)-vw));
+    var imgs=document.querySelectorAll('img');
+    var broken=[];
+    for(var i=0;i<imgs.length&&broken.length<8;i++){
+      var im=imgs[i];
+      if(im.complete&&im.naturalWidth===0&&(im.getAttribute('src')||'')){
+        broken.push({src:(im.getAttribute('src')||'').slice(0,140),alt:(im.getAttribute('alt')||'').slice(0,40)});
+      }
+    }
+    var hasCanvas=document.querySelectorAll('canvas').length>0;
+    var textLen=((document.body&&document.body.innerText)||'').trim().length;
+    post('visual_health',{
+      rootHeight:rootH,
+      isEmptyRoot:rootH<4&&!hasCanvas&&textLen===0,
+      horizontalOverflowPx:overflow,
+      hasHorizontalOverflow:overflow>12,
+      brokenImages:broken,
+      loadedFontsCount:document.fonts?document.fonts.size:0,
+      loadedFontFamilies:[],
+      cspViolationCount:0,
+      cspViolations:[],
+      largeEmojiNodesCount:0,
+      viewportWidth:vw,
+      viewportHeight:vh,
+      timestamp:Date.now()
+    });
+  }catch(_){}
+}
+
+// ==================== 4. AI 视觉点选与锚点高亮 ====================
 function ensureOverlay(){
   var root=document.body||document.documentElement;
   if(!root)return false;
@@ -663,14 +832,25 @@ window.addEventListener('message',function(event){
     highlightAnchor(d.payload||null);
   }else if(d.type==='design_live_theme_tokens'){
     applyLiveThemeTokens(d.payload);
+  }else if(d.type==='nav_back'){
+    if(navIndex>0){navIndex--;suppressNavRecord=true;try{history.back();}catch(_){suppressNavRecord=false;}emitNavState();}
+  }else if(d.type==='nav_forward'){
+    if(navIndex<navStack.length-1){navIndex++;suppressNavRecord=true;try{history.forward();}catch(_){suppressNavRecord=false;}emitNavState();}
+  }else if(d.type==='nav_go'){
+    navigateToTargetPath(d.payload&&d.payload.path);
   }
 });
 
 post('ready',{live:true});
+emitNavState();
 if(document.readyState==='loading'){
-  document.addEventListener('DOMContentLoaded',function(){post('ready',{live:true});},{once:true});
+  document.addEventListener('DOMContentLoaded',function(){post('ready',{live:true});emitNavState();},{once:true});
 }
-window.addEventListener('load',function(){post('ready',{live:true});},{once:true});
+window.addEventListener('load',function(){
+  post('ready',{live:true});
+  emitNavState();
+  window.setTimeout(reportVisualHealth,1400);
+},{once:true});
 })();`;
 }
 

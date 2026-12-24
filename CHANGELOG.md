@@ -2,6 +2,21 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.28.0
+
+- **第一批（P0）：双轨底座统一、公开分享真实 Vite 静态托管与专用依赖工具**：
+  - **补齐 `Vite 实时` 预览完整桥接协议并淘汰冗余后台编译**：扩展 `buildLivePreviewInspectBridgeScript(proxyToken, basePath)` 补齐浏览器 `console`（`log`/`warn`/`error`）捕获、`window.error`/`unhandledrejection`（`runtime_error`）、首屏 `visual_health` 巡检及 `nav_state`/`nav_back`/`nav_forward`/`nav_go` 路由历史导航桥接；`SandboxPreviewStage.tsx` 将 `Vite 实时` 模式下的首页与地址栏跳转改为 SPA 桥接导航（不撕裂状态），并在 `Vite 实时` 正常运行时跳过后台离线 `compileSandboxHtml`，大幅降低前端 CPU 与内存占用。
+  - **公开分享 `/s/:slug` 与作品广场缩略图升级为真实 Vite 静态产物**：新增 `shareStaticBuilder.ts`、`utils/sharePaths.ts` 与 `/share-assets/:slug/*` 静态托管路由（严格校验分享活跃态、有效期与密码解锁 Cookie，支持 SPA 子路由回退）；创建或同步分享版本时自动执行 `vite build --base /share-assets/<slug>/` 原子落盘至 `data/shares/<slug>/`（注入根路径兼容 shim 与主题滚动条），删除分享自动清理产物；`SharePreviewPage.tsx` 与 `ExploreLiveThumbnail.tsx` 优先直出静态产物，无静态产物的历史分享平滑回退至离线沙箱。
+  - **新增结构化内置工具 `install_packages`**：在 `toolDefinitions.ts`、`tools.ts` 与 `workspaceSandboxManager.ts` 新增 `install_packages` 工具，内置严格 npm 包名校验（阻断命令注入）、多源镜像与离线缓存加速，并自动将最新 `package.json` 同步回 `VirtualWorkspace`；更新 `prompts.ts` 优先引导模型调用 `install_packages`。
+- **第二批（P1）：首字提速、上下文减负、渐进预览、视觉自检规范与评测升级**：
+  - **智能双阶段接力门控与安全过期 `read_file` 折叠**：新增 `shouldRunArchitectBriefTurn`（`promptHelpers.ts` + `generationService.ts`），单模型首版与双模型常规增量迭代不再额外消耗 40s+ 发起独立架构简报请求，仅双模型新项目首版、切栈、整站重做或长篇多模块需求启用思考模型前置规划；升级 `foldMiddleToolOutputsInPlace`，在触发上下文阈值折叠时优先将已被后续修改或重读的过期 `read_file` 折叠为 1 行存根，同时保持常规轮次 Prompt Cache 前缀稳定。
+  - **生成期渐进实时预览（Vite HMR）**：`SandboxPreviewStage.tsx` 在 Agent 生成期间自动探测 Disk-First 后台预热的 Vite Dev Server，支持用户在实时写码直播与运行中的 Vite 实时画布之间一键切换观看。
+  - **领域无关 5 项视觉自检清单与 Vite 引擎评测脚本**：`inspect_preview` 回传实拍截图时自动附带 5 项通用视觉核查清单（首屏构图、对比度、媒体完整度、留白多端适配、交互闭环）；新增 `evals/ui-benchmark/run-vite-workspace-eval.mjs` 及根 `package.json` 脚本 `npm run eval:benchmark` 与 `npm run eval:vite`。
+- **第三批（P2）：模块化拆分、工作区磁盘配额治理与全栈 `.env` / SQLite 工作台**：
+  - **核心工具声明模块化**：将 `tools.ts` 中 1000+ 行工具 Schema、参数规范化与预览脱敏逻辑拆分为独立 `apps/server/src/agent/toolDefinitions.ts`，`tools.ts` 保留完整重导出以零破坏兼容。
+  - **定时磁盘配额清理与管理端沙箱监控面板**：新增 `workspaceOpsService.ts`，在 `opsScheduler.ts` 接入闲置过期工作区 TTL / 磁盘配额上限自动清理（`SNAPBUILD_WORKSPACE_TTL_HOURS` / `SNAPBUILD_MAX_WORKSPACES_DISK_MB`，受保护跳过运行中实例）与孤立分享静态产物清理；新增 `GET /api/admin/sandboxes`、`POST /api/admin/sandboxes/:sessionId/stop`、`POST /api/admin/sandboxes/prune` 并在 `/admin` 运行健康面板新增「实时工作区沙箱与磁盘治理」监控与一键清理卡片。
+  - **全栈私有 `.env` 编辑器与 SQLite 只读数据库检视面板**：新增 `/api/sandbox/:sessionId/env` 与 `/api/sandbox/:sessionId/databases`（及 `/table`）路由；会话私有 `.env` 自动注入本机与 Docker 后端进程环境变量，同时在 `readWorkspaceTextFiles`、`pathSanitizer` 与 `zipScaffold` 导出链路中多层剥离，严禁随 ZIP/GitHub 泄漏；前端 `SandboxConsoleDrawer.tsx` 新增「环境变量」与「数据库」两个工作台标签页。
+
 ## v0.27.8
 
 - **彻底修复「AI 点选」在 `Vite 实时` 预览模式下无法选中元素的问题（原生支持实时 Vite 画布点选）**：

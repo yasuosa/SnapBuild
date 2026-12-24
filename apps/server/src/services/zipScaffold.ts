@@ -373,7 +373,14 @@ export function augmentExportFilesWithScaffold(params: {
   entryFile: string;
   title?: string;
 }): ExportScaffoldFile[] {
-  const { files, frontendStack, backendStack, entryFile, title = 'SnapBuild App' } = params;
+  const { frontendStack, backendStack, entryFile, title = 'SnapBuild App' } = params;
+  // 导出底线保护：绝不把会话本地 .env / .env.*.local 写入 ZIP 或 GitHub（仅保留 .env.example）
+  const files = params.files.filter((f) => {
+    const base = normalizeRelPath(f.path).split('/').pop()?.toLowerCase() ?? '';
+    if (base === '.env') return false;
+    if (/^\.env\.(?:local|development|production|test)(?:\.local)?$/.test(base)) return false;
+    return true;
+  });
   if (frontendStack === 'html') {
     return files;
   }

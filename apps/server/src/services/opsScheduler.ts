@@ -9,7 +9,10 @@ import {
 } from '../db/repositories.js';
 import { createDatabaseBackup } from './adminService.js';
 import { cleanupExpiredOrphanAttachments } from './attachmentService.js';
+import { workspaceSandboxManager } from './sandbox/workspaceSandboxManager.js';
+import { pruneStaleWorkspacesOnDisk } from './sandbox/workspaceOpsService.js';
 import { siteConfigService } from './siteConfigService.js';
+import { cleanupOrphanShareStaticBundles } from '../utils/sharePaths.js';
 
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MS_PER_HOUR = 60 * 60 * 1000;
@@ -20,6 +23,9 @@ export interface MaintenanceCleanupStats {
   adminSessions: number;
   userSessions: number;
   emailCodes: number;
+  prunedWorkspaces: number;
+  freedWorkspaceBytes: number;
+  orphanShareBundles: number;
 }
 
 class OpsScheduler {
@@ -140,6 +146,9 @@ class OpsScheduler {
         adminSessions: 0,
         userSessions: 0,
         emailCodes: 0,
+        prunedWorkspaces: 0,
+        freedWorkspaceBytes: 0,
+        orphanShareBundles: 0,
       };
     }
 
@@ -150,14 +159,43 @@ class OpsScheduler {
       const adminSessions = deleteExpiredAdminSessions(db);
       const userSessions = deleteExpiredUserSessions(db);
       const emailCodes = deleteExpiredEmailVerificationCodes(db);
+
+      const wsPrune = pruneStaleWorkspacesOnDisk({
+        activeSessionIds: workspaceSandboxManager.getActiveSessionIdSet(),
+      });
+      const activeShareRows = db
+        .prepare("SELECT slug FROM shared_artifacts WHERE status != 'deleted'")
+        .all() as Array<{ slug?: string }>;
+      const activeSlugs = new Set(
+        activeShareRows
+          .map((r) => (typeof r.slug === 'string' ? r.slug.trim().toLowerCase() : ''))
+          .filter(Boolean),
+      );
+      const orphanShareBundles = cleanupOrphanShareStaticBundles(activeSlugs);
+
       const total =
-        orphanAttachments + orphanFileBlobs + adminSessions + userSessions + emailCodes;
+        orphanAttachments +
+        orphanFileBlobs +
+        adminSessions +
+        userSessions +
+        emailCodes +
+        wsPrune.removedCount +
+        orphanShareBundles;
       if (total > 0) {
         console.log(
-          `[opsScheduler] 定时清理完成: orphanAttachments=${orphanAttachments}, orphanFileBlobs=${orphanFileBlobs}, adminSessions=${adminSessions}, userSessions=${userSessions}, emailCodes=${emailCodes}`,
+          `[opsScheduler] 定时清理完成: orphanAttachments=${orphanAttachments}, orphanFileBlobs=${orphanFileBlobs}, adminSessions=${adminSessions}, userSessions=${userSessions}, emailCodes=${emailCodes}, prunedWorkspaces=${wsPrune.removedCount} (${Math.round(wsPrune.freedBytes / 1024 / 1024)}MB), orphanShareBundles=${orphanShareBundles}`,
         );
       }
-      return { orphanAttachments, orphanFileBlobs, adminSessions, userSessions, emailCodes };
+      return {
+        orphanAttachments,
+        orphanFileBlobs,
+        adminSessions,
+        userSessions,
+        emailCodes,
+        prunedWorkspaces: wsPrune.removedCount,
+        freedWorkspaceBytes: wsPrune.freedBytes,
+        orphanShareBundles,
+      };
     } catch (err) {
       console.warn(
         '[opsScheduler] 定时维护清理失败:',
@@ -169,6 +207,9 @@ class OpsScheduler {
         adminSessions: 0,
         userSessions: 0,
         emailCodes: 0,
+        prunedWorkspaces: 0,
+        freedWorkspaceBytes: 0,
+        orphanShareBundles: 0,
       };
     } finally {
       this.isCleaning = false;

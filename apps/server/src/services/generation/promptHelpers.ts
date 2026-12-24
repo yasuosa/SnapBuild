@@ -111,6 +111,57 @@ export function isTargetedLocalEditPrompt(params: {
   return false;
 }
 
+/**
+ * 智能双阶段接力门控（v0.28.0）：
+ * - 单模型模式下不再对自身多发一次 40s+ 的前置简报请求，直接由执行模型带着原生工具首步推进；
+ * - 双模型模式下，仅在新项目首版、技术栈切换、显式整站重构或超长多模块复杂需求时启用思考模型架构简报；
+ * - 常规增量迭代与局部修改直接由执行模型读取工作区并就地修补，显著降低首字延迟与冗余 Token。
+ */
+export function shouldRunArchitectBriefTurn(params: {
+  activeMode: 'agent' | 'fast' | 'plan';
+  effectiveEnableDualAgent: boolean;
+  hasDistinctThinkingModel: boolean;
+  thinkingModelConfigured: boolean;
+  hasBaseVersion: boolean;
+  stackChanged: boolean;
+  prompt: string;
+  approvedPlanText?: string | null;
+  isPureConversationalTurn: boolean;
+  isFastLocalEditTurn: boolean;
+  isContinuation: boolean;
+  hasParentRun: boolean;
+  initialContinuationDepth: number;
+  isAutoHeal: boolean;
+}): boolean {
+  if (
+    params.activeMode !== 'agent' ||
+    !params.effectiveEnableDualAgent ||
+    !params.hasDistinctThinkingModel ||
+    !params.thinkingModelConfigured ||
+    Boolean(params.approvedPlanText) ||
+    params.isPureConversationalTurn ||
+    params.isFastLocalEditTurn ||
+    params.isContinuation ||
+    params.hasParentRun ||
+    params.initialContinuationDepth > 0 ||
+    params.isAutoHeal
+  ) {
+    return false;
+  }
+
+  // 新建项目或技术栈切换：由思考模型前置规划架构与模块边界
+  if (!params.hasBaseVersion || params.stackChanged) {
+    return true;
+  }
+
+  // 已有项目增量迭代：仅在显式要求整站重构或长篇多模块需求时才调用独立思考模型
+  const trimmed = params.prompt.trim();
+  if (FULL_REBUILD_INTENT_RE.test(trimmed)) {
+    return true;
+  }
+  return trimmed.length > 260;
+}
+
 // 严格限定的无副作用只读内置工具集合，允许同一 Agent 步内相邻调用通过 Promise.all 并行执行
 export const READ_ONLY_TOOLS = new Set([
   'list_files',
@@ -634,8 +685,9 @@ export function pruneOldToolImagesInPlace(
 }
 
 /**
- * 仅在累计上下文超过阈值时执行一次安全折叠，保留前 2 轮与最近 4 轮完整，
- * 仅折叠中间旧轮次中超过阈值的工具输出并剥离过期截图，避免日常多步任务原地改写早期消息击穿 Prompt Cache。
+ * 仅在累计上下文超过阈值时执行一次安全折叠，保留前 2 轮与最近 4 轮完整：
+ * 1. 优先识别已被后续修改或重读的过期 `read_file` 输出，将其精准压缩为 1 行存根；
+ * 2. 对其余超出阈值的中间轮次工具输出执行截断并剥离过期截图，避免日常多步任务原地改写早期消息击穿 Prompt Cache。
  */
 export function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boolean {
   const turns: Array<{ start: number; end: number }> = [];
@@ -658,6 +710,35 @@ export function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boole
     tailKeep = 2;
   }
 
+  // 记录每个文件最后一次被 read_file / write_file / patch_file / multi_patch_file / replace_lines / delete_file 触及的消息下标
+  const callMetaById = new Map<string, { name: string; filePath: string | null }>();
+  const latestTouchByFile = new Map<string, number>();
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role === 'assistant' && msg.toolCalls) {
+      for (const tc of msg.toolCalls) {
+        const rawPath =
+          tc.arguments && typeof tc.arguments.path === 'string'
+            ? tc.arguments.path.trim().replace(/\\/g, '/').replace(/^\.\/+/, '')
+            : null;
+        callMetaById.set(tc.id, { name: tc.name, filePath: rawPath || null });
+      }
+    } else if (msg.role === 'tool') {
+      const meta = callMetaById.get(msg.toolCallId);
+      if (
+        meta?.filePath &&
+        (meta.name === 'read_file' ||
+          meta.name === 'write_file' ||
+          meta.name === 'patch_file' ||
+          meta.name === 'multi_patch_file' ||
+          meta.name === 'replace_lines' ||
+          meta.name === 'delete_file')
+      ) {
+        latestTouchByFile.set(meta.filePath, i);
+      }
+    }
+  }
+
   const foldStartTurn = headKeep;
   const foldEndTurn = turns.length - tailKeep;
   let changed = false;
@@ -667,6 +748,25 @@ export function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boole
     for (let i = start; i <= end; i++) {
       const msg = messages[i];
       if (msg.role !== 'tool') continue;
+
+      const meta = callMetaById.get(msg.toolCallId);
+      const isStaleReadFile = Boolean(
+        meta &&
+          meta.name === 'read_file' &&
+          meta.filePath &&
+          (latestTouchByFile.get(meta.filePath) ?? -1) > i &&
+          msg.content.length > 260,
+      );
+      if (isStaleReadFile && meta?.filePath) {
+        const { images: _dropped, ...rest } = msg;
+        messages[i] = {
+          ...rest,
+          content: `[上下文压缩] 已折叠过期 read_file(${meta.filePath}) 快照（原长 ${msg.content.length} 字符，该文件已在后续步骤修改或重读）。`,
+        };
+        changed = true;
+        continue;
+      }
+
       const hasImages = Boolean(msg.images && msg.images.length > 0);
       if (msg.content.length <= TOOL_OUTPUT_COMPRESS_THRESHOLD && !hasImages) {
         continue;

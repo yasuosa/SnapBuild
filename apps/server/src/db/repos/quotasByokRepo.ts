@@ -9,6 +9,7 @@ import {
   type PublicShowcaseItem,
   type PublicShowcaseResponse,
 } from '@snapbuild/shared';
+import { getShareStaticPreviewUrl } from '../../utils/sharePaths.js';
 import { withTransaction } from '../index.js';
 import {
   type Row,
@@ -423,6 +424,7 @@ export function listPublicShowcaseShares(
     exploreTags: normalizeExploreTags(row.explore_tags_json),
     allowFork: Number(row.allow_fork ?? 0) === 1,
     allowCodeView: Number(row.allow_code_view ?? 0) === 1,
+    staticPreviewUrl: getShareStaticPreviewUrl(String(row.slug)),
     authorName: row.author_name == null ? null : String(row.author_name),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
@@ -678,6 +680,7 @@ export function listPublicExploreShares(
     exploreTags: normalizeExploreTags(row.explore_tags_json),
     allowFork: Number(row.allow_fork ?? 0) === 1,
     allowCodeView: Number(row.allow_code_view ?? 0) === 1,
+    staticPreviewUrl: getShareStaticPreviewUrl(String(row.slug)),
     authorName: row.author_name == null ? null : String(row.author_name),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),

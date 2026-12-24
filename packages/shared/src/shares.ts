@@ -37,6 +37,7 @@ export interface SharedArtifact {
   exploreCategory?: ExploreCategory;
   exploreTags?: string[];
   exploreRejectReason?: string | null;
+  staticPreviewUrl?: string | null;
   expiresAt: number | null;
   createdAt: number;
   updatedAt: number;
@@ -66,6 +67,7 @@ export interface PublicShareMeta {
   exploreStatus?: ExploreReviewStatus;
   exploreCategory?: ExploreCategory;
   exploreTags?: string[];
+  staticPreviewUrl?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -123,6 +125,7 @@ export interface PublicShowcaseItem {
   exploreTags?: string[];
   allowFork: boolean;
   allowCodeView: boolean;
+  staticPreviewUrl?: string | null;
   authorName: string | null;
   createdAt: number;
   updatedAt: number;

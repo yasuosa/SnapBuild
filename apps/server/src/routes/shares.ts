@@ -7,7 +7,12 @@ import type {
   ShareListResponse,
 } from '@snapbuild/shared';
 import { getDb } from '../db/index.js';
-import { listPublicExploreShares, listPublicShowcaseShares } from '../db/repositories.js';
+import {
+  getShareRecordBySlug,
+  listPublicExploreShares,
+  listPublicShowcaseShares,
+} from '../db/repositories.js';
+import { buildStaticBundleForShare } from '../services/sandbox/shareStaticBuilder.js';
 import { isAdminRequest } from '../security/adminRoleGuard.js';
 import {
   buildSetCookieString,
@@ -145,6 +150,23 @@ export function createShareRoutes(): Hono {
       input,
       isAdmin: isAdminRequest(c),
     });
+    const record = getShareRecordBySlug(db, share.slug);
+    if (record) {
+      const built = await buildStaticBundleForShare({
+        db,
+        slug: record.slug,
+        sessionId: record.sourceSessionId,
+        files: record.snapshotFiles.map((f) => ({ path: f.path, content: f.content })),
+        frontendStack: record.frontendStack,
+        backendStack: record.backendStack,
+        entryFile: record.entryFile,
+        title: record.title,
+        signal: c.req.raw.signal,
+      }).catch(() => ({ ok: false, staticPreviewUrl: null }));
+      if (built.ok && built.staticPreviewUrl) {
+        share.staticPreviewUrl = built.staticPreviewUrl;
+      }
+    }
     const body: ShareDetailResponse = { share };
     return c.json(body, 201);
   });
@@ -171,6 +193,25 @@ export function createShareRoutes(): Hono {
       input,
       isAdmin: isAdminRequest(c),
     });
+    if (input.syncVersionId) {
+      const record = getShareRecordBySlug(db, share.slug);
+      if (record) {
+        const built = await buildStaticBundleForShare({
+          db,
+          slug: record.slug,
+          sessionId: record.sourceSessionId,
+          files: record.snapshotFiles.map((f) => ({ path: f.path, content: f.content })),
+          frontendStack: record.frontendStack,
+          backendStack: record.backendStack,
+          entryFile: record.entryFile,
+          title: record.title,
+          signal: c.req.raw.signal,
+        }).catch(() => ({ ok: false, staticPreviewUrl: null }));
+        if (built.ok && built.staticPreviewUrl) {
+          share.staticPreviewUrl = built.staticPreviewUrl;
+        }
+      }
+    }
     const body: ShareDetailResponse = { share };
     return c.json(body);
   });

@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.27.8**
+- 🏷️ 当前版本：**v0.28.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每个会话拥有独立的真实磁盘工作区（标准 Vite + React/Vue/HTML + 可选 Node/FastAPI/Go 后端工程）与可插拔运行引擎（Docker 容器优先、本机受控进程降级、预留云沙箱扩展），Agent 通过 5 大通用原语（真实文件系统、受控 `run_command` 终端、`web_search` / `fetch_url`、直连实时预览 URL 的无头 Chrome `inspect_preview`、以及落盘 `public/assets/` 的通用媒体工具）完成端到端开发、真实 `tsc --noEmit` + `vite build` 校验与三视口实机自检；同时支持 Figma 级设计直调、Theme Studio 全局换肤、交互式 Terminal & 服务日志、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -42,10 +42,11 @@ SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每�
 - **统一真实工作区与可插拔 `SandboxProvider` 底座**：每个会话持久化独立磁盘目录（`data/workspaces/<sessionId>/`），自动生成标准 `package.json`、`vite.config.ts`、`tsconfig.json`、`public/` 与可选 `backend/`，通过预热基础依赖缓存实现秒级初始化；支持 `DockerSandboxProvider`（Linux 生产容器隔离）与 `LocalProcessSandboxProvider`（本机开发零门槛降级）并预留云沙箱接口。预览直连真实 Vite Dev Server（独立回环端口/子域原生根路径 + 流式 HTTP 与 WebSocket HMR 反代），完整支持原生 `.vue` SFC（`@vitejs/plugin-vue`）、Tailwind CSS v4（`@tailwindcss/vite`）、任意 `npm install` 依赖包、真实 `public/` 静态与二进制资源以及 Vite `server.proxy['/api']` 全栈联调（完整透传 Cookie、Authorization、SSE 与 WebSocket）；保留离线快照模式一键切换以兼容视觉点选、设计直调与历史版本。
 - **5 大通用 Agent 原语与真实工具链校验**：
   - 真实文件系统（200 文件 / 1MB 单文件，放开 `.vue`/`.glsl`/`.sql`/`.prisma`/`.svg`/`.csv`/`.scss` 等全部开发文件类型）；
-  - 受控工作区终端 `run_command`（命令安全守卫 + 宿主机密钥环境变量剥离，支持 `npm install`、`tsc`、单测与拉取公开开源素材至 `public/`，且工作台底部新增 **浏览器 Console / 服务日志 / 交互式 Terminal** 三栏抽屉）；
+  - 结构化依赖安装 `install_packages`（强校验 npm 包名、复用离线缓存与多源镜像、自动同步 `package.json`）与受控工作区终端 `run_command`（命令安全守卫 + 宿主机密钥环境变量剥离，支持脚本、测试与拉取开源素材至 `public/`）；工作台底部提供 **浏览器 Console / 服务日志 / 交互式 Terminal / 环境变量 (`.env`) / SQLite 只读数据库检视** 五栏抽屉；
   - 实时公网检索 `web_search` 与网页抓取 `fetch_url`；
   - 真实工具链 `verify_build`（执行真实 `tsc --noEmit` + `vite build` + Node/Python/Go 后端检查）；
-  - 直连真实预览 URL 的无头 Chrome `inspect_preview`（返回紧凑 `@e1/@e2` 可交互元素树、真实 CDP Console 与网络 404/500 报错，支持 `goto`/`click`/`fill`/`select`/`press`/`set_slider`/`drag` 全套交互验收与领域无关视觉评审）。
+  - 直连真实预览 URL 的无头 Chrome `inspect_preview`（返回紧凑 `@e1/@e2` 可交互元素树、真实 CDP Console 与网络 404/500 报错、领域无关 5 项视觉自检清单，支持 `goto`/`click`/`fill`/`select`/`press`/`set_slider`/`drag` 全套交互验收与实拍截图直展）。
+- **生成期渐进实时预览与完整 Vite 桥接**：构建期间后台预热 Vite Dev Server，支持在实时写码直播与运行中 Vite HMR 画布间一键切换；`Vite 实时` 预览原生贯通浏览器 Console 捕获、运行时异常与视觉健康巡检、前进/后退/地址栏路由导航、AI 点选与 Theme Studio 实时变量，并自动跳过冗余离线编译。
 - **Figma 级设计直调、Theme Studio 与一键精修**：预览顶栏支持切换「精修」「AI 点选（`Alt+I`）」「设计直调」与「主题」面板，支持 60fps 实时调节样式、双击内联改文案并通过 AST 写回源码草稿。
 - **视觉健康巡检与首渲自愈**：沙箱内置 `visual_health` 巡检与底部 Console 抽屉，自动捕获白屏、破图、横向溢出与运行时异常并支持受控自愈。
 - **一键发布、GitHub 推送与 Docker 部署包**：支持导出完整 ZIP（自动递归物化工程引用到的内置 UI/动效组件源码，并补齐 Vite 脚手架、`.dockerignore`、多阶段 `Dockerfile` 与全栈 `docker-compose.yml`）；支持在「发布」弹窗中通过 GitHub Git Data API 一键建仓原子推送代码（Token 仅单次内存使用，绝不落库）。
@@ -104,7 +105,7 @@ SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每�
 
 ### 8. 分享链接与作品广场
 
-- **发布公开预览**：在工作台点击「分享」，可设置标题、简介、是否允许查看源码、是否允许复刻、访问密码与有效期，生成 `/s/:slug` 公开链接；更新版本后可同步分享内容而不更换短链，并带有社交分享元信息。
+- **发布公开预览**：在工作台点击「分享」，服务端自动执行真实 `vite build --base /share-assets/<slug>/` 生成独立静态产物并由 `/share-assets/:slug/*` 托管（完整保留 Three.js、Vue SFC、Tailwind v4、任意 npm 依赖与 `public/` 资源，同时向下兼容历史离线快照分享），支持设置标题、简介、源码查看、复刻权限、访问密码（Cookie 验权）与有效期；更新版本后可同步重新构建产物而不更换短链。
 - **一键复刻**：访客可以在分享页查看作品、切换桌面 / 平板 / 手机视口、查看源码（若允许），并一键复刻到自己的工作台继续修改。
 - **作品广场 `/explore`**：发布分享时可选择投稿到作品广场，经管理员审核后公开展示；广场支持分类、技术栈筛选、搜索、精选 / 热门 / 最新排序、点赞、快速预览与复刻。
 

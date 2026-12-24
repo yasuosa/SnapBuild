@@ -46,6 +46,13 @@ import {
   updateAdminUser,
 } from '../services/adminService.js';
 import { opsScheduler } from '../services/opsScheduler.js';
+import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
+import {
+  getWorkspacesDiskSummary,
+  pruneStaleWorkspacesOnDisk,
+} from '../services/sandbox/workspaceOpsService.js';
+import { cleanupOrphanShareStaticBundles } from '../utils/sharePaths.js';
+import { createAuditLog } from '../db/repositories.js';
 import {
   MAX_AGENT_DURATION_SEC,
   MAX_AGENT_STEPS_LIMIT,
@@ -554,6 +561,71 @@ export function createAdminRoutes(): Hono {
     const { actorId, ipHash } = getAdminActor(c);
     const result = await testAdminSmtp(db, { input, actorId, ipHash });
     return c.json(result);
+  });
+
+  // ==================== 8. 工作区沙箱监控与磁盘配额清理 ====================
+
+  router.get('/admin/sandboxes', (c) => {
+    return c.json({
+      capabilities: workspaceSandboxManager.getCapabilities(),
+      activeSandboxes: workspaceSandboxManager.listActiveSandboxes(),
+      diskSummary: getWorkspacesDiskSummary(),
+    });
+  });
+
+  router.post('/admin/sandboxes/:sessionId/stop', async (c) => {
+    const sessionId = c.req.param('sessionId');
+    const db = getDb();
+    const { actorId, ipHash } = getAdminActor(c);
+    await workspaceSandboxManager.stopSession(sessionId);
+    createAuditLog(db, {
+      actorType: 'admin',
+      actorId,
+      action: 'sandbox.stop',
+      targetType: 'sandbox',
+      targetId: sessionId,
+      detail: {},
+      ipHash,
+    });
+    return c.json({ ok: true, sessionId });
+  });
+
+  router.post('/admin/sandboxes/prune', (c) => {
+    const db = getDb();
+    const { actorId, ipHash } = getAdminActor(c);
+    const wsPrune = pruneStaleWorkspacesOnDisk({
+      activeSessionIds: workspaceSandboxManager.getActiveSessionIdSet(),
+    });
+    const activeShareRows = db
+      .prepare("SELECT slug FROM shared_artifacts WHERE status != 'deleted'")
+      .all() as Array<{ slug?: string }>;
+    const activeSlugs = new Set(
+      activeShareRows
+        .map((r) => (typeof r.slug === 'string' ? r.slug.trim().toLowerCase() : ''))
+        .filter(Boolean),
+    );
+    const removedShareBundles = cleanupOrphanShareStaticBundles(activeSlugs);
+    createAuditLog(db, {
+      actorType: 'admin',
+      actorId,
+      action: 'sandbox.prune',
+      targetType: 'sandbox',
+      targetId: 'workspaces',
+      detail: {
+        removedWorkspaces: wsPrune.removedCount,
+        freedBytes: wsPrune.freedBytes,
+        removedShareBundles,
+      },
+      ipHash,
+    });
+    return c.json({
+      ok: true,
+      removedWorkspaces: wsPrune.removedCount,
+      freedBytes: wsPrune.freedBytes,
+      removedShareBundles,
+      remainingWorkspaces: wsPrune.remainingCount,
+      remainingTotalBytes: wsPrune.remainingTotalBytes,
+    });
   });
 
   return router;

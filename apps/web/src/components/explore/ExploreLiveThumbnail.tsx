@@ -117,9 +117,16 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
     return () => ro.disconnect();
   }, []);
 
-  // 拉取 + 编译（受并发队列约束；名额持有到沙箱就绪 / 失败 / 超时，从而同时限制并发挂载的 iframe）
+  const staticUrl = item.staticPreviewUrl || null;
+
+  // 拉取 + 编译（优先直出 Vite 真实静态构建产物；旧版无静态产物时受并发队列约束走离线编译）
   useEffect(() => {
     if (!mounted) return;
+    if (staticUrl) {
+      setSrcdoc('');
+      setReady(false);
+      return;
+    }
     let cancelled = false;
     let released = false;
     let releaseRequested = false;
@@ -188,7 +195,7 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
       releaseSlot();
       if (releaseSlotRef.current === releaseSlot) releaseSlotRef.current = null;
     };
-  }, [mounted, item.slug, theme]);
+  }, [mounted, item.slug, staticUrl, theme]);
 
   // 监听沙箱 ready（严格校验 event.source 与 renderToken）
   useEffect(() => {
@@ -216,10 +223,30 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
       tabIndex={-1}
       className={cn(
         'pointer-events-none absolute inset-0 z-[15] select-none overflow-hidden transition-opacity duration-300',
-        ready && srcdoc && scale > 0 ? 'opacity-100' : 'opacity-0',
+        ready && (Boolean(staticUrl) || Boolean(srcdoc)) && scale > 0 ? 'opacity-100' : 'opacity-0',
       )}
     >
-      {mounted && srcdoc && (
+      {mounted && staticUrl ? (
+        <iframe
+          ref={iframeRef}
+          title=""
+          tabIndex={-1}
+          aria-hidden="true"
+          loading="lazy"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
+          src={staticUrl}
+          onLoad={() => {
+            window.setTimeout(() => setReady(true), 140);
+          }}
+          className="pointer-events-none absolute left-0 top-0 border-0 bg-transparent"
+          style={{
+            width: THUMB_WIDTH,
+            height: THUMB_HEIGHT,
+            transform: 'scale(' + (scale || 0.001) + ')',
+            transformOrigin: 'top left',
+          }}
+        />
+      ) : mounted && srcdoc ? (
         <iframe
           ref={iframeRef}
           title=""
@@ -236,7 +263,7 @@ export function ExploreLiveThumbnail({ item }: { item: PublicShowcaseItem }) {
             transformOrigin: 'top left',
           }}
         />
-      )}
+      ) : null}
     </div>
   );
 }

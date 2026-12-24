@@ -128,6 +128,12 @@ export function getSandboxCacheDir(): string {
   return dir;
 }
 
+export function getSharesDir(): string {
+  const dir = path.join(getDataDir(), 'shares');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function isPathInsideDir(targetPath: string, rootDir: string): boolean {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);

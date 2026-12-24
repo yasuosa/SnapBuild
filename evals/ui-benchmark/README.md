@@ -37,11 +37,14 @@
 npm run build:sandbox
 
 # 2. 零 LLM 成本回归验收（自动起临时静态服务 + 真机无头 Chrome 跑完 12 场景 × 双视口）
-node evals/ui-benchmark/run-benchmark.mjs --strict
+npm run eval:benchmark
 
-# 3. 指向已运行的隔离生产服务（如 http://127.0.0.1:3199）并输出报告与截图
+# 3. 真实 Vite 工作区引擎端到端评测（指向运行中的 SnapBuild 服务）
+npm run eval:vite -- --base-url http://127.0.0.1:3001 --cases b2b-saas-dashboard-dark,ai-product-landing-bento
+
+# 4. 指向已运行的隔离生产服务（如 http://127.0.0.1:3199）并输出报告与截图
 node evals/ui-benchmark/run-benchmark.mjs --base-url http://127.0.0.1:3199 --out-dir ./tmp/bench --screenshots --strict
 
-# 4. 端到端真实 LLM 生成模式（需提供运行服务与登录态）
+# 5. 端到端真实 LLM 生成模式（需提供运行服务与登录态）
 node evals/ui-benchmark/run-benchmark.mjs --mode live --base-url http://127.0.0.1:3001 --email admin@example.com --password <pwd> --cases b2b-saas-dashboard-dark,chinese-enterprise-erp-light
 ```

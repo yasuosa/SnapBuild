@@ -19,6 +19,7 @@ import { createPreviewProxyRoutes, createWorkspaceSandboxRoutes } from './routes
 import { createSessionRoutes } from './routes/sessions.js';
 import { createSettingsRoutes } from './routes/settings.js';
 import { createShareRoutes } from './routes/shares.js';
+import { createShareStaticAssetRoutes } from './services/sandbox/shareStaticBuilder.js';
 import { createSkillRoutes } from './routes/skills.js';
 import { anonIdentityMiddleware } from './security/anonIdentity.js';
 import { userAuthMiddleware } from './security/userAuth.js';
@@ -228,6 +229,7 @@ export function createApp(): Hono {
   app.route('/api', createAdminRoutes());
 
   app.route('/', createRootVirtualAssetRoutes());
+  app.route('/', createShareStaticAssetRoutes());
   app.route('/', createPreviewProxyRoutes());
 
   app.all('/api/*', (c) => {

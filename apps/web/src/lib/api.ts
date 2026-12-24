@@ -9,8 +9,10 @@ import type {
   AdminOverviewResponse,
   AdminPaginatedResponse,
   AdminPluginHealthResponse,
+  AdminPruneSandboxesResponse,
   AdminRestartPluginResponse,
   AdminRunItem,
+  AdminSandboxesResponse,
   AdminSettingsResponse,
   AdminShareItem,
   AdminSharePreviewResponse,
@@ -93,6 +95,10 @@ import type {
   TestProviderResponse,
   TestSpeechServiceConfigRequest,
   ToggleShareLikeResponse,
+  WorkspaceEnvEntry,
+  WorkspaceEnvResponse,
+  WorkspaceSqliteDatabasesResponse,
+  WorkspaceSqliteTablePreview,
   UpdateImageServiceConfigRequest,
   UpdateInstalledPluginRequest,
   UpdateMcpServerRequest,
@@ -223,6 +229,43 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(body),
       },
+    );
+  },
+
+  getWorkspaceEnv(sessionId: string): Promise<WorkspaceEnvResponse> {
+    return requestJson<WorkspaceEnvResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/env`,
+    );
+  },
+
+  updateWorkspaceEnv(
+    sessionId: string,
+    entries: WorkspaceEnvEntry[],
+  ): Promise<WorkspaceEnvResponse> {
+    return requestJson<WorkspaceEnvResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/env`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ entries }),
+      },
+    );
+  },
+
+  listWorkspaceDatabases(sessionId: string): Promise<WorkspaceSqliteDatabasesResponse> {
+    return requestJson<WorkspaceSqliteDatabasesResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/databases`,
+    );
+  },
+
+  queryWorkspaceDatabaseTable(
+    sessionId: string,
+    file: string,
+    table: string,
+    limit = 50,
+  ): Promise<WorkspaceSqliteTablePreview> {
+    const qs = new URLSearchParams({ file, table, limit: String(limit) }).toString();
+    return requestJson<WorkspaceSqliteTablePreview>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/databases/table?${qs}`,
     );
   },
 
@@ -1117,6 +1160,23 @@ export const api = {
 
   getAdminPluginsHealth(): Promise<AdminPluginHealthResponse> {
     return requestJson<AdminPluginHealthResponse>('/api/admin/plugins/health');
+  },
+
+  getAdminSandboxes(): Promise<AdminSandboxesResponse> {
+    return requestJson<AdminSandboxesResponse>('/api/admin/sandboxes');
+  },
+
+  stopAdminSandbox(sessionId: string): Promise<{ ok: true; sessionId: string }> {
+    return requestJson<{ ok: true; sessionId: string }>(
+      `/api/admin/sandboxes/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST' },
+    );
+  },
+
+  pruneAdminSandboxes(): Promise<AdminPruneSandboxesResponse> {
+    return requestJson<AdminPruneSandboxesResponse>('/api/admin/sandboxes/prune', {
+      method: 'POST',
+    });
   },
 
   restartAdminPlugin(pluginId: string): Promise<AdminRestartPluginResponse> {
