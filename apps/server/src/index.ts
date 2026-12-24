@@ -13,6 +13,7 @@ import { cleanupExpiredOrphanAttachments } from './services/attachmentService.js
 import { restoreInstalledPlugins } from './services/marketplaceService.js';
 import { opsScheduler } from './services/opsScheduler.js';
 import { fullstackRuntimeManager } from './services/runtime/runtimeManager.js';
+import { workspaceSandboxManager } from './services/sandbox/workspaceSandboxManager.js';
 import { syncBuiltinSkills } from './services/skillService.js';
 import { stopVerifyBuildService } from './services/verifyBuild.js';
 import { loadEnvLocal, resolveProjectRoot } from './utils/paths.js';
@@ -48,6 +49,12 @@ async function bootstrap(): Promise<void> {
     },
   );
 
+  server.on('upgrade', (req, socket, head) => {
+    if (!workspaceSandboxManager.handleWebSocketUpgrade(req, socket, head)) {
+      socket.destroy();
+    }
+  });
+
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) {
@@ -61,6 +68,7 @@ async function bootstrap(): Promise<void> {
         mcpManager.shutdownAll(),
         pluginWorkerRunner.shutdownAll(),
         fullstackRuntimeManager.stopAll(),
+        workspaceSandboxManager.stopAll(),
         stopVerifyBuildService(),
       ]).finally(() => {
         try {

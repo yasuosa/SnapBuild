@@ -10,6 +10,23 @@ const resolvePackagesSchema = z.object({
   specifiers: z.array(z.string().trim().min(1).max(180)).min(1).max(15),
 });
 
+const PKG_RATE_WINDOW_MS = 60_000;
+const PKG_RATE_LIMIT_PER_IP = 30;
+const pkgRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function assertPkgRateLimit(clientKey: string): void {
+  const now = Date.now();
+  const cur = pkgRateBuckets.get(clientKey);
+  if (!cur || now >= cur.resetAt) {
+    pkgRateBuckets.set(clientKey, { count: 1, resetAt: now + PKG_RATE_WINDOW_MS });
+    return;
+  }
+  if (cur.count >= PKG_RATE_LIMIT_PER_IP) {
+    throw new AppError(429, 'RATE_LIMITED', '旧版依赖解析请求过于频繁，请稍后再试');
+  }
+  cur.count += 1;
+}
+
 const SUBRESOURCE_ERROR_HEADERS: Record<string, string> = {
   'Content-Type': 'application/octet-stream',
   'X-Content-Type-Options': 'nosniff',
@@ -22,9 +39,14 @@ export function createPackageRoutes(): Hono {
   const router = new Hono();
 
   /**
-   * 公开按需解析并打包浏览器端 npm 依赖（预览工作台与公开分享页 /s/:slug 共用）。
+   * 兼容旧版离线快照的按需依赖解析端点（附带单 IP 限流护栏，新会话默认使用真实工作区 Vite 沙箱）。
    */
   router.post('/public/pkg/resolve', async (c) => {
+    const clientIp =
+      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+      c.req.header('x-real-ip')?.trim() ||
+      'local';
+    assertPkgRateLimit(clientIp);
     const body = await c.req.json().catch(() => null);
     const parsed = resolvePackagesSchema.safeParse(body);
     if (!parsed.success) {

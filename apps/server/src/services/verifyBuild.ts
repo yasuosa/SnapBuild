@@ -63,90 +63,11 @@ export interface VerifyBuildResult {
   resolvedDynamicPackages?: string[];
 }
 
-const NEUTRAL_UI_SYMBOLS = new Set([
-  '✓',
-  '✔',
-  '✕',
-  '✖',
-  '✗',
-  '⚠',
-  '⚡',
-  '★',
-  '☆',
-  '♥',
-  '❤',
-  '•',
-  '·',
-  '→',
-  '←',
-  '↑',
-  '↓',
-  '▲',
-  '▼',
-  '▶',
-  '◀',
-  '●',
-  '○',
-  '■',
-  '□',
-  '◆',
-  '◇',
-  '©',
-  '®',
-  '™',
-  'ℹ',
-  '⚙',
-  '✦',
-  '✧',
-  '✳',
-  '✴',
-]);
-
 const SANDBOX_ORIGIN_GUARD_RE =
   /(?:location\.origin\s*===?\s*['"]null['"]|location\.protocol\s*===?\s*['"]about:['"]|__SNAP_SANDBOX__|window\.origin\s*===?\s*['"]null['"])/i;
 
 const LOOPBACK_URL_RE = /(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?\b/i;
 const NETWORK_CALL_RE = /\b(?:fetch|EventSource|WebSocket)\s*\(/;
-const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
-const TEXT_STROKE_RE = /(?:-webkit-text-stroke|WebkitTextStroke|(?<![a-zA-Z-])text-stroke)\s*[:=]/i;
-const STUB_PLACEHOLDER_RE =
-  /(?:敬请期待|即将上线|功能开发中|暂未开放|\bComing\s+Soon\b|\bUnder\s+Construction\b|\b(?:TODO|FIXME)\s*[:：])/i;
-const EMPTY_ONCLICK_RE = /\bonClick\s*=\s*\{\s*\(\s*\)\s*=>\s*\{\s*\}\s*\}/;
-const LARGE_SVG_CLASS_RE =
-  /\b(?:w-full|h-full|aspect-(?:\[[^\]]+\]|\w+)|[wh]-(?:48|52|56|60|64|72|80|96|\[(?:1[89]\d|[2-9]\d{2}|\d{4})px\]))\b/;
-
-function isLargeInlineSvgTag(attrs: string): boolean {
-  if (LARGE_SVG_CLASS_RE.test(attrs)) {
-    return true;
-  }
-  const vbMatch = /\bviewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(attrs);
-  if (vbMatch) {
-    const vbW = Number(vbMatch[1]);
-    const vbH = Number(vbMatch[2]);
-    if ((Number.isFinite(vbW) && vbW >= 180) || (Number.isFinite(vbH) && vbH >= 180)) {
-      return true;
-    }
-  }
-  const wMatch = /\bwidth\s*=\s*(?:["'](\d+)(?:px)?["']|\{\s*(\d+)\s*\})/i.exec(attrs);
-  const hMatch = /\bheight\s*=\s*(?:["'](\d+)(?:px)?["']|\{\s*(\d+)\s*\})/i.exec(attrs);
-  const w = Number(wMatch?.[1] ?? wMatch?.[2] ?? 0);
-  const h = Number(hMatch?.[1] ?? hMatch?.[2] ?? 0);
-  return w >= 180 || h >= 180;
-}
-
-function countSvgScenePrimitives(svgBody: string): number {
-  const withoutDefs = svgBody
-    .replace(/<(?:defs|pattern|clipPath|mask)\b[\s\S]*?<\/(?:defs|pattern|clipPath|mask)>/gi, ' ');
-  const directMatches = withoutDefs.match(
-    /<(?:rect|circle|ellipse|polygon|polyline|path|line)\b/gi,
-  );
-  let count = directMatches ? directMatches.length : 0;
-  // 捕获用 Array.from(...).map(...) 批量生成点阵/火柴人几何图元的写法
-  if (/\.map\s*\(/.test(withoutDefs) && /<(?:circle|rect|ellipse|polygon|line|path)\b/i.test(withoutDefs)) {
-    count += 8;
-  }
-  return count;
-}
 
 export interface StaticQualityCheckOptions {
   autoFormattedPaths?: ReadonlySet<string>;
@@ -168,12 +89,6 @@ function stripJsComments(source: string): string {
   return source
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
     .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
-}
-
-function extractPictorialEmojis(text: string): string[] {
-  const matches = text.match(/\p{Extended_Pictographic}/gu);
-  if (!matches) return [];
-  return matches.filter((ch) => !NEUTRAL_UI_SYMBOLS.has(ch));
 }
 
 function hasCodeCompressionSignal(cleaned: string, filePath: string): boolean {
@@ -283,7 +198,7 @@ export function detectMinifiedCodeFile(filePath: string, content: string): Minif
  */
 export function runStaticQualityChecks(
   fileMap: Map<string, string>,
-  resolvedEntry: string,
+  _resolvedEntry: string,
   backendStack: BackendStack,
   qualityMode: VerifyQualityMode = 'warn_only',
   optionsOrAutoFormatted?: ReadonlySet<string> | StaticQualityCheckOptions,
@@ -311,37 +226,11 @@ export function runStaticQualityChecks(
     }
   };
 
-  // 用于 emoji-as-media、真实媒体资产与中文排版跨文件聚合
-  const distinctPictorialEmojis = new Set<string>();
-  const largeDisplayEmojiHits: string[] = [];
-  const mediaFieldEmojiHits: string[] = [];
-  const svgSceneHits: string[] = [];
-  const cjkStrokeHits: string[] = [];
-  const stubIncompleteHits: string[] = [];
-  let workspaceHasCjk = false;
-  let workspaceHasSnapAsset = false;
-
-  for (const content of fileMap.values()) {
-    if (!workspaceHasCjk && CJK_CHAR_RE.test(content)) {
-      workspaceHasCjk = true;
-    }
-    if (!workspaceHasSnapAsset && content.includes('/__snap_asset__/')) {
-      workspaceHasSnapAsset = true;
-    }
-  }
-
-  // 用于硬边框密度 & 根背景检测
-  let totalBoxBorders = 0;
-  let totalContainers = 0;
-  let hasAnyExplicitBackground = false;
-
   for (const [filePath, content] of fileMap.entries()) {
     const lower = filePath.toLowerCase();
     const isCodeFile = /\.(?:tsx|ts|jsx|js|mjs|vue|html)$/i.test(lower);
-    const isCssFile = lower.endsWith('.css');
-    const isMarkupFile = /\.(?:tsx|jsx|vue|html)$/i.test(lower);
 
-    // 1. 单行压缩 / 畸形密排文件守卫（避免误伤正常多行 Tailwind 长行，并精确报告违规行号）
+    // 1. 单行压缩 / 畸形密排文件守卫（避免整文件压缩成单行影响可读性与维护）
     const minifiedCheck = detectMinifiedCodeFile(filePath, content);
     if (minifiedCheck.isMinified) {
       const lineLocHint =
@@ -359,7 +248,7 @@ export function runStaticQualityChecks(
       );
     }
 
-    // 2. 全栈离线沙箱 CSP 违规 fetch 守卫
+    // 2. 旧版离线沙箱直连回环地址提醒（Phase 1 全面切换至真实 Vite 代理后将完全消除）
     if (isCodeFile) {
       const uncommented = stripJsComments(content);
       if (
@@ -373,225 +262,11 @@ export function runStaticQualityChecks(
         );
         const lineHint = hitLineIdx >= 0 ? `:${hitLineIdx + 1}` : '';
         pushBlockingOrWarn(
-          `[QUALITY:CSP_FETCH] ${filePath}${lineHint} 直接向 localhost/127.0.0.1 发起网络请求但缺少离线沙箱检测，将在预览沙箱触发 CSP connect-src 'none' 报错。请在调用 fetch 前先判断 const IS_OFFLINE_SANDBOX = typeof window !== 'undefined' && (window.location.origin === 'null' || window.location.protocol === 'about:' || Boolean((window as unknown as Record<string, unknown>).__SNAP_SANDBOX__)); 并在沙箱内直接返回内存 Mock 数据。`,
+          `[QUALITY:CSP_FETCH] ${filePath}${lineHint} 直接向 localhost/127.0.0.1 发起网络请求，请改用相对路径 /api/... 或适配运行态接口地址。`,
           backendStack !== 'none',
         );
       }
     }
-
-    // 3. Emoji 充当大图/产品图/头像守卫
-    if (isCodeFile) {
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i] ?? '';
-        const emojis = extractPictorialEmojis(line);
-        if (emojis.length === 0) continue;
-        for (const e of emojis) {
-          distinctPictorialEmojis.add(e);
-        }
-
-        const prevLine = i > 0 ? (lines[i - 1] ?? '') : '';
-        const largeTextRe = /\btext-(?:[3-9]xl|\[(?:3[2-9]|[4-9]\d|\d{3})px\])\b/;
-        if (
-          largeTextRe.test(line) ||
-          (largeTextRe.test(prevLine) && /^\s*(?:<span[^>]*>)?\p{Extended_Pictographic}/u.test(line))
-        ) {
-          if (largeDisplayEmojiHits.length < 4) {
-            largeDisplayEmojiHits.push(`${filePath}:${i + 1}(${emojis[0]})`);
-          }
-        }
-
-        if (
-          /\b(?:image|img|photo|avatar|cover|thumbnail|thumb|poster|banner|picture|emojiIcon)\s*[:=]\s*['"`][^'"`\n]*\p{Extended_Pictographic}/iu.test(
-            line,
-          )
-        ) {
-          if (mediaFieldEmojiHits.length < 6) {
-            mediaFieldEmojiHits.push(`${filePath}:${i + 1}(${emojis[0]})`);
-          }
-        }
-      }
-    }
-
-    // 4. Recharts ResponsiveContainer 无明确父高度塌陷守卫
-    if (isCodeFile && /\bResponsiveContainer\b/.test(content)) {
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i] ?? '';
-        const rcIdx = line.indexOf('<ResponsiveContainer');
-        if (rcIdx === -1) continue;
-
-        // 读取可能跨行的 <ResponsiveContainer ...> 开始标签
-        let tagSlice = line.slice(rcIdx);
-        for (let k = 1; k <= 3 && !tagSlice.includes('>') && i + k < lines.length; k++) {
-          tagSlice += ' ' + (lines[i + k] ?? '');
-        }
-        const closeAngle = tagSlice.indexOf('>');
-        const openTag = closeAngle !== -1 ? tagSlice.slice(0, closeAngle + 1) : tagSlice;
-
-        const hasNumericHeightProp =
-          /\bheight\s*=\s*(?:\{\s*\d+(?:\.\d+)?\s*\}|["']\d+(?:px)?["'])/.test(openTag);
-        if (hasNumericHeightProp) continue;
-
-        // 检查直接父容器（向上回溯至最近一层非自闭合外层容器，避免被祖父级 min-h-screen 误判放行）
-        let parentContext = '';
-        for (let back = 1; back <= 4 && i - back >= 0; back++) {
-          const prev = lines[i - back] ?? '';
-          parentContext = `${prev}\n${parentContext}`;
-          if (/<(?:div|section|article|main|aside|figure|card)\b/i.test(prev)) {
-            break;
-          }
-        }
-        const hasExplicitParentHeight =
-          /(?<![-\w])(?:h-(?:\d+(?:\.\d+)?|\[[^\]]+\]|screen|dvh|svh)|min-h-(?:\d+|\[[^\]]+\])|aspect-(?:\w+|\[[^\]]+\]))(?![-\w])/.test(
-            parentContext,
-          ) || /\bheight\s*:\s*(?:\d+|['"]\d+(?:\.\d+)?(?:px|rem|em|vh)['"])/.test(parentContext);
-
-        if (!hasExplicitParentHeight) {
-          qualityWarnings.push(
-            `[QUALITY:RECHARTS_HEIGHT] ${filePath}:${i + 1} 使用 <ResponsiveContainer> 但未检测到明确高度，预览时图表高度可能塌陷为 0。请为直接父容器设置固定高度（如 className="h-72 w-full min-w-0"）或传入数值高度（如 height={280}）。`,
-          );
-        }
-      }
-    }
-
-    // 5a. 根背景存在性检测（扫描入口与所有 CSS）
-    if (filePath === resolvedEntry || isCssFile) {
-      if (
-        /\bbg-(?:background|card|surface|canvas|zinc|slate|gray|neutral|stone|white|black|amber|orange|rose|emerald|teal|indigo|violet|blue|sky|cyan|red|yellow|lime|green|purple|pink|fuchsia|gradient|\[)/i.test(
-          content,
-        ) ||
-        /\bbackground(?:-color)?\s*:/i.test(content)
-      ) {
-        hasAnyExplicitBackground = true;
-      }
-    }
-
-    // 5b. 过度盒状硬边框密度提示（仅统计完整盒边框 token，排除单边 border-b/t/l/r 与颜色 token）
-    if (isMarkupFile) {
-      const containerMatches = content.match(/<(?:div|section|article|aside|li|main|header|footer)\b/gi);
-      totalContainers += containerMatches ? containerMatches.length : 0;
-
-      for (const m of content.matchAll(/\b(?:className|class)\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g)) {
-        const cls = m[1] ?? m[2] ?? m[3] ?? '';
-        const tokens = cls.split(/\s+/);
-        for (const rawTok of tokens) {
-          const baseTok = rawTok.includes(':') ? rawTok.slice(rawTok.lastIndexOf(':') + 1) : rawTok;
-          if (baseTok === 'border' || baseTok === 'border-2' || baseTok === 'border-4') {
-            totalBoxBorders += 1;
-          }
-        }
-      }
-    }
-
-    // 6. 大尺寸手绘内联 <svg> 场景/插画假写真门禁（排除 d3 图表与 <=5 图元的极简品牌标/波浪线）
-    if (isMarkupFile && content.includes('<svg') && !/\bfrom\s+['"]d3['"]/.test(content)) {
-      const svgRe = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/gi;
-      let svgMatch: RegExpExecArray | null;
-      while ((svgMatch = svgRe.exec(content)) !== null) {
-        const attrs = svgMatch[1] ?? '';
-        const body = svgMatch[2] ?? '';
-        if (!isLargeInlineSvgTag(attrs)) continue;
-        const primCount = countSvgScenePrimitives(body);
-        if (primCount >= 6) {
-          if (svgSceneHits.length < 4) {
-            svgSceneHits.push(`${filePath}(${primCount}个图元)`);
-          }
-          break;
-        }
-      }
-    }
-
-    // 7. 中文大标题 -webkit-text-stroke 描边门禁（会导致中文笔画黏连发糊）
-    if ((isCodeFile || isCssFile) && workspaceHasCjk && TEXT_STROKE_RE.test(content)) {
-      if (cjkStrokeHits.length < 4) {
-        cjkStrokeHits.push(filePath);
-      }
-    }
-
-    // 8. 半成品占位符（敬请期待/TODO/空 onClick）门禁
-    if (isMarkupFile) {
-      const uncommented = stripJsComments(content);
-      const stubMatch = STUB_PLACEHOLDER_RE.exec(uncommented);
-      if (stubMatch && stubIncompleteHits.length < 4) {
-        stubIncompleteHits.push(`${filePath}(发现占位文案「${stubMatch[0]}」)`);
-      } else if (EMPTY_ONCLICK_RE.test(uncommented) && stubIncompleteHits.length < 4) {
-        stubIncompleteHits.push(`${filePath}(存在空实现 onClick={() => {}})`);
-      }
-    }
-  }
-
-  if (svgSceneHits.length > 0) {
-    pushBlockingOrWarn(
-      `[QUALITY:SVG_SCENE_ART] 检测到在 ${svgSceneHits.join('、')} 中手绘大尺寸内联 <svg> 场景/插画充当主视觉或配图，极易呈现廉价简笔画质感。严禁手绘 SVG 冒充照片或海报：请改用 generate_image / search_stock_image 生成真实摄影图（/__snap_asset__/...）或已预生成的真实图片并配合 object-cover 渲染，小图标统一用 lucide-react。`,
-      true,
-    );
-  }
-
-  if (cjkStrokeHits.length > 0) {
-    pushBlockingOrWarn(
-      `[QUALITY:CJK_TYPOGRAPHY] 检测到在中文页面 ${cjkStrokeHits.join('、')} 中使用了 -webkit-text-stroke / text-stroke 文字描边，会导致中文笔画黏连发糊。请移除文字描边属性，改用高对比纯色填充、字重与 tracking-tight text-balance 建立视觉层级。`,
-      true,
-    );
-  }
-
-  if (stubIncompleteHits.length > 0) {
-    pushBlockingOrWarn(
-      `[QUALITY:STUB_INCOMPLETE] 检测到半成品占位实现：${stubIncompleteHits.join('、')}。请补齐真实可用的功能逻辑、丰满数据与状态反馈，彻底消除空按钮与「敬请期待/TODO」占位符。`,
-      true,
-    );
-  }
-
-  if (
-    options.hasMediaServiceConfigured &&
-    options.expectsRealPhotography &&
-    options.allowMediaMissingBlock &&
-    !workspaceHasSnapAsset
-  ) {
-    pushBlockingOrWarn(
-      `[QUALITY:MEDIA_MISSING] 当前站点已配置真实生图/图库服务且本品类属于强视觉摄影场景，但工作区尚未使用任何真实图片（/__snap_asset__/...）。请立即在同一轮并行调用 2~3 次 generate_image（或 search_stock_image）生成高质量摄影图并写入 Hero 与核心展示卡片的 <img src="..." className="object-cover" />，完成后重新调用 verify_build。`,
-      true,
-    );
-  }
-
-  if (options.techAuthenticitySpec && options.allowTechAuthenticityBlock) {
-    const combinedCode = Array.from(fileMap.entries())
-      .filter(([p]) => /\.(?:tsx|ts|jsx|js|mjs|vue|html)$/i.test(p))
-      .map(([, c]) => stripJsComments(c))
-      .join('\n');
-    const hasAuthenticTechSignal = options.techAuthenticitySpec.requiredSignals.some((re) =>
-      re.test(combinedCode),
-    );
-    if (!hasAuthenticTechSignal) {
-      pushBlockingOrWarn(
-        `[QUALITY:TECH_AUTHENTICITY] 当前需求属于「${options.techAuthenticitySpec.label}」专业技术场景，但工作区源码未检测到对应的真实图形/引擎实现（严禁用平面 <img> 套 CSS 旋转、静态方块或手绘简笔画敷衍）。${options.techAuthenticitySpec.guidance}`,
-        true,
-      );
-    }
-  }
-
-  if (
-    largeDisplayEmojiHits.length >= 1 ||
-    mediaFieldEmojiHits.length >= 3 ||
-    distinctPictorialEmojis.size >= 6
-  ) {
-    const samples = Array.from(distinctPictorialEmojis).slice(0, 6).join(' ');
-    const locs = [...largeDisplayEmojiHits, ...mediaFieldEmojiHits].slice(0, 4).join('、');
-    qualityWarnings.push(
-      `[QUALITY:EMOJI_MEDIA] 检测到使用裸 Emoji（${samples}）充当视觉展示或配图${locs ? `（${locs}）` : ''}。建议改用真实摄影图片（generate_image / /__snap_asset__/...）、/placeholder.svg 或 lucide-react 图标以提升专业质感。`,
-    );
-  }
-
-  if (resolvedEntry && !hasAnyExplicitBackground) {
-    qualityWarnings.push(
-      `[QUALITY:ROOT_BG] 入口文件 ${resolvedEntry} 及样式表未检测到显式页面底色，建议为根容器补充明确背景（如 bg-background 或主题底色）防止默认白底穿帮。`,
-    );
-  }
-
-  if (totalBoxBorders >= 18 && totalContainers > 0 && totalBoxBorders / totalContainers > 0.35) {
-    qualityWarnings.push(
-      `[QUALITY:BORDER_DENSITY] 页面包含较多全盒状硬边框（${totalBoxBorders} 处边框 / ${totalContainers} 个容器），建议改用背景表面阶梯、留白与柔和阴影表达层次，减少框套框线框感。`,
-    );
   }
 
   return { qualityErrors, qualityWarnings };

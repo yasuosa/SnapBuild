@@ -1,7 +1,7 @@
 import { AppError } from '../utils/httpError.js';
 
-export const MAX_FILE_BYTES = 200 * 1024;
-export const MAX_FILES_PER_VERSION = 40;
+export const MAX_FILE_BYTES = 1024 * 1024;
+export const MAX_FILES_PER_VERSION = 200;
 
 const ALLOWED_EXTENSIONS = new Set([
   '.tsx',
@@ -9,24 +9,60 @@ const ALLOWED_EXTENSIONS = new Set([
   '.jsx',
   '.js',
   '.mjs',
+  '.cjs',
   '.vue',
+  '.svelte',
   '.html',
   '.css',
+  '.scss',
+  '.sass',
+  '.less',
   '.json',
   '.py',
   '.go',
   '.mod',
+  '.sum',
   '.txt',
   '.md',
+  '.mdx',
   '.toml',
   '.yaml',
   '.yml',
+  '.svg',
+  '.glsl',
+  '.vert',
+  '.frag',
+  '.wgsl',
+  '.sql',
+  '.prisma',
+  '.graphql',
+  '.gql',
+  '.csv',
+  '.xml',
+  '.sh',
+  '.ini',
+  '.conf',
+  '.env',
+]);
+
+const ALLOWED_EXACT_BASENAMES = new Set([
+  '.env.example',
+  '.gitignore',
+  '.npmrc',
+  '.prettierrc',
+  '.eslintrc',
+  '.editorconfig',
+  'dockerfile',
+  'makefile',
+  'procfile',
+  'license',
+  'readme',
 ]);
 
 function isAllowedFilename(normalizedPath: string): boolean {
   const lower = normalizedPath.toLowerCase();
   const baseName = lower.slice(lower.lastIndexOf('/') + 1);
-  if (baseName === '.env.example') {
+  if (ALLOWED_EXACT_BASENAMES.has(baseName)) {
     return true;
   }
   const dotIdx = baseName.lastIndexOf('.');

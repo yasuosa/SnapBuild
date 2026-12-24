@@ -1,0 +1,1959 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import type { Duplex } from 'node:stream';
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  BackendStack,
+  FrontendStack,
+  WorkspaceSandboxCapabilities,
+  WorkspaceSandboxEngineMode,
+  WorkspaceSandboxExecResult,
+  WorkspaceSandboxLogEntry,
+  WorkspaceSandboxProviderKind,
+  WorkspaceSandboxStatus,
+  WorkspaceSandboxStatusResponse,
+} from '@snapbuild/shared';
+import { getSession, getVersion, getVersionFiles } from '../../db/repositories.js';
+import { MAX_FILE_BYTES, sanitizeFilePath } from '../../security/pathSanitizer.js';
+import { AppError } from '../../utils/httpError.js';
+import {
+  getSandboxCacheDir,
+  getWorkspacesDir,
+  isPathInsideDir,
+} from '../../utils/paths.js';
+import {
+  buildSafeSandboxEnv,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS,
+  resolveSafeWorkspaceCwd,
+  truncateExecOutput,
+  validateSandboxCommand,
+} from './commandGuard.js';
+import type {
+  SandboxBuildCheckResult,
+  SandboxExecOptions,
+  SandboxProvider,
+} from './types.js';
+import {
+  ensureWorkspaceScaffold,
+  getBaseTemplatePackageJson,
+} from './workspaceTemplates.js';
+
+const DEFAULT_MAX_WORKSPACES = 6;
+const SANDBOX_IDLE_TTL_MS = 30 * 60 * 1000;
+const MAX_LOG_ENTRIES = 300;
+const VITE_STARTUP_TIMEOUT_MS = 25_000;
+const BACKEND_STARTUP_TIMEOUT_MS = 20_000;
+const NPM_INSTALL_TIMEOUT_MS = 90_000;
+const DEFAULT_PRIMARY_REGISTRY = 'https://registry.npmmirror.com';
+const FALLBACK_PUBLIC_REGISTRY = 'https://registry.npmjs.org';
+const DEPS_HASH_FILENAME = '.snapbuild-deps-hash';
+const SKIP_SYNC_DIRS = new Set(['node_modules', 'dist', '.git', '.vite', '__pycache__', '.venv']);
+const TEXT_SOURCE_EXTS = new Set([
+  '.tsx',
+  '.ts',
+  '.jsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.vue',
+  '.svelte',
+  '.html',
+  '.css',
+  '.scss',
+  '.sass',
+  '.less',
+  '.json',
+  '.py',
+  '.go',
+  '.mod',
+  '.sum',
+  '.txt',
+  '.md',
+  '.mdx',
+  '.toml',
+  '.yaml',
+  '.yml',
+  '.svg',
+  '.glsl',
+  '.vert',
+  '.frag',
+  '.wgsl',
+  '.sql',
+  '.prisma',
+  '.graphql',
+  '.gql',
+  '.csv',
+  '.xml',
+  '.sh',
+  '.ini',
+  '.conf',
+]);
+
+interface ManagedWorkspaceSandbox {
+  sessionId: string;
+  ownerId: string;
+  versionId: string | null;
+  proxyToken: string;
+  workDir: string;
+  frontendDir: string;
+  backendDir: string | null;
+  frontendPrefix: string;
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  providerKind: WorkspaceSandboxProviderKind;
+  status: WorkspaceSandboxStatus;
+  vitePort: number | null;
+  backendPort: number | null;
+  startedAt: number | null;
+  lastAccessAt: number;
+  expiresAt: number;
+  errorMessage: string | null;
+  logs: WorkspaceSandboxLogEntry[];
+  stopHandles: (() => Promise<void>) | null;
+  isBackendAlive: (() => boolean) | null;
+  isViteAlive: (() => boolean) | null;
+}
+
+function checkCmd(cmd: string, args: string[]): boolean {
+  try {
+    execFileSync(cmd, args, { stdio: 'ignore', timeout: 2500, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function allocateLoopbackPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      srv.close(() => {
+        if (port > 0) resolve(port);
+        else reject(new Error('无法分配回环端口'));
+      });
+    });
+  });
+}
+
+async function waitForPortOpen(port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      const timer = setTimeout(() => {
+        sock.destroy();
+        resolve(false);
+      }, 350);
+      sock.once('connect', () => {
+        clearTimeout(timer);
+        sock.destroy();
+        resolve(true);
+      });
+      sock.once('error', () => {
+        clearTimeout(timer);
+        sock.destroy();
+        resolve(false);
+      });
+    });
+    if (ok) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
+function killProcessTree(proc: ChildProcess | null | undefined): void {
+  if (!proc || proc.killed) return;
+  try {
+    if (process.platform === 'win32' && proc.pid) {
+      execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        timeout: 4000,
+        windowsHide: true,
+      });
+    } else {
+      proc.kill('SIGKILL');
+    }
+  } catch {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function findNpmCliScript(): string | null {
+  const execDir = path.dirname(process.execPath);
+  const candidates = [
+    path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.resolve(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+function getConfiguredRegistries(): string[] {
+  const custom = process.env.SNAPBUILD_NPM_REGISTRY?.trim();
+  const primary =
+    custom && /^https?:\/\/[a-zA-Z0-9._:/-]+$/.test(custom)
+      ? custom.replace(/\/+$/, '')
+      : DEFAULT_PRIMARY_REGISTRY;
+  return primary === FALLBACK_PUBLIC_REGISTRY ? [primary] : [primary, FALLBACK_PUBLIC_REGISTRY];
+}
+
+function computeDepsHash(pkgJsonPath: string): string {
+  if (!fs.existsSync(pkgJsonPath)) return '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const canonical = JSON.stringify({
+      dependencies: Object.entries(parsed.dependencies ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+      devDependencies: Object.entries(parsed.devDependencies ?? {}).sort(([a], [b]) =>
+        a.localeCompare(b),
+      ),
+    });
+    return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+  } catch {
+    return '';
+  }
+}
+
+async function runNpmInstall(
+  cwd: string,
+  extraArgs: string[],
+  onLog?: (line: string, stream: 'stdout' | 'stderr') => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const npmCacheDir = path.join(getSandboxCacheDir(), 'npm-cache');
+  fs.mkdirSync(npmCacheDir, { recursive: true });
+  const npmCli = findNpmCliScript();
+  const registries = getConfiguredRegistries();
+
+  let lastErr: Error | null = null;
+  for (const registry of registries) {
+    const args = [
+      'install',
+      '--no-audit',
+      '--no-fund',
+      '--legacy-peer-deps',
+      '--prefer-offline',
+      `--registry=${registry}`,
+      ...extraArgs,
+    ];
+    const env = buildSafeSandboxEnv({
+      npm_config_cache: npmCacheDir,
+      npm_config_ignore_scripts: 'false',
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('npm install 已取消'));
+          return;
+        }
+        const child = npmCli
+          ? spawn(process.execPath, [npmCli, ...args], {
+              cwd,
+              env,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            })
+          : spawn(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, {
+              cwd,
+              env,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+              shell: process.platform === 'win32',
+            });
+
+        let stderr = '';
+        let stdout = '';
+        const onAbort = () => {
+          killProcessTree(child);
+          reject(new Error('npm install 已取消'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        const timer = setTimeout(() => {
+          killProcessTree(child);
+          reject(new Error(`npm install 超时（${NPM_INSTALL_TIMEOUT_MS / 1000}s）`));
+        }, NPM_INSTALL_TIMEOUT_MS);
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          const s = chunk.toString('utf8');
+          if (stdout.length < 4000) stdout += s;
+          onLog?.(s, 'stdout');
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          const s = chunk.toString('utf8');
+          if (stderr.length < 4000) stderr += s;
+          onLog?.(s, 'stderr');
+        });
+        child.once('error', (err) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          if (code === 0) resolve();
+          else {
+            const detail = (stderr || stdout).trim().split(/\r?\n/).slice(-5).join(' | ');
+            reject(new Error(`npm install 失败 (code=${code ?? 'null'}): ${detail}`));
+          }
+        });
+      });
+      return;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (signal?.aborted) break;
+    }
+  }
+  throw lastErr ?? new Error('npm install 失败');
+}
+
+function fastCloneNodeModules(srcDir: string, destDir: string): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  if (process.platform === 'linux') {
+    execFileSync('cp', ['-al', `${srcDir}/.`, destDir], {
+      stdio: 'ignore',
+      timeout: 30_000,
+    });
+    return;
+  }
+  if (process.platform === 'win32') {
+    // robocopy 退出码 0..7 均表示成功
+    try {
+      execFileSync(
+        'robocopy',
+        [srcDir, destDir, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS', '/NP', '/MT:16'],
+        { stdio: 'ignore', timeout: 60_000, windowsHide: true },
+      );
+      return;
+    } catch (err: unknown) {
+      const code = (err as { status?: number })?.status;
+      if (typeof code === 'number' && code >= 0 && code <= 7) {
+        return;
+      }
+    }
+  }
+  fs.cpSync(srcDir, destDir, { recursive: true, force: true });
+}
+
+const baseTemplateLocks = new Map<string, Promise<string>>();
+
+async function ensureBaseTemplateNodeModules(
+  frontendStack: FrontendStack,
+  signal?: AbortSignal,
+): Promise<{ dir: string; baseDepsHash: string; basePkgNames: Set<string> }> {
+  const stackKey =
+    frontendStack === 'vue-ts'
+      ? 'vue-ts'
+      : frontendStack === 'html'
+        ? 'html'
+        : 'react-ts';
+  const baseDir = path.join(getSandboxCacheDir(), `base-${stackKey}`);
+  const basePkg = getBaseTemplatePackageJson(
+    stackKey === 'vue-ts' ? 'vue-ts' : stackKey === 'html' ? 'html' : 'react-ts',
+    `base-${stackKey}`,
+  ) as { dependencies: Record<string, string>; devDependencies: Record<string, string> };
+  const basePkgNames = new Set([
+    ...Object.keys(basePkg.dependencies ?? {}),
+    ...Object.keys(basePkg.devDependencies ?? {}),
+  ]);
+  const pkgPath = path.join(baseDir, 'package.json');
+  const markerPath = path.join(baseDir, 'node_modules', DEPS_HASH_FILENAME);
+
+  fs.mkdirSync(baseDir, { recursive: true });
+  const expectedPkgStr = `${JSON.stringify(basePkg, null, 2)}\n`;
+  if (!fs.existsSync(pkgPath) || fs.readFileSync(pkgPath, 'utf8') !== expectedPkgStr) {
+    fs.writeFileSync(pkgPath, expectedPkgStr, 'utf8');
+  }
+  const baseDepsHash = computeDepsHash(pkgPath);
+
+  if (
+    fs.existsSync(markerPath) &&
+    fs.readFileSync(markerPath, 'utf8').trim() === baseDepsHash
+  ) {
+    return { dir: baseDir, baseDepsHash, basePkgNames };
+  }
+
+  const existing = baseTemplateLocks.get(stackKey);
+  if (existing) {
+    await existing;
+    return { dir: baseDir, baseDepsHash, basePkgNames };
+  }
+
+  const installPromise = (async () => {
+    try {
+      await runNpmInstall(baseDir, [], undefined, signal);
+      fs.mkdirSync(path.join(baseDir, 'node_modules'), { recursive: true });
+      fs.writeFileSync(markerPath, baseDepsHash, 'utf8');
+      return baseDir;
+    } finally {
+      baseTemplateLocks.delete(stackKey);
+    }
+  })();
+
+  baseTemplateLocks.set(stackKey, installPromise);
+  await installPromise;
+  return { dir: baseDir, baseDepsHash, basePkgNames };
+}
+
+async function execShellCommandLocal(
+  workDir: string,
+  command: string,
+  options?: SandboxExecOptions,
+): Promise<WorkspaceSandboxExecResult> {
+  const checked = validateSandboxCommand(command);
+  if (!checked.ok) {
+    return {
+      exitCode: 126,
+      stdout: '',
+      stderr: `命令被安全策略拒绝：${checked.reason}`,
+      durationMs: 0,
+      timedOut: false,
+      command,
+    };
+  }
+
+  const cwd = resolveSafeWorkspaceCwd(workDir, options?.cwdSubdir);
+  const timeoutMs = Math.max(
+    1000,
+    Math.min(MAX_EXEC_TIMEOUT_MS, options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
+  );
+  const startedAt = Date.now();
+  const npmCacheDir = path.join(getSandboxCacheDir(), 'npm-cache');
+  fs.mkdirSync(npmCacheDir, { recursive: true });
+  const env = buildSafeSandboxEnv({
+    npm_config_cache: npmCacheDir,
+    ...(options?.env ?? {}),
+  });
+
+  return new Promise<WorkspaceSandboxExecResult>((resolve) => {
+    const isWin = process.platform === 'win32';
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', `"${checked.command}"`], {
+          cwd,
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        })
+      : spawn('/bin/sh', ['-c', checked.command], {
+          cwd,
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const onAbort = () => {
+      killProcessTree(child);
+    };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 48_000) stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 48_000) stderr += chunk.toString('utf8');
+    });
+
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
+      resolve({
+        exitCode: 1,
+        stdout: truncateExecOutput(stdout),
+        stderr: truncateExecOutput(`${stderr}\n${err.message}`.trim()),
+        durationMs: Date.now() - startedAt,
+        timedOut,
+        command: checked.command,
+      });
+    });
+
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        stdout: truncateExecOutput(stdout),
+        stderr: truncateExecOutput(
+          timedOut ? `${stderr}\n[命令执行超时：${Math.round(timeoutMs / 1000)}s]`.trim() : stderr,
+        ),
+        durationMs: Date.now() - startedAt,
+        timedOut,
+        command: checked.command,
+      });
+    });
+  });
+}
+
+function execBinaryDirect(
+  cwd: string,
+  bin: string,
+  args: string[],
+  options?: { timeoutMs?: number; signal?: AbortSignal; env?: Record<string, string> },
+): Promise<WorkspaceSandboxExecResult> {
+  const timeoutMs = Math.max(
+    1000,
+    Math.min(MAX_EXEC_TIMEOUT_MS, options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
+  );
+  const startedAt = Date.now();
+  const env = buildSafeSandboxEnv(options?.env);
+  const command = `${bin} ${args.join(' ')}`;
+
+  return new Promise<WorkspaceSandboxExecResult>((resolve) => {
+    const child = spawn(bin, args, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const onAbort = () => killProcessTree(child);
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 48_000) stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 48_000) stderr += chunk.toString('utf8');
+    });
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
+      resolve({
+        exitCode: 1,
+        stdout: truncateExecOutput(stdout),
+        stderr: truncateExecOutput(`${stderr}\n${err.message}`.trim()),
+        durationMs: Date.now() - startedAt,
+        timedOut,
+        command,
+      });
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        stdout: truncateExecOutput(stdout),
+        stderr: truncateExecOutput(
+          timedOut ? `${stderr}\n[执行超时：${Math.round(timeoutMs / 1000)}s]`.trim() : stderr,
+        ),
+        durationMs: Date.now() - startedAt,
+        timedOut,
+        command,
+      });
+    });
+  });
+}
+
+class LocalProcessSandboxProvider implements SandboxProvider {
+  readonly kind: WorkspaceSandboxProviderKind = 'local';
+
+  isAvailable(): boolean {
+    return true;
+  }
+
+  async execInWorkspace(
+    workDir: string,
+    _sessionId: string,
+    command: string,
+    options?: SandboxExecOptions,
+  ): Promise<WorkspaceSandboxExecResult> {
+    return execShellCommandLocal(workDir, command, options);
+  }
+
+  async startDevProcesses(params: {
+    sessionId: string;
+    workDir: string;
+    frontendDir: string;
+    backendDir: string | null;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    vitePort: number;
+    backendPort: number | null;
+    basePath?: string;
+    onLog: (entry: WorkspaceSandboxLogEntry) => void;
+  }): Promise<{
+    stop: () => Promise<void>;
+    isBackendAlive: () => boolean;
+    isViteAlive: () => boolean;
+  }> {
+    let backendProc: ChildProcess | null = null;
+    let backendAlive = false;
+    let viteProc: ChildProcess | null = null;
+    let viteAlive = false;
+
+    const emitLines = (
+      source: WorkspaceSandboxLogEntry['source'],
+      stream: WorkspaceSandboxLogEntry['stream'],
+      raw: string,
+    ) => {
+      for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+        const trimmed = line.trimEnd();
+        if (!trimmed) continue;
+        params.onLog({ ts: Date.now(), stream, source, text: trimmed.slice(0, 600) });
+      }
+    };
+
+    // 1. 若有真实后端目录，先按需装包并启动后端服务
+    if (params.backendDir && params.backendPort && params.backendStack !== 'none') {
+      const bPortStr = String(params.backendPort);
+      const bEnv = buildSafeSandboxEnv({
+        PORT: bPortStr,
+        HOST: '127.0.0.1',
+      });
+
+      if (params.backendStack === 'node-ts') {
+        const pkgPath = path.join(params.backendDir, 'package.json');
+        const nmPath = path.join(params.backendDir, 'node_modules');
+        if (fs.existsSync(pkgPath) && !fs.existsSync(nmPath)) {
+          emitLines('backend', 'system', '正在安装 Node 后端依赖...');
+          await runNpmInstall(params.backendDir, [], (s, st) => emitLines('backend', st, s));
+        }
+        const candidates = ['src/index.ts', 'src/index.mjs', 'src/index.js', 'index.ts', 'index.js'];
+        const entry = candidates.find((c) => fs.existsSync(path.join(params.backendDir!, c))) ?? 'src/index.ts';
+        const isPlainJs = entry.endsWith('.js') || entry.endsWith('.mjs');
+        const localTsx = path.join(params.backendDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+        if (isPlainJs) {
+          backendProc = spawn(process.execPath, [entry], {
+            cwd: params.backendDir,
+            env: bEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          });
+        } else if (fs.existsSync(localTsx)) {
+          backendProc = spawn(process.execPath, [localTsx, entry], {
+            cwd: params.backendDir,
+            env: bEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          });
+        } else {
+          const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+          backendProc = spawn(npxCmd, ['-y', 'tsx', entry], {
+            cwd: params.backendDir,
+            env: bEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+            shell: process.platform === 'win32',
+          });
+        }
+      } else if (params.backendStack === 'python-fastapi') {
+        const pyCmd = checkCmd('python', ['--version']) ? 'python' : 'python3';
+        const reqPath = path.join(params.backendDir, 'requirements.txt');
+        const pipMarker = path.join(params.backendDir, '.snapbuild-pip-installed');
+        if (fs.existsSync(reqPath) && !fs.existsSync(pipMarker)) {
+          emitLines('backend', 'system', '正在安装 Python FastAPI 依赖...');
+          await execShellCommandLocal(params.backendDir, `${pyCmd} -m pip install -q -r requirements.txt`);
+          fs.writeFileSync(pipMarker, '1', 'utf8');
+        }
+        backendProc = spawn(
+          pyCmd,
+          ['-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', bPortStr],
+          {
+            cwd: params.backendDir,
+            env: bEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          },
+        );
+      } else if (params.backendStack === 'go-gin') {
+        if (fs.existsSync(path.join(params.backendDir, 'go.mod'))) {
+          emitLines('backend', 'system', '正在准备 Go 模块依赖...');
+          await execShellCommandLocal(params.backendDir, 'go mod download');
+        }
+        backendProc = spawn('go', ['run', '.'], {
+          cwd: params.backendDir,
+          env: bEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      }
+
+      if (backendProc) {
+        backendAlive = true;
+        backendProc.stdout?.on('data', (c: Buffer) => emitLines('backend', 'stdout', c.toString('utf8')));
+        backendProc.stderr?.on('data', (c: Buffer) => emitLines('backend', 'stderr', c.toString('utf8')));
+        backendProc.once('exit', (code) => {
+          backendAlive = false;
+          emitLines('backend', 'system', `后端进程已退出 (code=${code ?? 'null'})`);
+        });
+        const ready = await waitForPortOpen(params.backendPort, BACKEND_STARTUP_TIMEOUT_MS);
+        if (ready) {
+          emitLines('backend', 'system', `真实后端已监听 127.0.0.1:${params.backendPort}`);
+        } else {
+          emitLines('backend', 'stderr', `后端在 ${BACKEND_STARTUP_TIMEOUT_MS / 1000}s 内未监听端口 ${params.backendPort}`);
+        }
+      }
+    }
+
+    // 2. 启动真实 Vite Dev Server（通过 node 直接调用工作区本地 vite.js，零跨平台 shell 差异）
+    const viteBin = path.join(params.frontendDir, 'node_modules', 'vite', 'bin', 'vite.js');
+    if (!fs.existsSync(viteBin)) {
+      throw new Error(`工作区未找到 Vite 可执行入口：${viteBin}`);
+    }
+
+    const viteEnv = buildSafeSandboxEnv({
+      SNAPBUILD_BASE_PATH: params.basePath || '/',
+      ...(params.backendPort ? { SNAPBUILD_API_TARGET: `http://127.0.0.1:${params.backendPort}` } : {}),
+    });
+
+    viteProc = spawn(
+      process.execPath,
+      [viteBin, '--host', '127.0.0.1', '--port', String(params.vitePort), '--strictPort'],
+      {
+        cwd: params.frontendDir,
+        env: viteEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+    viteAlive = true;
+    viteProc.stdout?.on('data', (c: Buffer) => emitLines('vite', 'stdout', c.toString('utf8')));
+    viteProc.stderr?.on('data', (c: Buffer) => emitLines('vite', 'stderr', c.toString('utf8')));
+    viteProc.once('exit', (code) => {
+      viteAlive = false;
+      emitLines('vite', 'system', `Vite Dev Server 已退出 (code=${code ?? 'null'})`);
+    });
+
+    const viteReady = await waitForPortOpen(params.vitePort, VITE_STARTUP_TIMEOUT_MS);
+    if (!viteReady) {
+      killProcessTree(viteProc);
+      killProcessTree(backendProc);
+      viteAlive = false;
+      backendAlive = false;
+      throw new Error(`Vite Dev Server 在 ${VITE_STARTUP_TIMEOUT_MS / 1000}s 内未就绪`);
+    }
+
+    return {
+      stop: async () => {
+        killProcessTree(viteProc);
+        killProcessTree(backendProc);
+        viteAlive = false;
+        backendAlive = false;
+      },
+      isBackendAlive: () => backendAlive,
+      isViteAlive: () => viteAlive,
+    };
+  }
+}
+
+class DockerSandboxProvider implements SandboxProvider {
+  readonly kind: WorkspaceSandboxProviderKind = 'docker';
+  private readonly image = process.env.SNAPBUILD_SANDBOX_DOCKER_IMAGE?.trim() || 'node:22-alpine';
+  private readonly containersBySession = new Map<string, string>();
+
+  isAvailable(): boolean {
+    if (!checkCmd('docker', ['info'])) return false;
+    return checkCmd('docker', ['image', 'inspect', this.image]);
+  }
+
+  private containerNameFor(sessionId: string): string {
+    const hash = crypto.createHash('sha1').update(sessionId).digest('hex').slice(0, 12);
+    return `snapbuild-ws-${hash}`;
+  }
+
+  async execInWorkspace(
+    workDir: string,
+    sessionId: string,
+    command: string,
+    options?: SandboxExecOptions,
+  ): Promise<WorkspaceSandboxExecResult> {
+    const checked = validateSandboxCommand(command);
+    if (!checked.ok) {
+      return {
+        exitCode: 126,
+        stdout: '',
+        stderr: `命令被安全策略拒绝：${checked.reason}`,
+        durationMs: 0,
+        timedOut: false,
+        command,
+      };
+    }
+
+    const containerName = this.containersBySession.get(sessionId);
+    const timeoutMs = Math.max(
+      1000,
+      Math.min(MAX_EXEC_TIMEOUT_MS, options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
+    );
+    const startedAt = Date.now();
+    const relSubdir = options?.cwdSubdir
+      ? path
+          .relative(path.resolve(workDir), resolveSafeWorkspaceCwd(workDir, options.cwdSubdir))
+          .replace(/\\/g, '/')
+      : '';
+    const containerWorkdir = relSubdir ? `/workspace/${relSubdir}` : '/workspace';
+
+    const dockerArgs = containerName
+      ? ['exec', '-w', containerWorkdir, containerName, 'sh', '-c', checked.command]
+      : [
+          'run',
+          '--rm',
+          '--memory=512m',
+          '--cpus=1',
+          '--pids-limit=128',
+          '--cap-drop=ALL',
+          '-v',
+          `${path.resolve(workDir)}:/workspace`,
+          '-w',
+          containerWorkdir,
+          this.image,
+          'sh',
+          '-c',
+          checked.command,
+        ];
+
+    return new Promise<WorkspaceSandboxExecResult>((resolve) => {
+      const child = spawn('docker', dockerArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child);
+      }, timeoutMs);
+
+      child.stdout?.on('data', (c: Buffer) => {
+        if (stdout.length < 48_000) stdout += c.toString('utf8');
+      });
+      child.stderr?.on('data', (c: Buffer) => {
+        if (stderr.length < 48_000) stderr += c.toString('utf8');
+      });
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        resolve({
+          exitCode: 1,
+          stdout: truncateExecOutput(stdout),
+          stderr: truncateExecOutput(err.message),
+          durationMs: Date.now() - startedAt,
+          timedOut,
+          command: checked.command,
+        });
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve({
+          exitCode: timedOut ? 124 : (code ?? 1),
+          stdout: truncateExecOutput(stdout),
+          stderr: truncateExecOutput(stderr),
+          durationMs: Date.now() - startedAt,
+          timedOut,
+          command: checked.command,
+        });
+      });
+    });
+  }
+
+  async startDevProcesses(params: {
+    sessionId: string;
+    workDir: string;
+    frontendDir: string;
+    backendDir: string | null;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    vitePort: number;
+    backendPort: number | null;
+    basePath?: string;
+    onLog: (entry: WorkspaceSandboxLogEntry) => void;
+  }): Promise<{
+    stop: () => Promise<void>;
+    isBackendAlive: () => boolean;
+    isViteAlive: () => boolean;
+  }> {
+    const containerName = this.containerNameFor(params.sessionId);
+    try {
+      execFileSync('docker', ['rm', '-f', containerName], {
+        stdio: 'ignore',
+        timeout: 5000,
+        windowsHide: true,
+      });
+    } catch {
+      // ignore
+    }
+
+    const feRel = path.relative(params.workDir, params.frontendDir).replace(/\\/g, '/');
+    const feContainerDir = feRel ? `/workspace/${feRel}` : '/workspace';
+    const hasNodeBackend = params.backendDir && params.backendPort && params.backendStack === 'node-ts';
+    const apiEnvArgs = hasNodeBackend
+      ? ['-e', `SNAPBUILD_API_TARGET=http://127.0.0.1:${params.backendPort}`]
+      : [];
+    const startupCmd = hasNodeBackend
+      ? `cd /workspace/backend && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && PORT=${params.backendPort} npx -y tsx src/index.ts & cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort`
+      : `cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort`;
+
+    const proc = spawn(
+      'docker',
+      [
+        'run',
+        '--rm',
+        '--name',
+        containerName,
+        '--memory=512m',
+        '--cpus=1',
+        '--pids-limit=128',
+        '--cap-drop=ALL',
+        '-p',
+        `127.0.0.1:${params.vitePort}:${params.vitePort}`,
+        '-e',
+        `SNAPBUILD_BASE_PATH=${params.basePath || '/'}`,
+        ...apiEnvArgs,
+        '-v',
+        `${path.resolve(params.workDir)}:/workspace`,
+        '-w',
+        '/workspace',
+        this.image,
+        'sh',
+        '-c',
+        startupCmd,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+
+    this.containersBySession.set(params.sessionId, containerName);
+    let alive = true;
+    const emit = (stream: 'stdout' | 'stderr' | 'system', raw: string) => {
+      for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+        const trimmed = line.trimEnd();
+        if (!trimmed) continue;
+        params.onLog({ ts: Date.now(), stream, source: 'vite', text: trimmed.slice(0, 600) });
+      }
+    };
+    proc.stdout?.on('data', (c: Buffer) => emit('stdout', c.toString('utf8')));
+    proc.stderr?.on('data', (c: Buffer) => emit('stderr', c.toString('utf8')));
+    proc.once('exit', (code) => {
+      alive = false;
+      this.containersBySession.delete(params.sessionId);
+      emit('system', `Docker 容器已退出 (code=${code ?? 'null'})`);
+    });
+
+    const ready = await waitForPortOpen(params.vitePort, VITE_STARTUP_TIMEOUT_MS + 15_000);
+    if (!ready) {
+      try {
+        execFileSync('docker', ['rm', '-f', containerName], {
+          stdio: 'ignore',
+          timeout: 5000,
+          windowsHide: true,
+        });
+      } catch {
+        // ignore
+      }
+      throw new Error(`Docker Vite 容器在超时窗口内未监听端口 ${params.vitePort}`);
+    }
+
+    return {
+      stop: async () => {
+        alive = false;
+        this.containersBySession.delete(params.sessionId);
+        try {
+          execFileSync('docker', ['rm', '-f', containerName], {
+            stdio: 'ignore',
+            timeout: 5000,
+            windowsHide: true,
+          });
+        } catch {
+          // ignore
+        }
+        killProcessTree(proc);
+      },
+      isBackendAlive: () => Boolean(hasNodeBackend && alive),
+      isViteAlive: () => alive,
+    };
+  }
+}
+
+/**
+ * 统一真实工作区沙箱引擎（v0.26.0）：
+ * - 每会话持久化独立磁盘目录 `data/workspaces/<sessionId>/`；
+ * - 可插拔 `SandboxProvider`（Docker 容器 / 本机隔离进程 / 预留云沙箱）；
+ * - 统一驱动真实 Vite Dev Server、真实后端服务（Vite /api 代理）、真实 `tsc --noEmit` + `vite build` 校验、
+ *   受控 `bash` 命令执行、流式 HTTP + WebSocket HMR 反向代理与公开分享静态打包。
+ */
+export class WorkspaceSandboxManager {
+  private readonly instances = new Map<string, ManagedWorkspaceSandbox>();
+  private readonly localProvider = new LocalProcessSandboxProvider();
+  private readonly dockerProvider = new DockerSandboxProvider();
+  private cleanupTimer: NodeJS.Timeout | null = null;
+  private capCache: {
+    ts: number;
+    docker: boolean;
+    node: boolean;
+    python: boolean;
+    go: boolean;
+  } | null = null;
+
+  constructor() {
+    this.cleanupTimer = setInterval(() => {
+      void this.evictExpired();
+    }, 60_000);
+    this.cleanupTimer.unref();
+  }
+
+  getEngineMode(): WorkspaceSandboxEngineMode {
+    const raw = (process.env.SNAPBUILD_SANDBOX_ENGINE ?? 'workspace').trim().toLowerCase();
+    return raw === 'legacy' ? 'legacy' : 'workspace';
+  }
+
+  private getMaxWorkspaces(): number {
+    const n = Number(process.env.SNAPBUILD_MAX_SANDBOXES ?? DEFAULT_MAX_WORKSPACES);
+    return Number.isFinite(n) && n >= 1 ? Math.min(32, Math.floor(n)) : DEFAULT_MAX_WORKSPACES;
+  }
+
+  private probeTools(): { docker: boolean; node: boolean; python: boolean; go: boolean } {
+    const now = Date.now();
+    if (this.capCache && now - this.capCache.ts < 60_000) {
+      return this.capCache;
+    }
+    const docker = this.dockerProvider.isAvailable();
+    const node = checkCmd(process.execPath, ['--version']);
+    const python = checkCmd('python', ['--version']) || checkCmd('python3', ['--version']);
+    const go = checkCmd('go', ['version']);
+    this.capCache = { ts: now, docker, node, python, go };
+    return this.capCache;
+  }
+
+  resolveProvider(): SandboxProvider {
+    const forced = (process.env.SNAPBUILD_SANDBOX_PROVIDER ?? 'auto').trim().toLowerCase();
+    if (forced === 'docker') {
+      if (this.dockerProvider.isAvailable()) return this.dockerProvider;
+      throw new AppError(
+        503,
+        'DOCKER_SANDBOX_UNAVAILABLE',
+        '已强制指定 Docker 沙箱但宿主机未检测到 Docker 引擎或基础镜像',
+      );
+    }
+    if (forced === 'local') {
+      return this.localProvider;
+    }
+    // auto 模式：Linux 生产宿主机优先使用 Docker 容器隔离；Windows/macOS 本机开发使用本地隔离进程避免跨 OS 二进制与 9p 挂载瓶颈
+    if (process.platform === 'linux' && this.dockerProvider.isAvailable()) {
+      return this.dockerProvider;
+    }
+    return this.localProvider;
+  }
+
+  getCapabilities(): WorkspaceSandboxCapabilities {
+    const tools = this.probeTools();
+    let preferredProvider: WorkspaceSandboxProviderKind = 'local';
+    try {
+      preferredProvider = this.resolveProvider().kind;
+    } catch {
+      preferredProvider = 'local';
+    }
+    return {
+      engineMode: this.getEngineMode(),
+      preferredProvider,
+      dockerAvailable: tools.docker,
+      nodeAvailable: tools.node,
+      pythonAvailable: tools.python,
+      goAvailable: tools.go,
+      activeWorkspaces: this.instances.size,
+      maxWorkspaces: this.getMaxWorkspaces(),
+    };
+  }
+
+  getSessionWorkDir(sessionId: string): string {
+    const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    if (!safeId) throw new AppError(400, 'INVALID_SESSION_ID', '无效的会话 ID');
+    const dir = path.join(getWorkspacesDir(), safeId);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private pushLog(inst: ManagedWorkspaceSandbox, entry: WorkspaceSandboxLogEntry): void {
+    inst.logs.push(entry);
+    if (inst.logs.length > MAX_LOG_ENTRIES) {
+      inst.logs.splice(0, inst.logs.length - MAX_LOG_ENTRIES);
+    }
+  }
+
+  private buildPreviewUrls(inst: ManagedWorkspaceSandbox): {
+    previewUrl: string | null;
+    proxyPreviewUrl: string | null;
+  } {
+    if (inst.status !== 'running' || !inst.vitePort) {
+      return { previewUrl: null, proxyPreviewUrl: null };
+    }
+    const proxyPreviewUrl = `/preview/${inst.sessionId}/${inst.proxyToken}/`;
+    const wildcardDomain = process.env.SNAPBUILD_PREVIEW_DOMAIN?.trim().replace(/^\.+/, '');
+    if (wildcardDomain) {
+      const scheme = process.env.SNAPBUILD_PREVIEW_SCHEME?.trim() || 'https';
+      return {
+        previewUrl: `${scheme}://${inst.proxyToken}.${wildcardDomain}/`,
+        proxyPreviewUrl,
+      };
+    }
+    // 本机单机默认直连独立回环端口（原生 `/` 根路径 + 独立 Origin 隔离 + 原生 HMR + 原生 `/api` 代理）
+    return {
+      previewUrl: `http://127.0.0.1:${inst.vitePort}/`,
+      proxyPreviewUrl,
+    };
+  }
+
+  private toStatusResponse(inst: ManagedWorkspaceSandbox): WorkspaceSandboxStatusResponse {
+    const urls = this.buildPreviewUrls(inst);
+    return {
+      engineMode: this.getEngineMode(),
+      providerKind: inst.providerKind,
+      sessionId: inst.sessionId,
+      versionId: inst.versionId,
+      frontendStack: inst.frontendStack,
+      backendStack: inst.backendStack,
+      status: inst.status,
+      previewUrl: urls.previewUrl,
+      proxyPreviewUrl: urls.proxyPreviewUrl,
+      vitePort: inst.vitePort,
+      backendPort: inst.backendPort,
+      backendRunning: Boolean(inst.isBackendAlive?.()),
+      startedAt: inst.startedAt,
+      expiresAt: inst.expiresAt,
+      errorMessage: inst.errorMessage,
+      logs: [...inst.logs],
+    };
+  }
+
+  getStatus(sessionId: string, ownerId: string): WorkspaceSandboxStatusResponse {
+    const inst = this.instances.get(sessionId);
+    if (!inst || inst.ownerId !== ownerId) {
+      return {
+        engineMode: this.getEngineMode(),
+        providerKind: this.resolveProvider().kind,
+        sessionId,
+        versionId: null,
+        frontendStack: null,
+        backendStack: null,
+        status: 'stopped',
+        previewUrl: null,
+        proxyPreviewUrl: null,
+        vitePort: null,
+        backendPort: null,
+        backendRunning: false,
+        startedAt: null,
+        expiresAt: null,
+        errorMessage: null,
+        logs: [],
+      };
+    }
+    inst.lastAccessAt = Date.now();
+    inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
+    return this.toStatusResponse(inst);
+  }
+
+  /**
+   * 将内存文件快照同步写入真实磁盘工作区（保留 node_modules、dist、.vite 与 public/ 二进制素材），
+   * 并补齐标准 Vite/TypeScript/Tailwind 脚手架。
+   */
+  syncWorkspaceFromFiles(params: {
+    sessionId: string;
+    files: Map<string, string> | Array<{ path: string; content: string }>;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    entryFile?: string | null;
+    title?: string;
+    pruneRemovedSources?: boolean;
+  }): { workDir: string; frontendDir: string; backendDir: string | null; frontendPrefix: string } {
+    const workDir = this.getSessionWorkDir(params.sessionId);
+    const fileEntries =
+      params.files instanceof Map
+        ? Array.from(params.files.entries())
+        : params.files.map((f) => [f.path, f.content] as const);
+
+    const writtenPaths = new Set<string>();
+    for (const [rawPath, content] of fileEntries) {
+      let cleanRel: string;
+      try {
+        cleanRel = sanitizeFilePath(rawPath);
+      } catch {
+        continue;
+      }
+      const dest = path.resolve(workDir, cleanRel);
+      if (!isPathInsideDir(dest, workDir)) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const prev = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : null;
+      if (prev !== content) {
+        fs.writeFileSync(dest, content, 'utf8');
+      }
+      writtenPaths.add(cleanRel);
+    }
+
+    if (params.pruneRemovedSources) {
+      const scaffoldKeep = new Set([
+        'package.json',
+        'package-lock.json',
+        'vite.config.ts',
+        'vite.config.js',
+        'tsconfig.json',
+        'index.html',
+        'src/main.tsx',
+        'src/main.jsx',
+        'src/main.ts',
+        'src/vite-env.d.ts',
+        'frontend/package.json',
+        'frontend/package-lock.json',
+        'frontend/vite.config.ts',
+        'frontend/vite.config.js',
+        'frontend/tsconfig.json',
+        'frontend/index.html',
+        'frontend/src/main.tsx',
+        'frontend/src/main.jsx',
+        'frontend/src/main.ts',
+        'frontend/src/vite-env.d.ts',
+      ]);
+      const pruneWalk = (dir: string, relPrefix: string) => {
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
+          if (SKIP_SYNC_DIRS.has(ent.name)) continue;
+          const full = path.join(dir, ent.name);
+          const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) {
+            // 保留 public/ 下通过脚本/媒体工具落盘的真实静态与二进制素材
+            if (ent.name === 'public') continue;
+            pruneWalk(full, rel);
+          } else if (ent.isFile()) {
+            const ext = path.extname(ent.name).toLowerCase();
+            if (!TEXT_SOURCE_EXTS.has(ext)) continue;
+            if (!writtenPaths.has(rel) && !scaffoldKeep.has(rel)) {
+              try {
+                fs.unlinkSync(full);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      };
+      pruneWalk(workDir, '');
+    }
+
+    const scaffold = ensureWorkspaceScaffold({
+      workDir,
+      frontendStack: params.frontendStack,
+      backendStack: params.backendStack,
+      entryFile: params.entryFile,
+      title: params.title,
+    });
+
+    return { workDir, ...scaffold };
+  }
+
+  /**
+   * 将真实磁盘工作区中被 bash 命令新增/修改的文本源码回读，便于与版本快照双向同步。
+   */
+  readWorkspaceTextFiles(sessionId: string): Map<string, string> {
+    const workDir = this.getSessionWorkDir(sessionId);
+    const out = new Map<string, string>();
+    const walk = (dir: string, relPrefix: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (SKIP_SYNC_DIRS.has(ent.name) || ent.name === 'package-lock.json' || ent.name === 'pnpm-lock.yaml') {
+          continue;
+        }
+        const full = path.join(dir, ent.name);
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          walk(full, rel);
+        } else if (ent.isFile()) {
+          try {
+            const cleanRel = sanitizeFilePath(rel);
+            const stat = fs.statSync(full);
+            if (stat.size > MAX_FILE_BYTES) continue;
+            const buf = fs.readFileSync(full);
+            // 跳过含空字节的二进制文件（如 public/ 中的图片/GLB，由目录直接服务与导出）
+            if (buf.includes(0)) continue;
+            out.set(cleanRel, buf.toString('utf8'));
+          } catch {
+            // 跳过非安全扩展名或大文件
+          }
+        }
+      }
+    };
+    walk(workDir, '');
+    return out;
+  }
+
+  /**
+   * 收集工作区 `public/`（或 `frontend/public/`）下的真实静态/二进制素材，供 ZIP/GitHub 导出原生打包。
+   */
+  collectWorkspacePublicFiles(sessionId: string): Array<{ path: string; content: Buffer }> {
+    const workDir = this.getSessionWorkDir(sessionId);
+    const out: Array<{ path: string; content: Buffer }> = [];
+    const scanPublic = (publicRel: string) => {
+      const root = path.join(workDir, publicRel);
+      if (!fs.existsSync(root)) return;
+      const walk = (dir: string, sub: string) => {
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
+          const full = path.join(dir, ent.name);
+          const rel = sub ? `${sub}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) {
+            walk(full, rel);
+          } else if (ent.isFile()) {
+            try {
+              const stat = fs.statSync(full);
+              if (stat.size <= 25 * 1024 * 1024) {
+                out.push({ path: `${publicRel}/${rel}`, content: fs.readFileSync(full) });
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      };
+      walk(root, '');
+    };
+    scanPublic('public');
+    scanPublic('frontend/public');
+    return out;
+  }
+
+  /**
+   * 将生成/下载/上传的真实二进制资源直接写入工作区 `public/assets/`，返回标准根路径 `/assets/<name>`。
+   */
+  writePublicAssetFile(params: {
+    sessionId: string;
+    frontendPrefix?: string;
+    fileName: string;
+    buffer: Buffer;
+  }): { diskPath: string; publicUrl: string; workspaceRelPath: string } {
+    const workDir = this.getSessionWorkDir(params.sessionId);
+    const safeName = params.fileName
+      .replace(/[^a-zA-Z0-9._-]/g, '-')
+      .replace(/^-+/, '')
+      .slice(0, 96) || `asset-${Date.now()}.bin`;
+    const prefix = params.frontendPrefix || '';
+    const workspaceRelPath = `${prefix}public/assets/${safeName}`;
+    const diskPath = path.resolve(workDir, workspaceRelPath);
+    if (!isPathInsideDir(diskPath, workDir)) {
+      throw new AppError(400, 'INVALID_ASSET_PATH', '资产路径越界');
+    }
+    fs.mkdirSync(path.dirname(diskPath), { recursive: true });
+    fs.writeFileSync(diskPath, params.buffer);
+    return {
+      diskPath,
+      publicUrl: `/assets/${safeName}`,
+      workspaceRelPath,
+    };
+  }
+
+  async ensureFrontendDependencies(
+    frontendDir: string,
+    frontendStack: FrontendStack,
+    onLog?: (line: string, stream: 'stdout' | 'stderr') => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const pkgPath = path.join(frontendDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) return;
+
+    const depsHash = computeDepsHash(pkgPath);
+    const nmDir = path.join(frontendDir, 'node_modules');
+    const markerPath = path.join(nmDir, DEPS_HASH_FILENAME);
+    if (
+      depsHash &&
+      fs.existsSync(markerPath) &&
+      fs.readFileSync(markerPath, 'utf8').trim() === depsHash
+    ) {
+      return;
+    }
+
+    // 若尚未存在 node_modules，先从预热基础模板秒级克隆隔离副本，再仅补装新增包
+    const { dir: baseDir, baseDepsHash, basePkgNames } = await ensureBaseTemplateNodeModules(
+      frontendStack,
+      signal,
+    );
+    if (!fs.existsSync(nmDir) && fs.existsSync(path.join(baseDir, 'node_modules'))) {
+      onLog?.('正在从基础模板缓存快速初始化隔离依赖...\n', 'stdout');
+      fastCloneNodeModules(path.join(baseDir, 'node_modules'), nmDir);
+      if (depsHash === baseDepsHash) {
+        fs.writeFileSync(markerPath, depsHash, 'utf8');
+        return;
+      }
+    }
+
+    // 检查是否所有声明的包都已在基础模板中就绪（避免冗余 npm install）
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const allDeclared = [
+        ...Object.keys(parsed.dependencies ?? {}),
+        ...Object.keys(parsed.devDependencies ?? {}),
+      ];
+      const missing = allDeclared.filter(
+        (pkg) =>
+          !basePkgNames.has(pkg) ||
+          !fs.existsSync(path.join(nmDir, ...pkg.split('/'), 'package.json')),
+      );
+      if (missing.length === 0 && fs.existsSync(path.join(nmDir, 'vite', 'bin', 'vite.js'))) {
+        fs.writeFileSync(markerPath, depsHash, 'utf8');
+        return;
+      }
+    } catch {
+      // fallback to npm install
+    }
+
+    onLog?.('正在按 package.json 安装项目新增依赖...\n', 'stdout');
+    await runNpmInstall(frontendDir, [], onLog, signal);
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.writeFileSync(markerPath, depsHash, 'utf8');
+  }
+
+  async execCommand(
+    sessionId: string,
+    command: string,
+    options?: SandboxExecOptions,
+  ): Promise<WorkspaceSandboxExecResult> {
+    const workDir = this.getSessionWorkDir(sessionId);
+    const provider = this.resolveProvider();
+    const res = await provider.execInWorkspace(workDir, sessionId, command, options);
+    const inst = this.instances.get(sessionId);
+    if (inst) {
+      inst.lastAccessAt = Date.now();
+      inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
+      this.pushLog(inst, { ts: Date.now(), stream: 'system', source: 'exec', text: `$ ${command}` });
+      if (res.stdout.trim()) {
+        this.pushLog(inst, {
+          ts: Date.now(),
+          stream: 'stdout',
+          source: 'exec',
+          text: res.stdout.trim().slice(0, 600),
+        });
+      }
+      if (res.stderr.trim()) {
+        this.pushLog(inst, {
+          ts: Date.now(),
+          stream: 'stderr',
+          source: 'exec',
+          text: res.stderr.trim().slice(0, 600),
+        });
+      }
+    }
+    return res;
+  }
+
+  /**
+   * 真实工具链构建验收（替代假 esbuild stub 与正则审美警察）：
+   * 1) 真实依赖安装；2) 真实 `tsc --noEmit`；3) 真实 `vite build`；4) 真实后端语法/类型检查。
+   */
+  async verifyRealBuild(params: {
+    sessionId: string;
+    files: Map<string, string>;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    entryFile?: string | null;
+    title?: string;
+    signal?: AbortSignal;
+  }): Promise<SandboxBuildCheckResult> {
+    const startedAt = Date.now();
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    let typecheckOutput = '';
+    let buildOutput = '';
+    let backendOutput = '';
+
+    const synced = this.syncWorkspaceFromFiles({
+      sessionId: params.sessionId,
+      files: params.files,
+      frontendStack: params.frontendStack,
+      backendStack: params.backendStack,
+      entryFile: params.entryFile,
+      title: params.title,
+      pruneRemovedSources: true,
+    });
+
+    try {
+      await this.ensureFrontendDependencies(
+        synced.frontendDir,
+        params.frontendStack,
+        undefined,
+        params.signal,
+      );
+    } catch (err) {
+      errors.push(`依赖安装失败：${err instanceof Error ? err.message : String(err)}`);
+      return {
+        ok: false,
+        errors,
+        warnings,
+        typecheckOutput,
+        buildOutput,
+        backendOutput,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    // 1. 真实 TypeScript 类型与导出检查（tsc --noEmit）
+    if (params.frontendStack === 'react-ts' || params.frontendStack === 'vue-ts') {
+      const tscBin = path.join(synced.frontendDir, 'node_modules', 'typescript', 'bin', 'tsc');
+      if (fs.existsSync(tscBin)) {
+        const res = await execBinaryDirect(
+          synced.frontendDir,
+          process.execPath,
+          [tscBin, '--noEmit'],
+          { timeoutMs: 35_000, signal: params.signal },
+        );
+        typecheckOutput = `${res.stdout}\n${res.stderr}`.trim();
+        if (res.exitCode !== 0) {
+          const lines = typecheckOutput
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 14);
+          errors.push(
+            `[TypeScript 类型检查失败]\n${lines.join('\n') || `tsc 退出码 ${res.exitCode}`}`,
+          );
+        }
+      }
+    }
+
+    // 2. 真实 Vite 生产打包检查（覆盖 React/Vue SFC/Tailwind CSS v4/Rollup 全部真实错误）
+    const viteBin = path.join(synced.frontendDir, 'node_modules', 'vite', 'bin', 'vite.js');
+    if (fs.existsSync(viteBin)) {
+      const res = await execBinaryDirect(
+        synced.frontendDir,
+        process.execPath,
+        [viteBin, 'build', '--emptyOutDir'],
+        { timeoutMs: 45_000, signal: params.signal },
+      );
+      buildOutput = `${res.stdout}\n${res.stderr}`.trim();
+      if (res.exitCode !== 0) {
+        const lines = buildOutput
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-14);
+        errors.push(`[Vite 构建失败]\n${lines.join('\n') || `vite build 退出码 ${res.exitCode}`}`);
+      }
+    }
+
+    // 3. 真实后端语法/编译检查
+    if (synced.backendDir && fs.existsSync(synced.backendDir) && params.backendStack !== 'none') {
+      if (params.backendStack === 'python-fastapi' && fs.existsSync(path.join(synced.backendDir, 'main.py'))) {
+        const pyCmd = checkCmd('python', ['--version']) ? 'python' : 'python3';
+        const res = await execBinaryDirect(
+          synced.backendDir,
+          pyCmd,
+          ['-m', 'py_compile', 'main.py'],
+          { timeoutMs: 15_000, signal: params.signal },
+        );
+        backendOutput = `${res.stdout}\n${res.stderr}`.trim();
+        if (res.exitCode !== 0) {
+          errors.push(`[Python 后端语法检查失败] ${backendOutput}`);
+        }
+      } else if (params.backendStack === 'go-gin' && fs.existsSync(path.join(synced.backendDir, 'go.mod'))) {
+        if (checkCmd('go', ['version'])) {
+          const res = await execBinaryDirect(synced.backendDir, 'go', ['vet', './...'], {
+            timeoutMs: 25_000,
+            signal: params.signal,
+          });
+          backendOutput = `${res.stdout}\n${res.stderr}`.trim();
+          if (res.exitCode !== 0) {
+            errors.push(`[Go 后端检查失败] ${backendOutput}`);
+          }
+        }
+      } else if (params.backendStack === 'node-ts') {
+        const idxJs = path.join(synced.backendDir, 'src', 'index.js');
+        if (fs.existsSync(idxJs)) {
+          const res = await execBinaryDirect(
+            synced.backendDir,
+            process.execPath,
+            ['--check', 'src/index.js'],
+            { timeoutMs: 15_000, signal: params.signal },
+          );
+          backendOutput = `${res.stdout}\n${res.stderr}`.trim();
+          if (res.exitCode !== 0) {
+            errors.push(`[Node 后端语法检查失败] ${backendOutput}`);
+          }
+        }
+      }
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+      warnings,
+      typecheckOutput,
+      buildOutput,
+      backendOutput,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  /**
+   * 启动（或增量热同步）指定会话的真实 Vite + 可选后端实时预览沙箱。
+   */
+  async ensureLivePreview(params: {
+    db?: DatabaseSync;
+    sessionId: string;
+    ownerId: string;
+    versionId?: string | null;
+    filesOverride?: Map<string, string>;
+    frontendStack?: FrontendStack;
+    backendStack?: BackendStack;
+    entryFile?: string | null;
+    title?: string;
+    signal?: AbortSignal;
+  }): Promise<WorkspaceSandboxStatusResponse> {
+    let frontendStack: FrontendStack = params.frontendStack ?? 'react-ts';
+    let backendStack: BackendStack = params.backendStack ?? 'none';
+    let entryFile: string | null = params.entryFile ?? null;
+    let title = params.title ?? 'SnapBuild App';
+    let versionId: string | null = params.versionId ?? null;
+    let filesMap: Map<string, string>;
+
+    if (params.filesOverride) {
+      filesMap = params.filesOverride;
+    } else if (params.db) {
+      const session = getSession(params.db, params.sessionId, params.ownerId);
+      if (!session) {
+        throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+      }
+      title = session.title || title;
+      const targetVerId = params.versionId || session.activeVersionId;
+      if (!targetVerId) {
+        throw new AppError(400, 'NO_ACTIVE_VERSION', '当前会话尚无版本，无法启动实时预览');
+      }
+      const ver = getVersion(params.db, session.id, targetVerId);
+      if (!ver) {
+        throw new AppError(404, 'VERSION_NOT_FOUND', '指定版本不存在');
+      }
+      versionId = ver.id;
+      frontendStack = ver.frontendStack;
+      backendStack = ver.backendStack;
+      entryFile = ver.entryFile;
+      const rows = getVersionFiles(params.db, ver.id);
+      filesMap = new Map(rows.map((r) => [r.path, r.content]));
+    } else {
+      throw new AppError(400, 'MISSING_FILES', '未提供文件快照或数据库上下文');
+    }
+
+    const existing = this.instances.get(params.sessionId);
+    const synced = this.syncWorkspaceFromFiles({
+      sessionId: params.sessionId,
+      files: filesMap,
+      frontendStack,
+      backendStack,
+      entryFile,
+      title,
+      pruneRemovedSources: true,
+    });
+
+    // 若同栈实时沙箱已在运行，直接增量同步文件触发 Vite HMR，零重启！
+    if (
+      existing &&
+      existing.ownerId === params.ownerId &&
+      existing.status === 'running' &&
+      existing.frontendStack === frontendStack &&
+      existing.backendStack === backendStack &&
+      existing.isViteAlive?.()
+    ) {
+      await this.ensureFrontendDependencies(
+        synced.frontendDir,
+        frontendStack,
+        (text, stream) => this.pushLog(existing, { ts: Date.now(), stream, source: 'system', text }),
+        params.signal,
+      );
+      existing.versionId = versionId;
+      existing.lastAccessAt = Date.now();
+      existing.expiresAt = existing.lastAccessAt + SANDBOX_IDLE_TTL_MS;
+      return this.toStatusResponse(existing);
+    }
+
+    if (existing) {
+      await this.stopSession(params.sessionId);
+    }
+
+    // 超出活跃并发上限时，优先淘汰最久未访问的闲置工作区
+    if (this.instances.size >= this.getMaxWorkspaces()) {
+      const oldest = Array.from(this.instances.values()).sort(
+        (a, b) => a.lastAccessAt - b.lastAccessAt,
+      )[0];
+      if (oldest) {
+        await this.stopSession(oldest.sessionId);
+      }
+    }
+
+    const provider = this.resolveProvider();
+    const now = Date.now();
+    const proxyToken = crypto.randomBytes(16).toString('hex');
+    const vitePort = await allocateLoopbackPort();
+    const hasBackendFiles = Boolean(
+      synced.backendDir &&
+        backendStack !== 'none' &&
+        fs.existsSync(synced.backendDir) &&
+        fs.readdirSync(synced.backendDir).length > 0,
+    );
+    const backendPort = hasBackendFiles ? await allocateLoopbackPort() : null;
+
+    const inst: ManagedWorkspaceSandbox = {
+      sessionId: params.sessionId,
+      ownerId: params.ownerId,
+      versionId,
+      proxyToken,
+      workDir: synced.workDir,
+      frontendDir: synced.frontendDir,
+      backendDir: hasBackendFiles ? synced.backendDir : null,
+      frontendPrefix: synced.frontendPrefix,
+      frontendStack,
+      backendStack,
+      providerKind: provider.kind,
+      status: 'starting',
+      vitePort,
+      backendPort,
+      startedAt: now,
+      lastAccessAt: now,
+      expiresAt: now + SANDBOX_IDLE_TTL_MS,
+      errorMessage: null,
+      logs: [],
+      stopHandles: null,
+      isBackendAlive: null,
+      isViteAlive: null,
+    };
+    this.instances.set(params.sessionId, inst);
+
+    this.pushLog(inst, {
+      ts: now,
+      stream: 'system',
+      source: 'system',
+      text: `正在启动真实工作区沙箱 [provider=${provider.kind}, stack=${frontendStack}${backendStack !== 'none' ? `+${backendStack}` : ''}, vite=127.0.0.1:${vitePort}]`,
+    });
+
+    try {
+      if (provider.kind === 'local') {
+        await this.ensureFrontendDependencies(
+          synced.frontendDir,
+          frontendStack,
+          (text, stream) => this.pushLog(inst, { ts: Date.now(), stream, source: 'system', text }),
+          params.signal,
+        );
+      }
+
+      const handles = await provider.startDevProcesses({
+        sessionId: params.sessionId,
+        workDir: synced.workDir,
+        frontendDir: synced.frontendDir,
+        backendDir: hasBackendFiles ? synced.backendDir : null,
+        frontendStack,
+        backendStack,
+        vitePort,
+        backendPort,
+        basePath: '/',
+        onLog: (entry) => this.pushLog(inst, entry),
+      });
+
+      inst.stopHandles = handles.stop;
+      inst.isBackendAlive = handles.isBackendAlive;
+      inst.isViteAlive = handles.isViteAlive;
+      inst.status = 'running';
+      this.pushLog(inst, {
+        ts: Date.now(),
+        stream: 'system',
+        source: 'system',
+        text: `实时工作区沙箱已就绪：http://127.0.0.1:${vitePort}/`,
+      });
+      return this.toStatusResponse(inst);
+    } catch (err) {
+      inst.status = 'error';
+      inst.errorMessage = err instanceof Error ? err.message : String(err);
+      this.pushLog(inst, {
+        ts: Date.now(),
+        stream: 'stderr',
+        source: 'system',
+        text: `启动失败：${inst.errorMessage}`,
+      });
+      return this.toStatusResponse(inst);
+    }
+  }
+
+  /**
+   * 代理 /preview/:sessionId/:token/* 的 HTTP 请求（流式透传，完整保留 Cookie / Authorization / SSE）。
+   */
+  async proxyHttpRequest(params: {
+    sessionId: string;
+    proxyToken: string;
+    subPath: string;
+    method: string;
+    headers: Headers;
+    body?: ReadableStream<Uint8Array> | null;
+    signal?: AbortSignal;
+  }): Promise<Response> {
+    const inst = this.resolveVerifiedProxyInstance(params.sessionId, params.proxyToken);
+    if (!inst || inst.status !== 'running' || !inst.vitePort) {
+      return new Response('Workspace sandbox is not running', { status: 503 });
+    }
+    inst.lastAccessAt = Date.now();
+    inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
+
+    const cleanSub = params.subPath.startsWith('/') ? params.subPath : `/${params.subPath}`;
+    const targetUrl = `http://127.0.0.1:${inst.vitePort}${cleanSub}`;
+
+    const forwardHeaders = new Headers();
+    for (const [k, v] of params.headers.entries()) {
+      const lower = k.toLowerCase();
+      if (lower === 'host' || lower === 'connection' || lower === 'content-length') continue;
+      forwardHeaders.set(k, v);
+    }
+    forwardHeaders.set('host', `127.0.0.1:${inst.vitePort}`);
+
+    const fetchInit: RequestInit & { duplex?: 'half' } = {
+      method: params.method,
+      headers: forwardHeaders,
+      redirect: 'manual',
+      signal: params.signal,
+    };
+    if (params.method !== 'GET' && params.method !== 'HEAD' && params.body) {
+      fetchInit.body = params.body as unknown as RequestInit['body'];
+      fetchInit.duplex = 'half';
+    }
+    const upstream = await fetch(targetUrl, fetchInit);
+
+    const outHeaders = new Headers(upstream.headers);
+    outHeaders.delete('content-encoding');
+    outHeaders.delete('content-length');
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  }
+
+  /**
+   * 挂载到 Node http.Server 的 WebSocket Upgrade 代理，打通 /preview/:sessionId/:token/* 下的 Vite HMR 与后端 WS。
+   */
+  handleWebSocketUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): boolean {
+    const rawUrl = req.url ?? '';
+    const match = /^\/preview\/([^/]+)\/([^/]+)(\/.*)?$/.exec(rawUrl);
+    if (!match) return false;
+
+    const sessionId = decodeURIComponent(match[1]);
+    const token = decodeURIComponent(match[2]);
+    const subPath = match[3] || '/';
+    const inst = this.resolveVerifiedProxyInstance(sessionId, token);
+    if (!inst || inst.status !== 'running' || !inst.vitePort) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
+
+    const upstream = net.connect(inst.vitePort, '127.0.0.1', () => {
+      const lines = [`${req.method || 'GET'} ${subPath} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i];
+        const v = req.rawHeaders[i + 1];
+        if (k.toLowerCase() === 'host') {
+          lines.push(`Host: 127.0.0.1:${inst.vitePort}`);
+        } else {
+          lines.push(`${k}: ${v}`);
+        }
+      }
+      lines.push('', '');
+      upstream.write(lines.join('\r\n'));
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+    return true;
+  }
+
+  private resolveVerifiedProxyInstance(
+    sessionId: string,
+    proxyToken: string,
+  ): ManagedWorkspaceSandbox | null {
+    const inst = this.instances.get(sessionId);
+    if (!inst || !proxyToken || proxyToken.length !== inst.proxyToken.length) return null;
+    try {
+      const ok = crypto.timingSafeEqual(
+        Buffer.from(proxyToken, 'utf8'),
+        Buffer.from(inst.proxyToken, 'utf8'),
+      );
+      return ok ? inst : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async evictExpired(): Promise<void> {
+    const now = Date.now();
+    for (const [sessionId, inst] of this.instances.entries()) {
+      if (now >= inst.expiresAt) {
+        await this.stopSession(sessionId);
+      }
+    }
+  }
+
+  async stopSession(sessionId: string): Promise<void> {
+    const inst = this.instances.get(sessionId);
+    if (!inst) return;
+    this.instances.delete(sessionId);
+    inst.status = 'stopped';
+    try {
+      await inst.stopHandles?.();
+    } catch {
+      // ignore
+    }
+  }
+
+  async stopAll(): Promise<void> {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    const ids = Array.from(this.instances.keys());
+    for (const id of ids) {
+      await this.stopSession(id);
+    }
+  }
+}
+
+export const workspaceSandboxManager = new WorkspaceSandboxManager();

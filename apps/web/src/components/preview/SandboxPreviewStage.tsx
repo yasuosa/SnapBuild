@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Code2,
   Crosshair,
+  ExternalLink,
   Home,
   Loader2,
   Minimize2,
@@ -14,7 +15,12 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { FullstackRuntimeStatus, VisualInspectAnchor } from '@snapbuild/shared';
+import type {
+  FullstackRuntimeStatus,
+  VisualInspectAnchor,
+  WorkspaceSandboxStatusResponse,
+} from '@snapbuild/shared';
+import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { useThemeStore } from '../../stores/useThemeStore';
 import { toast } from '../../stores/useToastStore';
@@ -160,6 +166,10 @@ export function SandboxPreviewStage({
 
   const [srcdoc, setSrcdoc] = useState<string>('');
   const [iframeKey, setIframeKey] = useState<number>(0);
+  const [preferLiveSandbox, setPreferLiveSandbox] = useState<boolean>(true);
+  const [liveSandbox, setLiveSandbox] = useState<WorkspaceSandboxStatusResponse | null>(null);
+  const [liveSandboxStarting, setLiveSandboxStarting] = useState<boolean>(false);
+  const [livePath, setLivePath] = useState<string>('/');
   const [committingDraft, setCommittingDraft] = useState<boolean>(false);
   const [selectedDesignEl, setSelectedDesignEl] = useState<SelectedDesignElement | null>(null);
   const [activeRuntimeProxyUrl, setActiveRuntimeProxyUrl] = useState<string | null>(null);
@@ -243,6 +253,74 @@ export function SandboxPreviewStage({
     if (!viewingVersion) return false;
     return versions.some((v) => v.versionNumber < viewingVersion.versionNumber);
   }, [versions, viewingVersion]);
+
+  const shouldUseLiveSandbox =
+    preferLiveSandbox &&
+    Boolean(currentSession?.id) &&
+    Boolean(viewingVersion?.id) &&
+    !inspectMode &&
+    !designMode &&
+    unsavedFileCount === 0 &&
+    !isGenerating;
+
+  const refreshLiveSandboxStatus = useCallback(() => {
+    if (!currentSession?.id) return;
+    void api
+      .getWorkspaceSandboxStatus(currentSession.id)
+      .then((st) => setLiveSandbox(st))
+      .catch(() => {});
+  }, [currentSession?.id]);
+
+  // 自动拉起或增量热同步真实 Vite 工作区沙箱（支持实时 HMR、全栈 /api 代理与 public/ 真实静态资源）
+  useEffect(() => {
+    if (!shouldUseLiveSandbox || !currentSession?.id || !viewingVersion?.id) {
+      return;
+    }
+    let cancelled = false;
+    setLiveSandboxStarting(true);
+    void api
+      .startWorkspaceSandbox(currentSession.id, viewingVersion.id)
+      .then((status) => {
+        if (cancelled) return;
+        setLiveSandbox(status);
+        setLiveSandboxStarting(false);
+        if (status.engineMode === 'legacy') {
+          setPreferLiveSandbox(false);
+        } else if (status.status === 'running' && status.previewUrl) {
+          setPreviewStatus('ready');
+          setPreviewError(null);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLiveSandboxStarting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    shouldUseLiveSandbox,
+    currentSession?.id,
+    viewingVersion?.id,
+    sandboxRestartKey,
+    setPreviewStatus,
+    setPreviewError,
+  ]);
+
+  const activeLivePreviewUrl = useMemo(() => {
+    if (
+      !shouldUseLiveSandbox ||
+      !liveSandbox ||
+      liveSandbox.status !== 'running' ||
+      !liveSandbox.previewUrl ||
+      liveSandbox.sessionId !== currentSession?.id
+    ) {
+      return null;
+    }
+    const base = liveSandbox.previewUrl.replace(/\/+$/, '');
+    const suffix = livePath.startsWith('/') || livePath.startsWith('#') ? livePath : `/${livePath}`;
+    return `${base}${suffix}`;
+  }, [shouldUseLiveSandbox, liveSandbox, currentSession?.id, livePath]);
 
   const postToSandbox = useCallback((type: string, payload: Record<string, unknown>) => {
     const iframeWindow = iframeRef.current?.contentWindow;
@@ -1053,18 +1131,27 @@ export function SandboxPreviewStage({
   }, [navState.canGoForward, postToSandbox, previewStatus]);
 
   const handleNavHome = useCallback(() => {
+    if (activeLivePreviewUrl) {
+      setLivePath('/');
+      setAddressInput('/');
+      return;
+    }
     if (previewStatus !== 'ready') return;
     postToSandbox('nav_go', { path: '/' });
-  }, [postToSandbox, previewStatus]);
+  }, [activeLivePreviewUrl, postToSandbox, previewStatus]);
 
   const handleNavAddressSubmit = useCallback(
     (e: FormEvent) => {
       e.preventDefault();
-      if (previewStatus !== 'ready') return;
       const target = addressInput.trim() || '/';
+      if (activeLivePreviewUrl) {
+        setLivePath(target);
+        return;
+      }
+      if (previewStatus !== 'ready') return;
       postToSandbox('nav_go', { path: target });
     },
-    [addressInput, postToSandbox, previewStatus],
+    [activeLivePreviewUrl, addressInput, postToSandbox, previewStatus],
   );
 
   const handleCommitDraft = async () => {
@@ -1077,11 +1164,11 @@ export function SandboxPreviewStage({
     }
   };
 
-  const showEmptyPlaceholder = !srcdoc && !previewError;
+  const showEmptyPlaceholder = !srcdoc && !activeLivePreviewUrl && !previewError;
   // 首版生成、或用户主动切直播、或多轮修改进入流式写码阶段时直接呈现右侧实时编写直播
   const showLiveStage =
     isGenerating &&
-    (!srcdoc ||
+    ((!srcdoc && !activeLivePreviewUrl) ||
       liveBuildOverlayMode === 'live' ||
       (liveBuildOverlayMode === 'auto' && hasStreamingFiles));
 
@@ -1190,7 +1277,7 @@ export function SandboxPreviewStage({
                     <Home className="h-3 w-3" />
                   </button>
                 )}
-                {navState.length > 1 && (
+                {navState.length > 1 && !activeLivePreviewUrl && (
                   <span
                     title={`预览浏览历史：第 ${navState.index + 1} 步 / 共 ${navState.length} 步`}
                     className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono tabular-nums text-[10px] leading-none text-[var(--text-muted)]"
@@ -1199,6 +1286,52 @@ export function SandboxPreviewStage({
                   </span>
                 )}
               </form>
+
+              {currentSession && viewingVersion && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPreferLiveSandbox((v) => !v)}
+                    title={
+                      activeLivePreviewUrl
+                        ? `当前为真实 Vite 工作区沙箱（${liveSandbox?.providerKind ?? 'local'}），点击可切换离线快照`
+                        : '点击切换至真实 Vite 工作区沙箱（支持实时 HMR、全栈代理与完整 npm 生态）'
+                    }
+                    className={cn(
+                      'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors cursor-pointer',
+                      activeLivePreviewUrl
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {liveSandboxStarting && preferLiveSandbox ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full',
+                          activeLivePreviewUrl ? 'bg-emerald-500' : 'bg-[var(--text-muted)]',
+                        )}
+                      />
+                    )}
+                    <span className="hidden md:inline">
+                      {activeLivePreviewUrl ? 'Vite 实时' : '离线快照'}
+                    </span>
+                  </button>
+                  {activeLivePreviewUrl && (
+                    <a
+                      href={activeLivePreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="在新标签页打开实时预览"
+                      aria-label="在新标签页打开实时预览"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
+                </div>
+              )}
 
               {isFullscreenPreview && (
                 <button
@@ -1353,14 +1486,25 @@ export function SandboxPreviewStage({
                     'h-full w-full sm:h-[844px] sm:max-h-full sm:w-[390px] sm:max-w-full sm:rounded-[28px] sm:border-[4px] sm:border-[var(--border-strong)] sm:shadow-2xl',
                 )}
               >
-                <iframe
-                  key={iframeKey}
-                  ref={iframeRef}
-                  title="SnapBuild 隔离沙箱预览"
-                  sandbox="allow-scripts allow-forms allow-modals"
-                  srcDoc={srcdoc}
-                  className="h-full w-full border-0 bg-transparent"
-                />
+                {activeLivePreviewUrl ? (
+                  <iframe
+                    key={`live-${iframeKey}-${activeLivePreviewUrl}`}
+                    ref={iframeRef}
+                    title="SnapBuild 真实工作区实时预览"
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
+                    src={activeLivePreviewUrl}
+                    className="h-full w-full border-0 bg-transparent"
+                  />
+                ) : (
+                  <iframe
+                    key={iframeKey}
+                    ref={iframeRef}
+                    title="SnapBuild 隔离沙箱预览"
+                    sandbox="allow-scripts allow-forms allow-modals"
+                    srcDoc={srcdoc}
+                    className="h-full w-full border-0 bg-transparent"
+                  />
+                )}
               </div>
             )}
 
@@ -1426,8 +1570,14 @@ export function SandboxPreviewStage({
               />
             )}
 
-          {/* 底部沙箱控制台抽屉（全屏预览时隐藏） */}
-          {!isFullscreenPreview && <SandboxConsoleDrawer />}
+          {/* 底部沙箱控制台、实时服务日志与交互终端抽屉（全屏预览时隐藏） */}
+          {!isFullscreenPreview && (
+            <SandboxConsoleDrawer
+              sessionId={currentSession?.id ?? null}
+              sandboxStatus={liveSandbox}
+              onRefreshSandboxStatus={refreshLiveSandboxStatus}
+            />
+          )}
         </>
       )}
     </div>

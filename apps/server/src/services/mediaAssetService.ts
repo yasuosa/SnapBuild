@@ -1000,7 +1000,7 @@ export async function searchStockImages(
       items: [],
       fallbackUrl,
       error: msg || '图库检索异常',
-      fallbackHint: `图库检索失败（${msg || '网络异常'}），请改用 "${fallbackUrl}" 或定制多层 SVG 插画。`,
+      fallbackHint: `图库检索失败（${msg || '网络异常'}），请改用 "${fallbackUrl}" 或其他可用图片资源。`,
     };
   } finally {
     if (input.budget && persistedCount < effectiveCount) {

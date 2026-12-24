@@ -68,7 +68,8 @@ test('Prompt Cache static prefix remains byte-for-byte identical when switching 
   const fastNone = splitPromptForCache(buildSystemPrompt('react-ts', 'python-fastapi', []));
   const fastA = splitPromptForCache(buildSystemPrompt('react-ts', 'python-fastapi', [styleA]));
   assert.equal(fastNone.staticPrefix, fastA.staticPrefix);
-  assert.match(fastNone.staticPrefix, /IS_OFFLINE_SANDBOX/);
+  assert.match(fastNone.staticPrefix, /\/api\/\*/);
+  assert.ok(!fastNone.staticPrefix.includes('IS_OFFLINE_SANDBOX'));
 
   const planNone = splitPromptForCache(
     buildPlanSystemPrompt('react-ts', 'none', { explicitSkills: [], catalogSkills: catalog }),

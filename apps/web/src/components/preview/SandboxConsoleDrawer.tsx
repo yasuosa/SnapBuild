@@ -1,19 +1,35 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  CornerDownLeft,
+  Loader2,
+  Server,
   Sparkles,
   Terminal,
   Trash2,
   Wrench,
 } from 'lucide-react';
+import type { WorkspaceSandboxStatusResponse } from '@snapbuild/shared';
+import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { useWorkspaceStore, type SandboxConsoleEntry } from '../../stores/useWorkspaceStore';
 
 type LogFilter = 'all' | 'log' | 'warn' | 'error';
+type DrawerTab = 'console' | 'server' | 'terminal';
+
+interface TerminalHistoryEntry {
+  id: string;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  ts: number;
+}
 
 function formatLogTime(ts: number): string {
   const d = new Date(ts);
@@ -23,7 +39,17 @@ function formatLogTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function SandboxConsoleDrawer() {
+interface SandboxConsoleDrawerProps {
+  sessionId?: string | null;
+  sandboxStatus?: WorkspaceSandboxStatusResponse | null;
+  onRefreshSandboxStatus?: () => void;
+}
+
+export function SandboxConsoleDrawer({
+  sessionId = null,
+  sandboxStatus = null,
+  onRefreshSandboxStatus,
+}: SandboxConsoleDrawerProps) {
   const consoleLogs = useWorkspaceStore((s) => s.consoleLogs);
   const visualHealth = useWorkspaceStore((s) => s.visualHealth);
   const clearConsoleLogs = useWorkspaceStore((s) => s.clearConsoleLogs);
@@ -33,9 +59,15 @@ export function SandboxConsoleDrawer() {
   const isGenerating = useWorkspaceStore((s) => s.isGenerating);
 
   const [open, setOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<DrawerTab>('console');
   const [filter, setFilter] = useState<LogFilter>('all');
-  const [height, setHeight] = useState(176);
+  const [height, setHeight] = useState(200);
+  const [cmdInput, setCmdInput] = useState('');
+  const [runningCmd, setRunningCmd] = useState(false);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryEntry[]>([]);
   const dragStateRef = useRef<{ startY: number; startH: number } | null>(null);
+
+  const serverLogs = sandboxStatus?.logs ?? [];
 
   const healthIssues = useMemo<string[]>(() => {
     if (!visualHealth) return [];
@@ -56,11 +88,6 @@ export function SandboxConsoleDrawer() {
     if (visualHealth.cspViolationCount > 0) {
       list.push(
         `拦截 ${visualHealth.cspViolationCount} 次 CSP 外链请求（${visualHealth.cspViolations[0] || 'policy'}）`,
-      );
-    }
-    if (visualHealth.largeEmojiNodesCount > 0) {
-      list.push(
-        `${visualHealth.largeEmojiNodesCount} 处大号 Emoji（>=28px），建议替换为 Lucide 矢量图标或精致 SVG`,
       );
     }
     return list;
@@ -85,7 +112,7 @@ export function SandboxConsoleDrawer() {
     const onMove = (ev: PointerEvent) => {
       if (!dragStateRef.current) return;
       const dy = dragStateRef.current.startY - ev.clientY;
-      setHeight(Math.max(120, Math.min(320, dragStateRef.current.startH + dy)));
+      setHeight(Math.max(120, Math.min(360, dragStateRef.current.startH + dy)));
     };
     const onUp = () => {
       dragStateRef.current = null;
@@ -126,6 +153,45 @@ export function SandboxConsoleDrawer() {
     });
   };
 
+  const handleRunTerminalCommand = async (e: FormEvent) => {
+    e.preventDefault();
+    const cmd = cmdInput.trim();
+    if (!cmd || !sessionId || runningCmd) return;
+    setRunningCmd(true);
+    setCmdInput('');
+    try {
+      const res = await api.execWorkspaceSandboxCommand(sessionId, { command: cmd });
+      setTerminalHistory((prev) => [
+        ...prev.slice(-30),
+        {
+          id: `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          command: cmd,
+          exitCode: res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          durationMs: res.durationMs,
+          ts: Date.now(),
+        },
+      ]);
+      onRefreshSandboxStatus?.();
+    } catch (err) {
+      setTerminalHistory((prev) => [
+        ...prev.slice(-30),
+        {
+          id: `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          command: cmd,
+          exitCode: 1,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : String(err),
+          durationMs: 0,
+          ts: Date.now(),
+        },
+      ]);
+    } finally {
+      setRunningCmd(false);
+    }
+  };
+
   return (
     <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] select-none">
       {open && (
@@ -136,7 +202,7 @@ export function SandboxConsoleDrawer() {
         />
       )}
 
-      {/* 极薄底栏（收起 h-7，展开同位操作头） */}
+      {/* 极薄底栏：Console / Server Logs / Terminal 切换 */}
       <div className="flex h-7 items-center justify-between gap-2 px-2.5 text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
           <button
@@ -158,46 +224,43 @@ export function SandboxConsoleDrawer() {
                 {warnCount}
               </span>
             )}
-            {errorCount === 0 && warnCount === 0 && consoleLogs.length > 0 && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                {consoleLogs.length}
-              </span>
-            )}
             {open ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
           </button>
 
-          {visualHealth && healthIssues.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(true);
-                setFilter('warn');
-              }}
-              title={healthIssues.join('\n')}
-              className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-amber-500/35 bg-amber-500/12 px-1.5 text-[10px] font-medium text-amber-500 hover:bg-amber-500/18 transition-colors cursor-pointer"
-            >
-              <Activity className="h-2.5 w-2.5" />
-              <span>巡检 {healthIssues.length} 项</span>
-            </button>
+          {sessionId && (
+            <div className="flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+              {(
+                [
+                  { id: 'console', label: '浏览器', count: consoleLogs.length },
+                  { id: 'server', label: '服务日志', count: serverLogs.length },
+                  { id: 'terminal', label: 'Terminal', count: terminalHistory.length },
+                ] as Array<{ id: DrawerTab; label: string; count: number }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(tab.id);
+                    if (!open) setOpen(true);
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] transition-colors cursor-pointer',
+                    open && activeTab === tab.id
+                      ? 'bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {tab.id === 'server' && <Server className="h-2.5 w-2.5" />}
+                  <span>{tab.label}</span>
+                  {tab.count > 0 && (
+                    <span className="font-mono text-[9.5px] opacity-70">{tab.count}</span>
+                  )}
+                </button>
+              ))}
+            </div>
           )}
 
-          {open && visualHealth && healthIssues.length === 0 && (
-            <span
-              title={
-                visualHealth.loadedFontFamilies.length > 0
-                  ? `已加载离线字体：${visualHealth.loadedFontFamilies.join('、')}`
-                  : '视觉健康巡检通过'
-              }
-              className="hidden md:inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500"
-            >
-              <Activity className="h-2.5 w-2.5" />
-              <span>
-                健康{visualHealth.loadedFontsCount > 0 ? ` · ${visualHealth.loadedFontsCount} 字体` : ''}
-              </span>
-            </span>
-          )}
-
-          {open && (
+          {open && activeTab === 'console' && (
             <div className="hidden sm:flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
               {(
                 [
@@ -253,7 +316,7 @@ export function SandboxConsoleDrawer() {
             <span>首渲自愈</span>
           </button>
 
-          {open && consoleLogs.length > 0 && (
+          {open && activeTab === 'console' && consoleLogs.length > 0 && (
             <button
               type="button"
               onClick={clearConsoleLogs}
@@ -263,11 +326,21 @@ export function SandboxConsoleDrawer() {
               <Trash2 className="h-3 w-3" />
             </button>
           )}
+          {open && activeTab === 'terminal' && terminalHistory.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setTerminalHistory([])}
+              title="清空终端输出"
+              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 展开日志列表 */}
-      {open && (
+      {/* 展开面板内容 */}
+      {open && activeTab === 'console' && (
         <div
           style={{ height }}
           className="overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11.5px] select-text"
@@ -329,6 +402,115 @@ export function SandboxConsoleDrawer() {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {open && activeTab === 'server' && (
+        <div
+          style={{ height }}
+          className="overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11.5px] select-text"
+        >
+          {serverLogs.length === 0 ? (
+            <div className="flex h-full items-center justify-center text-[11.5px] text-[var(--text-muted)]">
+              {sandboxStatus?.status === 'starting'
+                ? '正在启动 Vite / 后端工作区沙箱…'
+                : '暂无 Vite / 后端运行日志'}
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]/40">
+              {serverLogs.map((log, idx) => (
+                <div
+                  key={`${log.ts}-${idx}`}
+                  className={cn(
+                    'flex items-start gap-2 px-3 py-1 leading-relaxed',
+                    log.stream === 'stderr'
+                      ? 'text-red-400'
+                      : log.stream === 'system'
+                        ? 'text-sky-400'
+                        : 'text-[var(--text-secondary)]',
+                  )}
+                >
+                  <span className="shrink-0 text-[10px] text-[var(--text-muted)] tabular-nums pt-0.5">
+                    {formatLogTime(log.ts)}
+                  </span>
+                  <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 text-[9.5px] uppercase text-[var(--text-muted)]">
+                    {log.source}
+                  </span>
+                  <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">{log.text}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {open && activeTab === 'terminal' && (
+        <div
+          style={{ height }}
+          className="flex flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11.5px] select-text"
+        >
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+            {terminalHistory.length === 0 ? (
+              <div className="text-[11px] text-[var(--text-muted)]">
+                工作区交互终端已就绪（支持 npm install、npx tsc --noEmit、npm run build 等命令）。
+              </div>
+            ) : (
+              terminalHistory.map((item) => (
+                <div key={item.id} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[var(--text-primary)]">
+                    <span className="font-semibold">$ {item.command}</span>
+                    <span
+                      className={cn(
+                        'shrink-0 rounded px-1.5 py-0.5 text-[10px]',
+                        item.exitCode === 0
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-red-500/15 text-red-400',
+                      )}
+                    >
+                      exit {item.exitCode} · {item.durationMs}ms
+                    </span>
+                  </div>
+                  {item.stdout && (
+                    <pre className="whitespace-pre-wrap break-all text-[11px] text-[var(--text-secondary)]">
+                      {item.stdout}
+                    </pre>
+                  )}
+                  {item.stderr && (
+                    <pre className="whitespace-pre-wrap break-all text-[11px] text-red-400">
+                      {item.stderr}
+                    </pre>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+          <form
+            onSubmit={(e) => void handleRunTerminalCommand(e)}
+            className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+          >
+            <span className="text-emerald-400 font-semibold">$</span>
+            <input
+              type="text"
+              value={cmdInput}
+              disabled={!sessionId || runningCmd}
+              onChange={(e) => setCmdInput(e.target.value)}
+              placeholder="输入工作区命令，如 npm install three 或 npx tsc --noEmit"
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+            <button
+              type="submit"
+              disabled={!sessionId || runningCmd || !cmdInput.trim()}
+              className="inline-flex h-5.5 items-center gap-1 rounded bg-[var(--bg-subtle)] px-2 text-[10.5px] font-sans text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            >
+              {runningCmd ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <CornerDownLeft className="h-3 w-3" />
+              )}
+              <span>执行</span>
+            </button>
+          </form>
         </div>
       )}
     </div>

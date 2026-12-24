@@ -116,7 +116,6 @@ import { imageConfigService } from './imageConfigService.js';
 import { MAX_MEDIA_IMAGES_PER_RUN, MediaRunBudget } from './mediaAssetService.js';
 import {
   MAX_EXPLICIT_SKILLS,
-  loadEnabledSkillBySlug,
   readSkillBundleFile,
   resolveSkillsForGeneration,
 } from './skillService.js';
@@ -125,22 +124,12 @@ import { autoFormatDenseWorkspaceFiles } from './codeFormatter.js';
 import {
   formatRenderCriticFeedbackMessage,
   runRenderCritic,
+  type RenderCriticResult,
   type RenderCriticVisionTarget,
 } from './renderCriticService.js';
+import { inspectLivePreviewUrl } from './sandbox/liveBrowserInspector.js';
+import { workspaceSandboxManager } from './sandbox/workspaceSandboxManager.js';
 import {
-  buildSeedIndexCssFromDesignBrief,
-  formatPreFetchedMediaAssetsBlock,
-  parseDesignInspirationBrief,
-  preExecuteDesignMediaPlan,
-  type DesignMediaPlanItem,
-} from './generation/designInspiration.js';
-import {
-  formatDomainExecutionRecipeBlock,
-  resolveDomainBlueprint,
-  synthesizeDomainMediaPlan,
-} from './generation/domainBlueprints.js';
-import {
-  buildSeedIndexCssFromStyleDirection,
   buildStyleDirectionQuestionItem,
   buildStyleDirectionsRequest,
   formatStyleDirectionBriefForExecution,
@@ -932,24 +921,6 @@ export async function executeGenerationStream(
       }
     }
 
-    // 领域意图抗遗忘解析：在自动修复（Auto-Heal）或简短跟进修改时，同步回溯会话标题与历史首轮用户需求，
-    // 防止 3D/地图/图谱/金融终端等专业引擎蓝图在报错自愈时丢失退化成普通官网。
-    const firstUserHistoryPrompt =
-      historyRows.find(
-        (m) =>
-          m.role === 'user' &&
-          m.content.trim().length >= 4 &&
-          !m.content.startsWith('请修复当前预览的控制台与运行时报错'),
-      )?.content ?? '';
-    const directDomainRecipe = resolveDomainBlueprint(request.prompt);
-    const effectiveDomainPrompt =
-      directDomainRecipe.isEngineDriven || request.errorContext?.autoHeal !== true
-        ? directDomainRecipe.id !== 'saas_landing'
-          ? request.prompt
-          : [session.title, firstUserHistoryPrompt, request.prompt].filter(Boolean).join('\n')
-        : [session.title, firstUserHistoryPrompt, request.prompt].filter(Boolean).join('\n');
-    const domainRecipe = resolveDomainBlueprint(effectiveDomainPrompt);
-
     const { explicitSkills, catalogSkills } = resolveSkillsForGeneration(
       db,
       frontendStack,
@@ -957,21 +928,6 @@ export async function executeGenerationStream(
       effectiveSkillSlugs,
       ownerId,
     );
-
-    // 专业图形/引擎驱动型应用自动挂载 interactive-3d-and-canvas 技能（零额外轮次、Auto-Heal 同样生效）
-    if (
-      domainRecipe.isEngineDriven &&
-      !explicitSkills.some((s) => s.slug === 'interactive-3d-and-canvas')
-    ) {
-      const engineSkill = loadEnabledSkillBySlug(db, 'interactive-3d-and-canvas', ownerId);
-      if (engineSkill) {
-        explicitSkills.push(engineSkill);
-        const catIdx = catalogSkills.findIndex((s) => s.slug === 'interactive-3d-and-canvas');
-        if (catIdx !== -1) {
-          catalogSkills.splice(catIdx, 1);
-        }
-      }
-    }
     const loadedStyleSkills = new Set<string>();
     const readSkillResourcePaths = new Set<string>();
     const mediaBudget = new MediaRunBudget(MAX_MEDIA_IMAGES_PER_RUN);
@@ -1622,65 +1578,10 @@ export async function executeGenerationStream(
     const catalogSlugs = catalogSkills.map((s) => s.slug);
     const knownToolNames = new Set(activeTurnTools.map((t) => t.name));
 
-    // ==================== 新会话首版风格预选 Demo 卡片（方案 A：单次结构化 JSON + 同源高保真预选） ====================
+    // ==================== 新会话首版风格预选 Demo 卡片（可选视觉方向参考，不偷偷预写文件） ====================
     let architectBrief: string | undefined;
     let styleDirectionCompleted = false;
     let prePausedStyleQuestion: PausedQuestionPayload | null = null;
-
-    const runParallelMediaPrefetch = async (
-      mediaPlan: DesignMediaPlanItem[],
-      reasonLabel: string,
-    ): Promise<string> => {
-      if (
-        isPlanMode ||
-        !hasMediaServiceConfigured ||
-        mediaPlan.length === 0 ||
-        abortController.signal.aborted
-      ) {
-        return '';
-      }
-      const prefetchStart = Date.now();
-      const prefetched = await preExecuteDesignMediaPlan(db, {
-        sessionId: session.id,
-        ownerId,
-        mediaPlan,
-        budget: mediaBudget,
-        signal: abortController.signal,
-      }).catch(() => []);
-      if (prefetched.length === 0) {
-        return '';
-      }
-      registerGeneratedImageAssets(
-        prefetched.map((a) => ({
-          id: a.attachmentId,
-          name: a.name,
-          relativePath: a.relativePath,
-          mimeType: a.mimeType,
-          sizeBytes: a.sizeBytes,
-          width: a.width,
-          height: a.height,
-          assetUrl: a.virtualUrl,
-          isCurrentTurn: true,
-        })),
-      );
-      createGenerationStep(db, {
-        runId,
-        stepIndex: 0,
-        callId: `prefetch_media_${reasonLabel}_${Date.now()}`,
-        kind: 'tool_call',
-        toolName: 'generate_image',
-        toolSource: 'builtin',
-        argsPreview: {
-          prefetch: true,
-          reason: reasonLabel,
-          slots: prefetched.map((a) => a.slot),
-        },
-        resultSummary: `并行预生成 ${prefetched.length} 张高清真实配图（${prefetched.map((a) => a.slot).join('、')}）`,
-        isError: false,
-        durationMs: Date.now() - prefetchStart,
-      });
-      return formatPreFetchedMediaAssetsBlock(prefetched);
-    };
 
     const hasExplicitStyleSkill = explicitSkills.some((s) => s.slug.startsWith('ui-style-'));
     const shouldOfferStyleDirections =
@@ -1714,7 +1615,7 @@ export async function executeGenerationStream(
           providerId: styleTarget.providerId,
           providerName: styleTarget.summary.providerName,
           model: styleTarget.model,
-          reason: '正在生成 3 套定制视觉风格 Demo 卡片供挑选',
+          reason: '正在生成 3 套视觉风格参考方向供挑选',
         },
       });
 
@@ -1723,12 +1624,6 @@ export async function executeGenerationStream(
           userPrompt: request.prompt,
           frontendStack,
           backendStack,
-          engineContext: domainRecipe.isEngineDriven
-            ? {
-                label: domainRecipe.label,
-                recommendedEngine: domainRecipe.recommendedEngine,
-              }
-            : null,
         });
         const styleStream = styleTarget.runtime.plugin.streamGenerate({
           systemPrompt: styleReq.systemPrompt,
@@ -1799,52 +1694,12 @@ export async function executeGenerationStream(
             };
           } else if (styleOutcome.status !== 'aborted' && !abortController.signal.aborted) {
             const resolvedStyle = resolveSelectedStyleDirection(parsedStyleCards, styleOutcome);
-            let seededCssPath: string | null = null;
-            if (!isPlanMode && (frontendStack === 'react-ts' || frontendStack === 'react-js')) {
-              const cssPath = backendStack !== 'none' ? 'frontend/src/index.css' : 'src/index.css';
-              workspace.writeFile(
-                cssPath,
-                buildSeedIndexCssFromStyleDirection(resolvedStyle.selectedCard),
-              );
-              seededCssPath = cssPath;
-            }
-            const styleBriefBase = formatStyleDirectionBriefForExecution({
+            architectBrief = formatStyleDirectionBriefForExecution({
               card: resolvedStyle.selectedCard,
               userNote: resolvedStyle.userNote,
               wasCustomized: resolvedStyle.wasCustomized,
               wasSkipped: resolvedStyle.wasSkipped,
-              seededCssPath,
             });
-            const styleMediaPlan: DesignMediaPlanItem[] = domainRecipe.isEngineDriven
-              ? []
-              : resolvedStyle.selectedCard.mediaPlan &&
-                  resolvedStyle.selectedCard.mediaPlan.length > 0
-                ? resolvedStyle.selectedCard.mediaPlan
-                : synthesizeDomainMediaPlan(
-                    domainRecipe,
-                    request.prompt,
-                    resolvedStyle.selectedCard,
-                  );
-            const styleMediaBlock = await runParallelMediaPrefetch(
-              styleMediaPlan,
-              'style_direction',
-            );
-            // 专业图形/引擎驱动型应用优先把品类引擎蓝图置于视觉令牌之前，杜绝被皮肤卡片误导成营销官网
-            architectBrief = (
-              domainRecipe.isEngineDriven
-                ? [
-                    formatDomainExecutionRecipeBlock(domainRecipe),
-                    styleBriefBase,
-                    styleMediaBlock,
-                  ]
-                : [
-                    styleBriefBase,
-                    formatDomainExecutionRecipeBlock(domainRecipe),
-                    styleMediaBlock,
-                  ]
-            )
-              .filter(Boolean)
-              .join('\n\n');
             styleDirectionCompleted = true;
 
             const styleDurationMs = Math.max(0, Date.now() - styleStart - styleOutcome.durationMs);
@@ -1859,7 +1714,7 @@ export async function executeGenerationStream(
                 model: executionTarget.model,
                 durationMs: styleDurationMs,
                 usage: hasStyleUsage ? styleUsage : null,
-                reason: `已选定「${resolvedStyle.selectedCard.name}」${styleMediaBlock ? '并预生成高清配图' : ''}，开始正式构建`,
+                reason: `已选定「${resolvedStyle.selectedCard.name}」，开始正式构建`,
               },
             });
           }
@@ -1878,7 +1733,7 @@ export async function executeGenerationStream(
       }
     }
 
-    // ==================== 架构与视觉蓝图预研 + 并行预生图阶段（单模型首版与双模型接力均生效） ====================
+    // ==================== 思考模型架构简报预研（仅双阶段接力或首版需要时执行，零硬编码蓝图/零预生图抢跑） ====================
     if (
       shouldRunDesignBlueprint &&
       !styleDirectionCompleted &&
@@ -1900,8 +1755,8 @@ export async function executeGenerationStream(
           providerName: blueprintTarget.summary.providerName,
           model: blueprintTarget.model,
           reason: shouldRunThinkerBrief
-            ? '思考模型正在规划视觉蓝图与配图方案'
-            : '正在规划视觉架构蓝图与真实配图方案',
+            ? '思考模型正在规划架构与模块拆分'
+            : '正在规划架构与设计方向',
         },
       });
 
@@ -1934,7 +1789,6 @@ export async function executeGenerationStream(
       });
 
       try {
-        // 独立纯文本流式调用，绝不混入工具消息以保护 Claude 4 断点缓存并兼容 DeepSeek-R1/Claude/Gemini 任意组合
         const briefStream = blueprintTarget.runtime.plugin.streamGenerate({
           systemPrompt: briefReq.systemPrompt,
           messages: briefReq.messages,
@@ -1984,48 +1838,6 @@ export async function executeGenerationStream(
 
           if (cleanedBrief) {
             architectBrief = cleanedBrief;
-            // 解析结构化 Design Inspiration 蓝图：自动预置 CSS 令牌底座并在已配置媒体服务时并行预生成高价值配图
-            const { brief: designBrief } = parseDesignInspirationBrief(cleanedBrief);
-            if (
-              !isPlanMode &&
-              designBrief &&
-              (frontendStack === 'react-ts' || frontendStack === 'react-js')
-            ) {
-              const cssPath = backendStack !== 'none' ? 'frontend/src/index.css' : 'src/index.css';
-              if (!workspace.getFileMap().has(cssPath)) {
-                const seededCss = buildSeedIndexCssFromDesignBrief(designBrief);
-                if (seededCss) {
-                  workspace.writeFile(cssPath, seededCss);
-                  architectBrief = `${architectBrief}\n\n- **令牌底座已预置**：系统已按蓝图色板自动预置 \`${cssPath}\`，请优先复用语义变量并保持主题统一。`;
-                }
-              }
-            }
-
-            const effectiveMediaPlan: DesignMediaPlanItem[] = domainRecipe.isEngineDriven
-              ? []
-              : designBrief && designBrief.mediaPlan.length > 0
-                ? designBrief.mediaPlan
-                : synthesizeDomainMediaPlan(domainRecipe, request.prompt);
-            const mediaBlock = await runParallelMediaPrefetch(
-              effectiveMediaPlan,
-              'design_blueprint',
-            );
-            architectBrief = (
-              domainRecipe.isEngineDriven
-                ? [
-                    formatDomainExecutionRecipeBlock(domainRecipe),
-                    architectBrief,
-                    mediaBlock,
-                  ]
-                : [
-                    architectBrief,
-                    formatDomainExecutionRecipeBlock(domainRecipe),
-                    mediaBlock,
-                  ]
-            )
-              .filter(Boolean)
-              .join('\n\n');
-
             const briefPreview = cleanedBrief.slice(0, 300);
             const handoffArgs = {
               phase: 'execution',
@@ -2047,7 +1859,7 @@ export async function executeGenerationStream(
               toolName: 'model_phase_switch',
               toolSource: 'builtin',
               argsPreview: handoffArgs,
-              resultSummary: `架构蓝图已完成（${blueprintTarget.summary.providerName} / ${blueprintTarget.model}）${mediaBlock ? '并预生成高清配图' : ''}，交由执行模型（${executionTarget.summary.providerName} / ${executionTarget.model}）写码与校验`,
+              resultSummary: `架构规划已完成（${blueprintTarget.summary.providerName} / ${blueprintTarget.model}），交由执行模型（${executionTarget.summary.providerName} / ${executionTarget.model}）写码与校验`,
               isError: false,
               durationMs: thinkingDurationMs,
             });
@@ -2062,7 +1874,7 @@ export async function executeGenerationStream(
                 model: executionTarget.model,
                 durationMs: thinkingDurationMs,
                 usage: hasThinkingUsage ? thinkingUsage : null,
-                reason: `蓝图规划完成${mediaBlock ? '且高清配图已就绪' : ''}，开始编写源码与校验`,
+                reason: '架构规划完成，开始编写源码与校验',
               },
             });
           } else {
@@ -2087,7 +1899,7 @@ export async function executeGenerationStream(
               toolName: 'model_phase_switch',
               toolSource: 'builtin',
               argsPreview: fallbackArgs,
-              resultSummary: '架构蓝图未产出有效内容，已自动降级由执行模型结合品类蓝图独立完成',
+              resultSummary: '架构规划未产出有效内容，已自动交由执行模型独立完成',
               isError: false,
               durationMs: thinkingDurationMs,
             });
@@ -2103,7 +1915,7 @@ export async function executeGenerationStream(
                 fallback: true,
                 durationMs: thinkingDurationMs,
                 usage: hasThinkingUsage ? thinkingUsage : null,
-                reason: '蓝图规划跳过，已交由执行模型独立完成',
+                reason: '架构规划跳过，已交由执行模型独立完成',
               },
             });
           }
@@ -2118,7 +1930,7 @@ export async function executeGenerationStream(
         }
         const thinkingDurationMs = Date.now() - thinkingStart;
         const errMsg = thinkErr instanceof Error ? thinkErr.message : String(thinkErr);
-        console.warn('[generation] 蓝图规划阶段异常，已自动降级由执行模型独立完成:', errMsg);
+        console.warn('[generation] 架构规划阶段异常，已自动降级由执行模型独立完成:', errMsg);
         const fallbackArgs = {
           phase: 'execution',
           fromPhase: 'thinking',
@@ -2141,7 +1953,7 @@ export async function executeGenerationStream(
           toolName: 'model_phase_switch',
           toolSource: 'builtin',
           argsPreview: fallbackArgs,
-          resultSummary: '蓝图规划调用受阻，已自动降级由执行模型独立完成',
+          resultSummary: '架构规划调用受阻，已自动降级由执行模型独立完成',
           isError: false,
           durationMs: thinkingDurationMs,
         });
@@ -2157,41 +1969,9 @@ export async function executeGenerationStream(
             fallback: true,
             durationMs: thinkingDurationMs,
             usage: hasThinkingUsage ? thinkingUsage : null,
-            reason: '蓝图规划调用受阻，已自动降级由执行模型独立完成',
+            reason: '架构规划调用受阻，已自动降级由执行模型独立完成',
           },
         });
-      }
-    }
-
-    // 兜底保障：批准 Plan 或全新首版若前面未注入品类执行蓝图/真实配图，则在进入写码循环前统一补齐
-    if (
-      !isPlanMode &&
-      !isPureConversationalTurn &&
-      !isFastLocalEditTurn &&
-      !prePausedStyleQuestion &&
-      (baseVersion === null || stackChanged) &&
-      !abortController.signal.aborted
-    ) {
-      const extraBriefParts: string[] = [];
-      if (!architectBrief || !architectBrief.includes('品类商用成品执行蓝图')) {
-        extraBriefParts.push(formatDomainExecutionRecipeBlock(domainRecipe));
-      }
-      if (
-        hasMediaServiceConfigured &&
-        domainRecipe.expectsRealPhotography &&
-        mediaBudget.getUsed() === 0 &&
-        sessionImageAssets.length === 0
-      ) {
-        const autoMediaBlock = await runParallelMediaPrefetch(
-          synthesizeDomainMediaPlan(domainRecipe, request.prompt),
-          'domain_auto',
-        );
-        if (autoMediaBlock) {
-          extraBriefParts.push(autoMediaBlock);
-        }
-      }
-      if (extraBriefParts.length > 0) {
-        architectBrief = [architectBrief, ...extraBriefParts].filter(Boolean).join('\n\n');
       }
     }
 
@@ -3170,20 +2950,99 @@ export async function executeGenerationStream(
                 });
               }
 
-              const criticRes = await runRenderCritic({
-                db,
-                files: workspace.getFileMap(),
-                frontendStack,
-                backendStack,
-                entryFile: lastVerifyEntryFile,
-                enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
-                userPrompt: effectiveDomainPrompt,
-                includeTablet: true,
-                enableInteractiveSmoke: true,
-                enableVisionCritique: latestSiteOps.enableRenderCriticVision,
-                visionTarget: criticVisionTarget,
-                signal: abortController.signal,
-              });
+              let criticRes: RenderCriticResult;
+              if (workspaceSandboxManager.getEngineMode() === 'workspace') {
+                const liveSb = await workspaceSandboxManager.ensureLivePreview({
+                  sessionId: session.id,
+                  ownerId,
+                  filesOverride: workspace.getFileMap(),
+                  frontendStack,
+                  backendStack,
+                  entryFile: lastVerifyEntryFile,
+                  title: session.title,
+                  signal: abortController.signal,
+                });
+                if (liveSb.status === 'running' && liveSb.previewUrl) {
+                  const live = await inspectLivePreviewUrl({
+                    baseUrl: liveSb.previewUrl,
+                    includeTablet: true,
+                    includeMobile: true,
+                    visionTarget: latestSiteOps.enableRenderCriticVision ? criticVisionTarget : null,
+                    userPrompt: request.prompt,
+                    signal: abortController.signal,
+                  });
+                  const toVp = (vp: typeof live.desktop) =>
+                    vp
+                      ? {
+                          viewport: vp.viewport,
+                          width: vp.width,
+                          height: vp.height,
+                          rootHeight: vp.rootHeight,
+                          isEmptyRoot: vp.isEmptyRoot,
+                          textLength: vp.textLength,
+                          horizontalOverflowPx: vp.horizontalOverflowPx,
+                          brokenImages: vp.brokenImages,
+                          loadedFontsCount: 0,
+                          loadedFontFamilies: [],
+                          canvasCount: vp.canvasCount,
+                          largeEmojiNodesCount: 0,
+                          nestedBorderDepth3PlusCount: 0,
+                          runtimeErrors: vp.consoleErrors,
+                          consoleWarnings: vp.consoleWarnings,
+                          cspViolations: [],
+                          axeViolations: vp.axeViolations,
+                          screenshotBase64: vp.screenshotBase64,
+                        }
+                      : null;
+                  const axeCount =
+                    (live.desktop?.axeViolations.reduce((s, v) => s + v.nodeCount, 0) ?? 0) +
+                    (live.mobile?.axeViolations.reduce((s, v) => s + v.nodeCount, 0) ?? 0);
+                  criticRes = {
+                    passed: live.passed,
+                    skipped: live.skipped,
+                    skipReason: live.skipReason,
+                    entryFile: lastVerifyEntryFile ?? '',
+                    detectedTheme: 'dark',
+                    desktop: toVp(live.desktop),
+                    tablet: toVp(live.tablet),
+                    mobile: toVp(live.mobile),
+                    p0Issues: live.p0Issues,
+                    axeViolationCount: axeCount,
+                    vision: live.vision,
+                    durationMs: live.durationMs,
+                  };
+                } else {
+                  criticRes = await runRenderCritic({
+                    db,
+                    files: workspace.getFileMap(),
+                    frontendStack,
+                    backendStack,
+                    entryFile: lastVerifyEntryFile,
+                    enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
+                    userPrompt: request.prompt,
+                    includeTablet: true,
+                    enableInteractiveSmoke: false,
+                    enableVisionCritique: latestSiteOps.enableRenderCriticVision,
+                    visionTarget: criticVisionTarget,
+                    signal: abortController.signal,
+                  });
+                }
+              } else {
+                criticRes = await runRenderCritic({
+                  db,
+                  files: workspace.getFileMap(),
+                  frontendStack,
+                  backendStack,
+                  entryFile: lastVerifyEntryFile,
+                  enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
+                  userPrompt: request.prompt,
+                  includeTablet: true,
+                  enableInteractiveSmoke: false,
+                  enableVisionCritique: latestSiteOps.enableRenderCriticVision,
+                  visionTarget: criticVisionTarget,
+                  signal: abortController.signal,
+                });
+              }
 
               if (criticRes.vision?.usage && addTokenUsage(mergedUsage, criticRes.vision.usage)) {
                 hasUsage = true;
@@ -4047,15 +3906,7 @@ export async function executeGenerationStream(
                   imageAttachments: sessionImageAssets,
                   signal: abortController.signal,
                   planModeOnly: isPlanMode,
-                  hasMediaServiceConfigured,
-                  expectsRealPhotography:
-                    domainRecipe.expectsRealPhotography && !isFastLocalEditTurn,
-                  mediaMissingGateState,
-                  techAuthenticitySpec: isFastLocalEditTurn
-                    ? null
-                    : (domainRecipe.techAuthenticitySpec ?? null),
-                  techAuthenticityGateState,
-                  userPrompt: effectiveDomainPrompt,
+                  userPrompt: request.prompt,
                   enableCjkFonts: siteConfig.enableSandboxCjkFonts,
                   visionTarget: activeVisionTargetForTools,
                   inspectPreviewState,
@@ -5107,6 +4958,22 @@ export async function executeGenerationStream(
       providerId,
       modelName: model,
     });
+
+    if (workspaceSandboxManager.getEngineMode() === 'workspace') {
+      try {
+        workspaceSandboxManager.syncWorkspaceFromFiles({
+          sessionId: session.id,
+          files: mergedFiles,
+          frontendStack,
+          backendStack,
+          entryFile,
+          title: versionTitle,
+          pruneRemovedSources: true,
+        });
+      } catch {
+        // 磁盘同步失败不阻断版本落库，前端启动预览时会再次同步
+      }
+    }
 
     const stopReason = determineStopReason();
     const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(

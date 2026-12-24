@@ -112,6 +112,9 @@ import type {
   UserRole,
   UserStatus,
   VersionDetailResponse,
+  WorkspaceSandboxCapabilities,
+  WorkspaceSandboxExecResult,
+  WorkspaceSandboxStatusResponse,
 } from '@snapbuild/shared';
 
 export class ApiClientError extends Error {
@@ -176,6 +179,51 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');
+  },
+
+  getWorkspaceSandboxCapabilities(): Promise<WorkspaceSandboxCapabilities> {
+    return requestJson<WorkspaceSandboxCapabilities>('/api/sandbox/capabilities');
+  },
+
+  getWorkspaceSandboxStatus(sessionId: string): Promise<WorkspaceSandboxStatusResponse> {
+    return requestJson<WorkspaceSandboxStatusResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/status`,
+    );
+  },
+
+  startWorkspaceSandbox(
+    sessionId: string,
+    versionId?: string,
+  ): Promise<WorkspaceSandboxStatusResponse> {
+    return requestJson<WorkspaceSandboxStatusResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify(versionId ? { versionId } : {}),
+      },
+    );
+  },
+
+  stopWorkspaceSandbox(sessionId: string): Promise<WorkspaceSandboxStatusResponse> {
+    return requestJson<WorkspaceSandboxStatusResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/stop`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+
+  execWorkspaceSandboxCommand(
+    sessionId: string,
+    body: { command: string; cwdSubdir?: string; timeoutMs?: number },
+  ): Promise<WorkspaceSandboxExecResult> {
+    return requestJson<WorkspaceSandboxExecResult>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/exec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
   },
 
   getStacks(): Promise<StacksResponse> {

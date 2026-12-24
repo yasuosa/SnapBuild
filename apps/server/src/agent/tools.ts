@@ -18,6 +18,7 @@ import type {
 } from '../llm/plugin.js';
 import { sanitizeFilePath } from '../security/pathSanitizer.js';
 import { cleanParsedFileContent } from '../services/protocolParser.js';
+import { readSignedPublicImageAsset } from '../services/attachmentService.js';
 import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
 import {
   MediaRunBudget,
@@ -33,6 +34,11 @@ import {
   type RenderCriticVisionTarget,
 } from '../services/renderCriticService.js';
 import {
+  inspectLivePreviewUrl,
+  type BrowserInspectAction,
+} from '../services/sandbox/liveBrowserInspector.js';
+import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
+import {
   verifyBuild,
   type TechAuthenticitySpec,
   type VerifyBuildResult,
@@ -45,6 +51,7 @@ import {
   fetchUrlReadable,
   formatFetchUrlOutput,
 } from './webFetch.js';
+import { performWebSearch } from './webSearch.js';
 
 export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
@@ -109,7 +116,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   },
   {
     name: 'write_file',
-    description: '在工作区中新建或全量覆写文件（单文件最大 200KB，总文件数上限 40）',
+    description: '在工作区中新建或全量覆写文件（单文件最大 1MB，总文件数上限 200）',
     parameters: {
       type: 'object',
       properties: {
@@ -517,7 +524,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
     name: 'fetch_media_asset',
     description:
-      '从公开 HTTPS 地址安全下载真实图片或 3D PBR 贴图（如 NASA 行星贴图、jsDelivr、Poly Haven、Wikimedia 等开源资源）并落盘为同源免 CORS 签名路径 `/__snap_asset__/...`（无需配置生图 Key，支持直接用于 `<img>` 或 `THREE.TextureLoader`，内置 SSRF 校验与 10MB 限额；地球/月球贴图可直接零延迟复用 `/sandbox/textures/earth-day.jpg` 等内置资源，无需重复下载）。',
+      '从公开 HTTPS 地址安全下载图片或贴图资源（如开源图库、Wikimedia、Poly Haven、jsDelivr 等）并落盘为同源签名路径 `/__snap_asset__/...`（无需配置生图 Key，内置 SSRF 校验与 10MB 限额）。',
     parameters: {
       type: 'object',
       properties: {
@@ -527,7 +534,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
         },
         name: {
           type: 'string',
-          description: '可选保存文件名，例如 jupiter-map.jpg',
+          description: '可选保存文件名，例如 texture-albedo.jpg',
         },
       },
       required: ['url'],
@@ -535,50 +542,109 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
     },
   },
   {
-    name: 'inspect_preview',
+    name: 'run_command',
     description:
-      '在服务端真实无头 Chrome（支持 SwiftShader 软渲染 WebGL）中运行当前工作区并执行桌面/平板/手机三视口截图与交互验证：自动捕获控制台报错、WebGL 着色器警告、破损图片、原生滚动条外露、横向溢出与无障碍违规，并可选执行点击按钮、拖动滑块、拖拽 3D 画布等交互测试；若已配置视觉模型还会直接对真实渲染画面打分并给出像素级视觉修补建议。建议在 `verify_build` 通过后调用 1 次自检（单次运行最多 2 次）。',
+      '在当前会话的真实隔离工作区中执行 Shell 命令（如 `npm install <pkg>` 安装任意依赖、`npx tsc --noEmit`、`npm run build`、运行测试、用 `curl -sL <url> -o public/assets/...` 下载公开开源纹理/模型/数据集到工作区 `public/`、或测试后端接口）。所有文件变更与依赖安装都会持久化到工作区。',
     parameters: {
       type: 'object',
       properties: {
+        command: {
+          type: 'string',
+          description: '要执行的 Shell 命令',
+        },
+        cwd_subdir: {
+          type: 'string',
+          description: '可选工作区子目录，例如 frontend 或 backend',
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: '可选超时毫秒数（1000~120000，默认 45000）',
+        },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      '实时搜索公开互联网文档、最新库 API 用法、开源素材/纹理/模型直链或技术方案，返回标题、URL 与摘要（可配合 fetch_url 或 fetch_media_asset / run_command 使用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '检索关键词（技术文档与开源资源推荐英文关键词）',
+        },
+        max_results: {
+          type: 'integer',
+          description: '期望返回条数（1~8，默认 5）',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_preview',
+    description:
+      '在服务端真实无头 Chrome（支持 SwiftShader WebGL）中打开当前应用的实时预览 URL，返回桌面/平板/手机三视口渲染状态、紧凑可交互元素树（@e1/@e2）、真实控制台报错、网络 404/500 报错、破损图片与横向溢出；支持执行任意真实交互动作（goto/click/fill/select/press/set_slider/drag/wait）并结合视觉模型给出像素级修补建议。',
+    parameters: {
+      type: 'object',
+      properties: {
+        url_path: {
+          type: 'string',
+          description: '可选页面路由路径，默认 "/"',
+        },
         include_tablet: {
           type: 'boolean',
           description: '是否同时检查平板视口（768×1024），默认 true',
         },
         actions: {
           type: 'array',
-          description: '可选：按顺序在桌面端执行的真实交互测试步骤（最多 6 步）；不传时自动执行按钮/滑块/画布拖拽冒烟测试',
+          description: '可选：按顺序在桌面端执行的真实交互验证步骤（最多 10 步）',
           items: {
             type: 'object',
             properties: {
               type: {
                 type: 'string',
-                enum: ['click', 'set_slider', 'drag_canvas', 'wait'],
+                enum: ['goto', 'click', 'fill', 'select', 'press', 'set_slider', 'drag', 'drag_canvas', 'wait'],
                 description: '交互动作类型',
+              },
+              ref: {
+                type: 'string',
+                description: '可选元素引用（如上一轮返回的 "@e3"）',
               },
               text: {
                 type: 'string',
-                description: 'click 时按可见按钮文案匹配（如「云层」「自转」「复位视角」）',
+                description: 'click 时按可见按钮或链接文案匹配',
               },
               selector: {
                 type: 'string',
                 description: '可选 CSS 选择器',
               },
+              url_path: {
+                type: 'string',
+                description: 'goto 时跳转的目标路由路径',
+              },
               value: {
-                type: 'number',
-                description: 'set_slider 时设置的目标数值',
+                description: 'fill/select/set_slider 时写入的文本或数值',
+              },
+              key: {
+                type: 'string',
+                description: 'press 时触发的键盘按键名（如 Enter、Escape、Space、ArrowRight）',
               },
               dx: {
                 type: 'number',
-                description: 'drag_canvas 时水平拖拽像素偏移，默认 120',
+                description: 'drag 时水平拖拽像素偏移，默认 120',
               },
               dy: {
                 type: 'number',
-                description: 'drag_canvas 时垂直拖拽像素偏移，默认 -30',
+                description: 'drag 时垂直拖拽像素偏移，默认 -30',
               },
               ms: {
                 type: 'number',
-                description: 'wait 时等待毫秒数（50~2000）',
+                description: 'wait 时等待毫秒数（50~3000）',
               },
             },
             required: ['type'],
@@ -651,6 +717,7 @@ export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
   'load_skill',
   'read_skill_resource',
   'read_attachment',
+  'web_search',
   'fetch_url',
   'ask_user_question',
   'submit_plan',
@@ -1206,19 +1273,47 @@ export async function executeAgentTool(
 
       case 'verify_build': {
         const entryFile = asString(args.entry_file ?? args.entryFile).trim() || undefined;
-        // 预检前自动用 Prettier 就地格式化密排/单行压缩文件，100% 保留原有逻辑并消除无意义的整文件重写
         const autoFormatRes = await autoFormatDenseWorkspaceFiles(ctx.workspace);
-        const allowMediaMissingBlock = Boolean(
-          ctx.hasMediaServiceConfigured &&
-            ctx.expectsRealPhotography &&
-            ctx.mediaMissingGateState &&
-            !ctx.mediaMissingGateState.blockedOnce,
-        );
-        const allowTechAuthenticityBlock = Boolean(
-          ctx.techAuthenticitySpec &&
-            ctx.techAuthenticityGateState &&
-            !ctx.techAuthenticityGateState.blockedOnce,
-        );
+        const formattedHint =
+          autoFormatRes.formatted.length > 0
+            ? `（已自动格式化 ${autoFormatRes.formatted
+                .map((f) => `${f.path} ${f.beforeLines}→${f.afterLines}行`)
+                .join('、')}）`
+            : '';
+
+        if (workspaceSandboxManager.getEngineMode() === 'workspace' && ctx.sessionId) {
+          const realCheck = await workspaceSandboxManager.verifyRealBuild({
+            sessionId: ctx.sessionId,
+            files: ctx.workspace.getFileMap(),
+            frontendStack: ctx.frontendStack,
+            backendStack: ctx.backendStack,
+            entryFile,
+            signal: ctx.signal,
+          });
+          // 同步脚手架补齐的 package.json 等变更（仅同步 package.json 防止污染虚拟快照）
+          const summary = realCheck.ok
+            ? `真实工具链构建通过（tsc + vite build${ctx.backendStack !== 'none' ? ' + backend' : ''}）${formattedHint}（${realCheck.durationMs}ms）`
+            : `真实工具链构建发现 ${realCheck.errors.length} 处错误（${realCheck.durationMs}ms）`;
+          const llmOutput = realCheck.ok
+            ? `verify_build 通过（真实 tsc + vite build 校验零错误，耗时 ${realCheck.durationMs}ms）。`
+            : `verify_build 失败，真实工具链报错如下，请定位根因修复后重新验证：\n${realCheck.errors.join('\n\n')}`;
+          return {
+            ok: realCheck.ok,
+            toolName: call.name,
+            toolSource,
+            summary,
+            llmOutput,
+            durationMs: realCheck.durationMs,
+            verifyResult: {
+              ok: realCheck.ok,
+              errors: realCheck.errors,
+              warnings: realCheck.warnings,
+              entryFile: entryFile ?? 'src/App.tsx',
+              durationMs: realCheck.durationMs,
+            },
+          };
+        }
+
         const result = await verifyBuild({
           files: ctx.workspace.getFileMap(),
           frontendStack: ctx.frontendStack,
@@ -1226,33 +1321,7 @@ export async function executeAgentTool(
           entryFile,
           qualityMode: 'agent',
           autoFormattedPaths: autoFormatRes.formattedPaths,
-          hasMediaServiceConfigured: ctx.hasMediaServiceConfigured,
-          expectsRealPhotography: ctx.expectsRealPhotography,
-          allowMediaMissingBlock,
-          techAuthenticitySpec: ctx.techAuthenticitySpec,
-          allowTechAuthenticityBlock,
         });
-        if (
-          allowMediaMissingBlock &&
-          ctx.mediaMissingGateState &&
-          result.errors.some((e) => e.includes('[QUALITY:MEDIA_MISSING]'))
-        ) {
-          ctx.mediaMissingGateState.blockedOnce = true;
-        }
-        if (
-          allowTechAuthenticityBlock &&
-          ctx.techAuthenticityGateState &&
-          result.errors.some((e) => e.includes('[QUALITY:TECH_AUTHENTICITY]'))
-        ) {
-          ctx.techAuthenticityGateState.blockedOnce = true;
-        }
-
-        const formattedHint =
-          autoFormatRes.formatted.length > 0
-            ? `（已自动格式化 ${autoFormatRes.formatted
-                .map((f) => `${f.path} ${f.beforeLines}→${f.afterLines}行`)
-                .join('、')}）`
-            : '';
         const dynamicHint =
           result.resolvedDynamicPackages && result.resolvedDynamicPackages.length > 0
             ? `，已动态打包缓存 ${result.resolvedDynamicPackages.join('、')}`
@@ -1845,6 +1914,27 @@ export async function executeAgentTool(
             isCurrentTurn: true,
           };
           const dims = asset.width && asset.height ? ` (${asset.width}x${asset.height})` : '';
+          let publicUrl: string | undefined;
+          if (ctx.sessionId && res.virtualUrl) {
+            const sigMatch = /\/__snap_asset__\/([^/]+)\/([0-9a-f]{32}\.[a-z0-9]{2,6})/i.exec(
+              res.virtualUrl,
+            );
+            if (sigMatch) {
+              try {
+                const rawAsset = readSignedPublicImageAsset(ctx.db, sigMatch[1], sigMatch[2]);
+                const fePrefix = ctx.backendStack !== 'none' ? 'frontend/' : '';
+                publicUrl = workspaceSandboxManager.writePublicAssetFile({
+                  sessionId: ctx.sessionId,
+                  frontendPrefix: fePrefix,
+                  fileName: asset.name,
+                  buffer: rawAsset.buffer,
+                }).publicUrl;
+              } catch {
+                // ignore disk mirror failure
+              }
+            }
+          }
+          const preferredUrl = publicUrl || res.virtualUrl;
           return {
             ok: true,
             toolName: call.name,
@@ -1853,12 +1943,13 @@ export async function executeAgentTool(
             llmOutput: JSON.stringify(
               {
                 ok: true,
+                publicUrl: publicUrl ?? null,
                 virtualUrl: res.virtualUrl,
                 attachmentId: res.attachmentId,
                 width: res.width ?? null,
                 height: res.height ?? null,
                 alt: res.alt ?? prompt.slice(0, 120),
-                usage: `请直接将 "${res.virtualUrl}" 写入 <img src="${res.virtualUrl}" alt="..." />，离线预览、公开分享与导出 ZIP 均会自动展示原图。`,
+                usage: `已写入工作区静态目录，请直接使用 "${preferredUrl}"（<img src="${preferredUrl}" alt="..." />），实时预览与导出工程均原生生效。`,
               },
               null,
               2,
@@ -1931,6 +2022,37 @@ export async function executeAgentTool(
             assetUrl: item.virtualUrl,
             isCurrentTurn: true,
           }));
+          const fePrefix = ctx.backendStack !== 'none' ? 'frontend/' : '';
+          const enrichedItems = res.items.map((item) => {
+            let publicUrl: string | null = null;
+            if (ctx.sessionId && item.virtualUrl) {
+              const sigMatch = /\/__snap_asset__\/([^/]+)\/([0-9a-f]{32}\.[a-z0-9]{2,6})/i.exec(
+                item.virtualUrl,
+              );
+              if (sigMatch) {
+                try {
+                  const rawAsset = readSignedPublicImageAsset(ctx.db, sigMatch[1], sigMatch[2]);
+                  publicUrl = workspaceSandboxManager.writePublicAssetFile({
+                    sessionId: ctx.sessionId,
+                    frontendPrefix: fePrefix,
+                    fileName: item.name,
+                    buffer: rawAsset.buffer,
+                  }).publicUrl;
+                } catch {
+                  // ignore
+                }
+              }
+            }
+            return {
+              publicUrl,
+              virtualUrl: item.virtualUrl,
+              attachmentId: item.attachmentId,
+              width: item.width,
+              height: item.height,
+              alt: item.alt,
+              credit: item.credit,
+            };
+          });
           return {
             ok: true,
             toolName: call.name,
@@ -1940,15 +2062,8 @@ export async function executeAgentTool(
               {
                 ok: true,
                 provider: res.provider,
-                items: res.items.map((item) => ({
-                  virtualUrl: item.virtualUrl,
-                  attachmentId: item.attachmentId,
-                  width: item.width,
-                  height: item.height,
-                  alt: item.alt,
-                  credit: item.credit,
-                })),
-                usage: '请直接将每项的 virtualUrl 写入 <img src="..." alt="..." />，离线预览、公开分享与导出 ZIP 均会自动展示原图。',
+                items: enrichedItems,
+                usage: '请优先使用每项的 publicUrl（或 virtualUrl）写入 <img src="..." alt="..." />，实时预览与导出工程均原生可用。',
               },
               null,
               2,
@@ -2016,19 +2131,42 @@ export async function executeAgentTool(
             isCurrentTurn: true,
           };
           const dims = asset.width && asset.height ? ` (${asset.width}x${asset.height})` : '';
+          let publicUrl: string | undefined;
+          if (ctx.sessionId && res.virtualUrl) {
+            const sigMatch = /\/__snap_asset__\/([^/]+)\/([0-9a-f]{32}\.[a-z0-9]{2,6})/i.exec(
+              res.virtualUrl,
+            );
+            if (sigMatch) {
+              try {
+                const rawAsset = readSignedPublicImageAsset(ctx.db, sigMatch[1], sigMatch[2]);
+                const fePrefix = ctx.backendStack !== 'none' ? 'frontend/' : '';
+                const written = workspaceSandboxManager.writePublicAssetFile({
+                  sessionId: ctx.sessionId,
+                  frontendPrefix: fePrefix,
+                  fileName: asset.name,
+                  buffer: rawAsset.buffer,
+                });
+                publicUrl = written.publicUrl;
+              } catch {
+                // 忽略落盘异常，仍可通过 virtualUrl 访问
+              }
+            }
+          }
+          const preferredUrl = publicUrl || res.virtualUrl;
           return {
             ok: true,
             toolName: call.name,
             toolSource,
-            summary: `已安全下载并持久化外部贴图/图片 ${asset.name}${dims}`,
+            summary: `已安全下载并持久化外部素材 ${asset.name}${dims}`,
             llmOutput: JSON.stringify(
               {
                 ok: true,
+                publicUrl: publicUrl ?? null,
                 virtualUrl: res.virtualUrl,
                 attachmentId: res.attachmentId,
                 width: res.width ?? null,
                 height: res.height ?? null,
-                usage: `已缓存至同源本地资源库，可直接用于 <img src="${res.virtualUrl}" /> 或 new THREE.TextureLoader().load("${res.virtualUrl}")（离线预览、公开分享与导出 ZIP 均自动生效）。`,
+                usage: `已写入工作区静态目录，请直接使用 "${preferredUrl}"（如 <img src="${preferredUrl}" /> 或 TextureLoader.load("${preferredUrl}")），实时预览与导出工程均原生可用。`,
               },
               null,
               2,
@@ -2047,7 +2185,7 @@ export async function executeAgentTool(
             {
               ok: false,
               error: res.error || '下载失败',
-              hint: '可检查链接是否可公开直达，地球/月球贴图可直接零延迟使用内置路径 /sandbox/textures/earth-day.jpg、/sandbox/textures/earth-night.jpg、/sandbox/textures/earth-clouds.png、/sandbox/textures/earth-water.png、/sandbox/textures/earth-topology.png、/sandbox/textures/moon.jpg。',
+              hint: '请检查链接是否为公开可直达的 HTTPS 资源，或改用其他开源镜像与图片素材工具。',
             },
             null,
             2,
@@ -2056,15 +2194,112 @@ export async function executeAgentTool(
         };
       }
 
+      case 'run_command': {
+        if (!ctx.sessionId) {
+          throw new Error('当前执行上下文缺少 sessionId，无法使用工作区命令终端');
+        }
+        const command = asString(args.command).trim();
+        if (!command) {
+          throw new Error('缺少必填参数 command');
+        }
+        const cwdSubdir = asString(args.cwd_subdir ?? args.cwdSubdir).trim() || undefined;
+        const timeoutMs = asOptionalInt(args.timeout_ms ?? args.timeoutMs);
+
+        // 先将当前内存改动同步到真实工作区，确保命令看到最新代码
+        workspaceSandboxManager.syncWorkspaceFromFiles({
+          sessionId: ctx.sessionId,
+          files: ctx.workspace.getFileMap(),
+          frontendStack: ctx.frontendStack,
+          backendStack: ctx.backendStack,
+        });
+        const beforeDisk = workspaceSandboxManager.readWorkspaceTextFiles(ctx.sessionId);
+        const beforePublic = new Set(
+          workspaceSandboxManager.collectWorkspacePublicFiles(ctx.sessionId).map((f) => f.path),
+        );
+
+        const res = await workspaceSandboxManager.execCommand(ctx.sessionId, command, {
+          cwdSubdir,
+          timeoutMs,
+          signal: ctx.signal,
+        });
+
+        // 回读被命令新增或改写的文本文件（如 npm install 更新 package.json、脚本生成源码），同步回工作区快照
+        const afterDisk = workspaceSandboxManager.readWorkspaceTextFiles(ctx.sessionId);
+        const syncedBack: string[] = [];
+        for (const [relPath, content] of afterDisk.entries()) {
+          if (beforeDisk.get(relPath) !== content) {
+            try {
+              ctx.workspace.writeFile(relPath, content);
+              syncedBack.push(relPath);
+            } catch {
+              // 跳过超限或非源码文件
+            }
+          }
+        }
+        const afterPublic = workspaceSandboxManager.collectWorkspacePublicFiles(ctx.sessionId);
+        const newPublicAssets = afterPublic
+          .filter((f) => !beforePublic.has(f.path))
+          .map((f) => f.path.replace(/^(?:frontend\/)?public/, ''));
+
+        const summary =
+          res.exitCode === 0
+            ? `命令执行成功：${truncatePreview(command, 60)}（${res.durationMs}ms）`
+            : `命令退出码 ${res.exitCode}：${truncatePreview(command, 60)}（${res.durationMs}ms）`;
+
+        return {
+          ok: res.exitCode === 0,
+          toolName: call.name,
+          toolSource,
+          summary,
+          llmOutput: JSON.stringify(
+            {
+              exitCode: res.exitCode,
+              timedOut: res.timedOut,
+              durationMs: res.durationMs,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              ...(syncedBack.length > 0 ? { syncedSourceFiles: syncedBack.slice(0, 20) } : {}),
+              ...(newPublicAssets.length > 0 ? { newPublicUrls: newPublicAssets.slice(0, 20) } : {}),
+            },
+            null,
+            2,
+          ),
+          durationMs: res.durationMs,
+        };
+      }
+
+      case 'web_search': {
+        const query = asString(args.query).trim();
+        if (!query) {
+          throw new Error('缺少必填参数 query');
+        }
+        const maxResults = asOptionalInt(args.max_results ?? args.maxResults) ?? 5;
+        const res = await performWebSearch({
+          query,
+          maxResults,
+          signal: ctx.signal,
+        });
+        return {
+          ok: res.ok,
+          toolName: call.name,
+          toolSource,
+          summary: res.ok
+            ? `检索「${truncatePreview(query, 36)}」返回 ${res.results.length} 条结果（${res.provider}）`
+            : `公网检索失败：${res.error ?? '未知错误'}`,
+          llmOutput: JSON.stringify(res, null, 2),
+          durationMs: Date.now() - start,
+        };
+      }
+
       case 'inspect_preview': {
-        const maxInspectCalls = 2;
+        const maxInspectCalls = 4;
         if (ctx.inspectPreviewState && ctx.inspectPreviewState.calls >= maxInspectCalls) {
           return {
             ok: true,
             toolName: call.name,
             toolSource,
-            summary: `已达到单次运行浏览器自检上限（${maxInspectCalls} 次），请完成剩余修补后直接交付`,
-            llmOutput: `单次运行最多主动调用 ${maxInspectCalls} 次 inspect_preview（已用完）。请根据上一轮浏览器反馈完成定向修补并执行 verify_build 即可交付。`,
+            summary: `已达到单次运行浏览器自检上限（${maxInspectCalls} 次），请完成剩余修补后交付`,
+            llmOutput: `单次运行最多调用 ${maxInspectCalls} 次 inspect_preview（已用完）。请完成修补并 verify_build 后交付。`,
             durationMs: Date.now() - start,
           };
         }
@@ -2072,8 +2307,158 @@ export async function executeAgentTool(
           ctx.inspectPreviewState.calls += 1;
         }
 
+        const urlPath = asString(args.url_path ?? args.urlPath).trim() || '/';
         const includeTablet = args.include_tablet !== false;
         const rawActions = Array.isArray(args.actions) ? args.actions : [];
+
+        // 优先走真实工作区 Vite Dev Server + 实时浏览器自检（支持任意路由、完整交互、真实网络 404/500 与 @e1 元素树）
+        if (workspaceSandboxManager.getEngineMode() === 'workspace' && ctx.sessionId) {
+          const liveActions: BrowserInspectAction[] = [];
+          for (const item of rawActions.slice(0, 10)) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const obj = item as Record<string, unknown>;
+            const rawType = asString(obj.type).trim();
+            const normType = rawType === 'drag_canvas' ? 'drag' : rawType;
+            if (
+              normType !== 'goto' &&
+              normType !== 'click' &&
+              normType !== 'fill' &&
+              normType !== 'select' &&
+              normType !== 'press' &&
+              normType !== 'set_slider' &&
+              normType !== 'drag' &&
+              normType !== 'wait'
+            ) {
+              continue;
+            }
+            liveActions.push({
+              type: normType,
+              ...(typeof obj.ref === 'string' && obj.ref.trim() ? { ref: obj.ref.trim().slice(0, 24) } : {}),
+              ...(typeof obj.selector === 'string' && obj.selector.trim()
+                ? { selector: obj.selector.trim().slice(0, 140) }
+                : {}),
+              ...(typeof obj.text === 'string' && obj.text.trim() ? { text: obj.text.trim().slice(0, 60) } : {}),
+              ...(typeof obj.url_path === 'string' && obj.url_path.trim()
+                ? { urlPath: obj.url_path.trim().slice(0, 200) }
+                : {}),
+              ...(typeof obj.value === 'string' || typeof obj.value === 'number'
+                ? { value: obj.value }
+                : {}),
+              ...(typeof obj.key === 'string' && obj.key.trim() ? { key: obj.key.trim().slice(0, 32) } : {}),
+              ...(typeof obj.dx === 'number' && Number.isFinite(obj.dx) ? { dx: obj.dx } : {}),
+              ...(typeof obj.dy === 'number' && Number.isFinite(obj.dy) ? { dy: obj.dy } : {}),
+              ...(typeof obj.ms === 'number' && Number.isFinite(obj.ms) ? { ms: obj.ms } : {}),
+            });
+          }
+
+          const sandbox = await workspaceSandboxManager.ensureLivePreview({
+            sessionId: ctx.sessionId,
+            ownerId: ctx.ownerId ?? 'agent',
+            filesOverride: ctx.workspace.getFileMap(),
+            frontendStack: ctx.frontendStack,
+            backendStack: ctx.backendStack,
+            signal: ctx.signal,
+          });
+          if (sandbox.status !== 'running' || !sandbox.previewUrl) {
+            return {
+              ok: false,
+              toolName: call.name,
+              toolSource,
+              summary: `实时预览服务启动失败：${sandbox.errorMessage ?? '未知错误'}`,
+              llmOutput: JSON.stringify(
+                {
+                  ok: false,
+                  error: sandbox.errorMessage ?? '实时预览服务启动失败',
+                  recentLogs: sandbox.logs.slice(-15),
+                },
+                null,
+                2,
+              ),
+              durationMs: Date.now() - start,
+            };
+          }
+
+          const live = await inspectLivePreviewUrl({
+            baseUrl: sandbox.previewUrl,
+            urlPath,
+            includeTablet,
+            includeMobile: true,
+            actions: liveActions,
+            visionTarget: ctx.visionTarget ?? null,
+            userPrompt: ctx.userPrompt,
+            signal: ctx.signal,
+          });
+          if (live.skipped) {
+            return {
+              ok: true,
+              toolName: call.name,
+              toolSource,
+              summary: `宿主机未检测到无头 Chrome，已跳过浏览器自检（${live.skipReason ?? 'skipped'}）`,
+              llmOutput: JSON.stringify({ skipped: true, reason: live.skipReason }, null, 2),
+              durationMs: live.durationMs,
+            };
+          }
+          if (ctx.inspectPreviewState) {
+            ctx.inspectPreviewState.passedSinceLastEdit = live.passed;
+          }
+
+          const payload = {
+            passed: live.passed,
+            previewUrl: live.baseUrl,
+            p0Issues: live.p0Issues,
+            actionLogs: live.actionLogs,
+            actionErrors: live.actionErrors,
+            desktop: live.desktop
+              ? {
+                  url: live.desktop.url,
+                  rootHeight: live.desktop.rootHeight,
+                  canvasCount: live.desktop.canvasCount,
+                  overflowPx: live.desktop.horizontalOverflowPx,
+                  brokenImages: live.desktop.brokenImages,
+                  consoleErrors: live.desktop.consoleErrors,
+                  networkErrors: live.desktop.networkErrors,
+                  interactiveRefs: live.desktop.interactiveRefs.slice(0, 30),
+                }
+              : null,
+            tablet: live.tablet
+              ? {
+                  rootHeight: live.tablet.rootHeight,
+                  overflowPx: live.tablet.horizontalOverflowPx,
+                  brokenImages: live.tablet.brokenImages.length,
+                  consoleErrors: live.tablet.consoleErrors,
+                }
+              : null,
+            mobile: live.mobile
+              ? {
+                  rootHeight: live.mobile.rootHeight,
+                  overflowPx: live.mobile.horizontalOverflowPx,
+                  brokenImages: live.mobile.brokenImages,
+                  consoleErrors: live.mobile.consoleErrors,
+                  networkErrors: live.mobile.networkErrors,
+                }
+              : null,
+            vision: live.vision
+              ? {
+                  score: live.vision.score,
+                  summary: live.vision.summary,
+                  blockingIssues: live.vision.blockingIssues,
+                  patchInstructions: live.vision.patchInstructions,
+                }
+              : null,
+          };
+
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: live.passed
+              ? `实时浏览器三视口与交互自检通过${live.vision ? `（视觉评分 ${live.vision.score}/5）` : ''}（${live.durationMs}ms）`
+              : `实时浏览器自检发现 ${live.p0Issues.length} 项问题${live.vision ? `，视觉评分 ${live.vision.score}/5` : ''}`,
+            llmOutput: JSON.stringify(payload, null, 2),
+            durationMs: live.durationMs,
+          };
+        }
+
         const actions: CriticInteractionAction[] = [];
         for (const item of rawActions.slice(0, 6)) {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
@@ -2105,7 +2490,7 @@ export async function executeAgentTool(
           enableCjkFonts: ctx.enableCjkFonts ?? true,
           userPrompt: ctx.userPrompt,
           includeTablet,
-          enableInteractiveSmoke: true,
+          enableInteractiveSmoke: false,
           ...(actions.length > 0 ? { actions } : {}),
           enableVisionCritique: Boolean(ctx.visionTarget),
           visionTarget: ctx.visionTarget ?? null,

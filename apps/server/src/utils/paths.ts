@@ -116,6 +116,18 @@ export function getPkgCacheDir(): string {
   return dir;
 }
 
+export function getWorkspacesDir(): string {
+  const dir = path.join(getDataDir(), 'workspaces');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function getSandboxCacheDir(): string {
+  const dir = path.join(getDataDir(), 'sandbox-cache');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function isPathInsideDir(targetPath: string, rootDir: string): boolean {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);

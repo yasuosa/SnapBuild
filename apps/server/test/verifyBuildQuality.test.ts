@@ -211,103 +211,29 @@ export default function App() {
   assert.ok(!passRes.warnings.some((w) => w.includes('[QUALITY:CSP_FETCH]')));
 });
 
-test('Check 3: flags raw emojis used as large hero/dish visuals without flagging normal UI symbols', async () => {
-  const emojiApp = `import React from 'react';
-const dishes = [
-  { name: '豚骨拉面', image: '🍜' },
-  { name: '三文鱼寿司', image: '🍣' },
-  { name: '天妇罗拼盘', image: '🍤' },
-];
-export default function App() {
-  return (
-    <div className="min-h-screen bg-background text-foreground p-6">
-      <div className="text-5xl">🍜</div>
-      {dishes.map((d) => <div key={d.name}>{d.image}</div>)}
-    </div>
-  );
-}
-`;
-  const res = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: emojiApp }],
-    frontendStack: 'react-ts',
-    backendStack: 'none',
-    qualityMode: 'agent',
-  });
-  assert.equal(res.ok, true);
-  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:EMOJI_MEDIA]')));
-});
-
-test('Check 4: flags Recharts ResponsiveContainer without explicit height parent and passes with h-72 or numeric height', async () => {
-  const badChart = `import React from 'react';
-import { ResponsiveContainer, LineChart, Line } from 'recharts';
-export default function App() {
-  return (
-    <div className="min-h-screen bg-background p-6">
-      <div className="w-full">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={[{ x: 1, y: 2 }]}><Line dataKey="y" /></LineChart>
-        </ResponsiveContainer>
-      </div>
-    </div>
-  );
-}
-`;
-  const goodChart = `import React from 'react';
-import { ResponsiveContainer, LineChart, Line } from 'recharts';
-export default function App() {
-  return (
-    <div className="min-h-screen bg-background p-6">
-      <div className="h-72 w-full min-w-0">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={[{ x: 1, y: 2 }]}><Line dataKey="y" /></LineChart>
-        </ResponsiveContainer>
-      </div>
-    </div>
-  );
-}
-`;
-  const badRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: badChart }],
-    frontendStack: 'react-ts',
-    backendStack: 'none',
-    qualityMode: 'agent',
-  });
-  assert.equal(badRes.ok, true);
-  assert.ok(badRes.warnings.some((w) => w.includes('[QUALITY:RECHARTS_HEIGHT]')));
-
-  const goodRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: goodChart }],
-    frontendStack: 'react-ts',
-    backendStack: 'none',
-    qualityMode: 'agent',
-  });
-  assert.equal(goodRes.ok, true);
-  assert.ok(!goodRes.warnings.some((w) => w.includes('[QUALITY:RECHARTS_HEIGHT]')));
-});
-
-test('Check 5: flags missing root background and excessive box-in-box border density', async () => {
+test('Check 3: does not false-positive on emoji pickers or bordered spreadsheets/neo-brutalist layouts', async () => {
   const boxedDivs = Array.from(
     { length: 20 },
-    (_, i) => `<div key={${i}} className="border border-zinc-800 p-3">区块 ${i}</div>`,
+    (_, i) => `<div key={${i}} className="border-2 border-black p-3">单元格 ${i} 🎉</div>`,
   ).join('\n      ');
-  const wireframeApp = `import React from 'react';
+  const app = `import React from 'react';
 export default function App() {
   return (
     <main className="p-6">
+      <div className="text-5xl">🎉</div>
       ${boxedDivs}
     </main>
   );
 }
 `;
   const res = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: wireframeApp }],
+    files: [{ path: 'src/App.tsx', content: app }],
     frontendStack: 'react-ts',
     backendStack: 'none',
     qualityMode: 'agent',
   });
   assert.equal(res.ok, true);
-  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:ROOT_BG]')));
-  assert.ok(res.warnings.some((w) => w.includes('[QUALITY:BORDER_DENSITY]')));
+  assert.equal(res.warnings.length, 0);
 });
 
 test('Builtin UI Kit (@/components/ui/* & @/lib/utils) and extended M1 vendor packages resolve cleanly, with workspace override precedence', async () => {

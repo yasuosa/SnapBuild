@@ -13,11 +13,6 @@ import {
   findHeadlessChromePath,
   runRenderCritic,
 } from '../src/services/renderCriticService.ts';
-import {
-  formatDomainExecutionRecipeBlock,
-  resolveDomainBlueprint,
-  synthesizeDomainMediaPlan,
-} from '../src/services/generation/domainBlueprints.ts';
 import { buildSeedIndexCssFromDesignBrief } from '../src/services/generation/designInspiration.ts';
 import { parseStyleDirections } from '../src/services/generation/styleDirections.ts';
 
@@ -149,29 +144,7 @@ export default function App() {
   }
 });
 
-test('v0.22.0 Layer 2: Domain blueprint classification, mediaPlan synthesis, style card mediaPlan parsing, and CSS seeding', () => {
-  const fest = resolveDomainBlueprint('做一个独立音乐节互动票务站，支持演出排期与在线购票');
-  assert.equal(fest.id, 'event_ticketing');
-  assert.equal(fest.expectsRealPhotography, true);
-  assert.ok(synthesizeDomainMediaPlan(fest, '独立音乐节互动票务站').length >= 2);
-  assert.match(formatDomainExecutionRecipeBlock(fest), /品类商用成品执行蓝图/);
-
-  const coffee = resolveDomainBlueprint('独立精品咖啡烘焙品牌旗舰店');
-  assert.equal(coffee.id, 'brand_storefront');
-  assert.equal(coffee.expectsRealPhotography, true);
-  assert.ok(synthesizeDomainMediaPlan(coffee, '精品咖啡烘焙品牌旗舰店').length >= 2);
-
-  const slot = resolveDomainBlueprint('做一个好玩的老虎机小游戏');
-  assert.equal(slot.id, 'interactive_game_tool');
-  assert.equal(slot.expectsRealPhotography, false);
-  assert.equal(synthesizeDomainMediaPlan(slot, '老虎机小游戏').length, 0);
-
-  const dash = resolveDomainBlueprint('做一个企业级 SaaS 销售数据分析看板和 CRM 管理系统');
-  assert.equal(dash.id, 'workspace_dashboard');
-
-  const portfolio = resolveDomainBlueprint('建筑设计师个人作品集官网');
-  assert.equal(portfolio.id, 'editorial_portfolio');
-
+test('v0.26.0 Phase 0: Style directions parser & CSS brief builder work without hardcoded domain blueprint routing', () => {
   const cards = parseStyleDirections(`\`\`\`snap-style-directions
 {
   "options": [
@@ -185,10 +158,7 @@ test('v0.22.0 Layer 2: Domain blueprint classification, mediaPlan synthesis, sty
       "surfaceStyle": "glass_glow",
       "tokens": { "background": "#0a0a0f", "foreground": "#fafafa", "card": "#14141d", "primary": "#f97316", "primaryForeground": "#ffffff", "muted": "#1e1e2b", "mutedForeground": "#a1a1aa", "border": "#272736", "radius": "0.75rem" },
       "typography": { "display": "display", "body": "sans" },
-      "preview": { "brandName": "回声现场", "navItems": ["阵容", "票务"], "badge": "2026", "headline": "三天两夜声浪现场", "subheadline": "独立乐队集结", "ctaPrimary": "立即购票", "cards": [{ "title": "主舞台", "subtitle": "压轴演出" }] },
-      "mediaPlan": [
-        { "slot": "hero_stage", "mode": "generate", "promptOrQuery": "indie music festival main stage twilight crowd photography, no text", "aspectRatio": "16:9" }
-      ]
+      "preview": { "brandName": "回声现场", "navItems": ["阵容", "票务"], "badge": "2026", "headline": "三天两夜声浪现场", "subheadline": "独立乐队集结", "ctaPrimary": "立即购票", "cards": [{ "title": "主舞台", "subtitle": "压轴演出" }] }
     },
     {
       "id": "style-b",
@@ -205,8 +175,7 @@ test('v0.22.0 Layer 2: Domain blueprint classification, mediaPlan synthesis, sty
 }
 \`\`\``);
   assert.ok(cards);
-  assert.equal(cards[0].mediaPlan?.length, 1);
-  assert.equal(cards[0].mediaPlan?.[0].slot, 'hero_stage');
+  assert.equal(cards.length, 2);
 
   const seededCss = buildSeedIndexCssFromDesignBrief({
     archetype: 'consumer_lifestyle',
@@ -221,12 +190,13 @@ test('v0.22.0 Layer 2: Domain blueprint classification, mediaPlan synthesis, sty
   assert.match(seededCss, /--primary:\s*#c25934/);
 });
 
-test('v0.22.0 Layer 3: VerifyBuild blocks SVG scene clip-art, CJK text-stroke, incomplete stubs, and missing photography', async () => {
-  // 1. Hand-drawn large SVG scene art with >= 6 primitives -> BLOCKED in agent mode
-  const badSvgApp = `import React from 'react';
+test('v0.26.0 Phase 0: VerifyBuild does NOT false-positive on legitimate SVG diagrams, Todo apps, or styled typography', async () => {
+  // 1. Legitimate custom SVG architecture/clock diagram must PASS
+  const svgDiagramApp = `import React from 'react';
 export default function App() {
   return (
     <main className="min-h-screen bg-zinc-950 text-white p-8">
+      <h1>System Architecture Diagram</h1>
       <svg viewBox="0 0 400 300" className="w-full h-64">
         <rect x="0" y="0" width="400" height="300" fill="#111" />
         <circle cx="80" cy="80" r="30" fill="#f90" />
@@ -241,99 +211,42 @@ export default function App() {
 }
 `;
   const svgRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: badSvgApp }],
+    files: [{ path: 'src/App.tsx', content: svgDiagramApp }],
     frontendStack: 'react-ts',
     backendStack: 'none',
     qualityMode: 'agent',
   });
-  assert.equal(svgRes.ok, false);
-  assert.ok(svgRes.errors.some((e) => e.includes('[QUALITY:SVG_SCENE_ART]')));
+  assert.equal(svgRes.ok, true, `legitimate SVG diagram should pass, got: ${svgRes.errors.join('; ')}`);
 
-  // 2. CJK text-stroke -> BLOCKED in agent mode
-  const strokeCss = `.hero-title { -webkit-text-stroke: 2px #0f172a; }`;
-  const strokeApp = `import React from 'react';
-import './index.css';
+  // 2. Legitimate Todo app mentioning "TODO:" or Coming Soon launch page must PASS
+  const todoApp = `import React, { useState } from 'react';
 export default function App() {
-  return <main className="min-h-screen bg-white text-black p-8"><h1 className="hero-title text-5xl">野声音乐节</h1></main>;
-}
-`;
-  const strokeRes = await verifyBuild({
-    files: [
-      { path: 'src/index.css', content: strokeCss },
-      { path: 'src/App.tsx', content: strokeApp },
-    ],
-    frontendStack: 'react-ts',
-    backendStack: 'none',
-    qualityMode: 'agent',
-  });
-  assert.equal(strokeRes.ok, false);
-  assert.ok(strokeRes.errors.some((e) => e.includes('[QUALITY:CJK_TYPOGRAPHY]')));
-
-  // 3. Incomplete stub ('敬请期待' / empty onClick) -> BLOCKED in agent mode
-  const stubApp = `import React from 'react';
-export default function App() {
+  const [items] = useState(['TODO: Finish Q3 roadmap', 'Coming Soon: Export PDF']);
   return (
     <main className="min-h-screen bg-white text-black p-8">
-      <h1>野声音乐节</h1>
-      <p>更多阵容敬请期待</p>
-      <button type="button" onClick={() => {}}>立即购票</button>
+      <h1>个人待办清单</h1>
+      <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul>
     </main>
   );
 }
 `;
-  const stubRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: stubApp }],
+  const todoRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: todoApp }],
     frontendStack: 'react-ts',
     backendStack: 'none',
     qualityMode: 'agent',
   });
-  assert.equal(stubRes.ok, false);
-  assert.ok(stubRes.errors.some((e) => e.includes('[QUALITY:STUB_INCOMPLETE]')));
+  assert.equal(todoRes.ok, true, `legitimate Todo app should pass, got: ${todoRes.errors.join('; ')}`);
 
-  // 4. Missing real photography on visual domain when media service is configured -> BLOCKED once
-  const noMediaApp = `import React from 'react';
-export default function App() {
-  return (
-    <main className="min-h-screen bg-stone-50 text-stone-900 p-8">
-      <h1 className="text-4xl font-bold">山隅精品咖啡</h1>
-      <p className="mt-2">当季浅烘单品咖啡豆直发</p>
-    </main>
-  );
-}
-`;
-  const missingMediaRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: noMediaApp }],
+  // 3. Real syntax error is still blocked!
+  const brokenApp = `export default function App() { return <div>unclosed; }`;
+  const brokenRes = await verifyBuild({
+    files: [{ path: 'src/App.tsx', content: brokenApp }],
     frontendStack: 'react-ts',
     backendStack: 'none',
     qualityMode: 'agent',
-    hasMediaServiceConfigured: true,
-    expectsRealPhotography: true,
-    allowMediaMissingBlock: true,
   });
-  assert.equal(missingMediaRes.ok, false);
-  assert.ok(missingMediaRes.errors.some((e) => e.includes('[QUALITY:MEDIA_MISSING]')));
-
-  // Once real /__snap_asset__/ is embedded, it passes cleanly!
-  const withMediaApp = `import React from 'react';
-export default function App() {
-  return (
-    <main className="min-h-screen bg-stone-50 text-stone-900 p-8">
-      <h1 className="text-4xl font-bold">山隅精品咖啡</h1>
-      <img src="/__snap_asset__/att1/0123456789abcdef0123456789abcdef.jpg" alt="山隅咖啡" className="w-full h-72 object-cover rounded-xl" />
-    </main>
-  );
-}
-`;
-  const withMediaRes = await verifyBuild({
-    files: [{ path: 'src/App.tsx', content: withMediaApp }],
-    frontendStack: 'react-ts',
-    backendStack: 'none',
-    qualityMode: 'agent',
-    hasMediaServiceConfigured: true,
-    expectsRealPhotography: true,
-    allowMediaMissingBlock: true,
-  });
-  assert.equal(withMediaRes.ok, true, `unexpected errors: ${withMediaRes.errors.join('; ')}`);
+  assert.equal(brokenRes.ok, false);
 });
 
 test('v0.22.0 Layer 4 & 5: Render Critic threshold raised to 4.2 and narrative/section-craft skills enabled by default', () => {
