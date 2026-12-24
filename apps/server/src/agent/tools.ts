@@ -802,6 +802,23 @@ export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
   'submit_plan',
 ]);
 
+export function getBuiltinAgentTools(options?: {
+  allowAskUserQuestion?: boolean;
+  runCommandShellHint?: string;
+}): LLMToolDefinition[] {
+  const allowAsk = options?.allowAskUserQuestion !== false;
+  const shellHint = options?.runCommandShellHint?.trim();
+  return AGENT_TOOLS.filter((t) => allowAsk || t.name !== 'ask_user_question').map((t) => {
+    if (t.name === 'run_command' && shellHint) {
+      return {
+        ...t,
+        description: `${t.description} ${shellHint}`,
+      };
+    }
+    return t;
+  });
+}
+
 export function getPlanModeTools(options?: {
   allowAskUserQuestion?: boolean;
 }): LLMToolDefinition[] {

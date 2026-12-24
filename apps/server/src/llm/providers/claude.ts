@@ -13,12 +13,14 @@ import {
   TEST_CONNECTION_TIMEOUT_MS,
   ProviderRequestError,
   createTimeoutSignal,
+  extractNetworkErrorDetail,
   fetchWithStreamTimeouts,
   formatHttpErrorFromText,
   formatHttpErrorMessage,
   iterateSSELines,
   normalizeBaseUrl,
   safeParseToolArguments,
+  upstreamHttpFetch,
 } from './streamHelpers.js';
 
 const DEFAULT_BASE_URL = 'https://api.anthropic.com';
@@ -401,21 +403,24 @@ export const claudePlugin: LLMProviderPlugin = {
     const { signal, cleanup } = createTimeoutSignal(TEST_CONNECTION_TIMEOUT_MS, externalSignal);
 
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        redirect: 'error',
-        signal,
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': ANTHROPIC_VERSION,
+      const res = await upstreamHttpFetch(
+        endpoint,
+        {
+          method: 'POST',
+          signal,
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': ANTHROPIC_VERSION,
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 1,
+            messages: [{ role: 'user', content: 'hi' }],
+          }),
         },
-        body: JSON.stringify({
-          model,
-          max_tokens: 1,
-          messages: [{ role: 'user', content: 'hi' }],
-        }),
-      });
+        { connectTimeoutMs: TEST_CONNECTION_TIMEOUT_MS },
+      );
 
       if (res.ok) {
         return {
@@ -431,11 +436,14 @@ export const claudePlugin: LLMProviderPlugin = {
         latencyMs: Date.now() - start,
       };
     } catch (err) {
+      const detail = extractNetworkErrorDetail(err);
       return {
         ok: false,
         message: signal.aborted
-          ? '连接探测超时（15秒），请检查网络或代理设置'
-          : `无法连接 Anthropic 接口：${err instanceof Error ? err.message : String(err)}`,
+          ? `连接探测超时（${Math.round(TEST_CONNECTION_TIMEOUT_MS / 1000)}秒），请检查网络或代理设置`
+          : err instanceof ProviderRequestError
+            ? err.message
+            : `无法连接 Anthropic 接口（${detail.summary}）`,
         latencyMs: Date.now() - start,
       };
     } finally {

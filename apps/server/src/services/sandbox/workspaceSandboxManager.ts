@@ -1265,6 +1265,19 @@ class DockerSandboxProvider implements SandboxProvider {
   }
 }
 
+export function formatRunCommandShellHint(
+  providerKind: WorkspaceSandboxProviderKind,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (providerKind === 'docker') {
+    return '当前命令在 Linux Docker 容器（/bin/sh -c）中执行，请使用标准 POSIX Shell 语法（如 ls、mkdir -p、curl -sL）。';
+  }
+  if (platform === 'win32') {
+    return '当前命令在 Windows cmd.exe（/d /s /c）中执行，请勿使用 ls、rm、mkdir -p、Get-ChildItem 等 Linux 或 PowerShell 语法；查文件/列目录请优先调用 list_files、read_file、search_files 或使用 cmd 的 dir 命令。';
+  }
+  return '当前命令在 POSIX Shell（/bin/sh -c）中执行，可使用标准 Shell 语法。';
+}
+
 /**
  * 统一真实工作区沙箱引擎（v0.26.0）：
  * - 每会话持久化独立磁盘目录 `data/workspaces/<sessionId>/`；
@@ -1333,6 +1346,16 @@ export class WorkspaceSandboxManager {
       return this.dockerProvider;
     }
     return this.localProvider;
+  }
+
+  getRunCommandShellHint(): string {
+    let providerKind: WorkspaceSandboxProviderKind = 'local';
+    try {
+      providerKind = this.resolveProvider().kind;
+    } catch {
+      providerKind = 'local';
+    }
+    return formatRunCommandShellHint(providerKind, process.platform);
   }
 
   getCapabilities(): WorkspaceSandboxCapabilities {

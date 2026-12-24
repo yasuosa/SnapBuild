@@ -335,9 +335,11 @@ function StageHandoffCard({
         : `任务已暂停：编译存在 ${verifyErrors.length || 1} 处错误（已保存阶段快照）`
       : stopReason === 'aborted'
         ? '已暂停自动续跑并保存当前阶段进度，可随时一键继续'
-        : remainingCount > 0
-          ? `已完成当前阶段（已保存阶段版本），还剩 ${remainingCount} 项任务待继续`
-          : '已完成当前阶段（已保存阶段版本），可继续完善剩余任务';
+        : stopReason === 'error'
+          ? '生成中途异常中断，已自动保存中断前的阶段版本，可随时一键继续'
+          : remainingCount > 0
+            ? `已完成当前阶段（已保存阶段版本），还剩 ${remainingCount} 项任务待继续`
+            : '已完成当前阶段（已保存阶段版本），可继续完善剩余任务';
 
   const handleSubmitContinue = () => {
     if (disabled) return;
@@ -721,7 +723,8 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       runOutcome &&
         runOutcome.stopReason !== 'awaiting_question' &&
         (STAGE_HANDOFF_STOP_REASONS.has(runOutcome.stopReason) ||
-          (runOutcome.stopReason === 'aborted' && runOutcome.canContinue)),
+          ((runOutcome.stopReason === 'aborted' || runOutcome.stopReason === 'error') &&
+            runOutcome.canContinue)),
     );
 
   const pausedQuestion =

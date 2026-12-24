@@ -34,10 +34,10 @@ import {
   validateSkillScriptArgs,
 } from '../agent/skillScriptRunner.js';
 import {
-  AGENT_TOOLS,
   PLAN_MODE_READONLY_TOOLS,
   SUBMIT_PLAN_TOOL,
   executeAgentTool,
+  getBuiltinAgentTools,
   getPlanModeTools,
   getToolSource,
   normalizeAskUserQuestions,
@@ -731,6 +731,7 @@ export async function executeGenerationStream(
   let assistantMessageId = '';
   let finalStatus: Exclude<GenerationRunStatus, 'running'> = 'error';
   let finalizeAbortedContinuationHook: (() => Promise<boolean>) | null = null;
+  let finalizeErrorRecoveryHook: ((code: string, message: string) => Promise<boolean>) | null = null;
 
   const mergedUsage: TokenUsage = {};
   let hasUsage = false;
@@ -1609,9 +1610,11 @@ export async function executeGenerationStream(
       !parentRunId &&
       initialContinuationDepth === 0;
 
-    const builtinAgentTools = allowAskUserQuestion
-      ? AGENT_TOOLS
-      : AGENT_TOOLS.filter((t) => t.name !== 'ask_user_question');
+    const runCommandShellHint = workspaceSandboxManager.getRunCommandShellHint();
+    const builtinAgentTools = getBuiltinAgentTools({
+      allowAskUserQuestion,
+      runCommandShellHint,
+    });
 
     const {
       activeTurnTools,
@@ -2377,6 +2380,150 @@ export async function executeGenerationStream(
       return true;
     };
 
+    // 非规划模式下若中途遇到网络闪断或上游报错，只要工作区已有可运行文件变更，自动保存阶段快照与断点，
+    // 防止前面多步已验证成果被直接丢弃或在用户点「继续」时被旧版本覆写回滚。
+    finalizeErrorRecoveryHook = async (code: string, message: string): Promise<boolean> => {
+      if (isPlanMode || !assistantMessageId || !workspace.hasChanges()) {
+        return false;
+      }
+      const isExecutableFrontendPathLocal = (filePath: string): boolean => {
+        const lower = filePath.toLowerCase();
+        if (lower.startsWith('backend/')) return false;
+        if (frontendStack === 'html') return lower.endsWith('.html');
+        return /\.(?:tsx|ts|jsx|js|mjs|vue)$/i.test(lower);
+      };
+      const changeSummary = workspace.getChangedSummary();
+      const hasExecutableFrontendFileLocal =
+        baseVersion === null
+          ? [...changeSummary.created, ...changeSummary.modified].some(isExecutableFrontendPathLocal)
+          : workspace.getAllFiles().some((f) => isExecutableFrontendPathLocal(f.path));
+      if (!hasExecutableFrontendFileLocal) {
+        return false;
+      }
+
+      const tokenUsage: TokenUsage | null = hasUsage ? mergedUsage : null;
+      if (!hasRunVerifySinceLastEdit) {
+        try {
+          const verifyRes = await verifyBuild({
+            files: workspace.getFileMap(),
+            frontendStack,
+            backendStack,
+            entryFile: lastVerifyEntryFile,
+            qualityMode: 'warn_only',
+          });
+          hasRunVerifySinceLastEdit = true;
+          consecutiveVerifyFailures = verifyRes.ok ? 0 : consecutiveVerifyFailures + 1;
+          progress.recordVerifyResult(verifyRes.ok, verifyRes.errors);
+          if (verifyRes.entryFile) {
+            lastVerifyEntryFile = verifyRes.entryFile;
+          }
+        } catch {
+          // 忽略异常兜底时的编译校验错误，优先保全阶段代码
+        }
+      }
+
+      const mergedFiles = workspace.getAllFiles();
+      if (mergedFiles.length === 0) {
+        return false;
+      }
+      const entryFile = resolveEntryFile(
+        lastVerifyEntryFile,
+        frontendStack,
+        backendStack,
+        baseVersion,
+        mergedFiles,
+      );
+      const accumulatedExplanation = getAccumulatedExplanation();
+      const versionTitle =
+        artifactTitleHint ||
+        (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
+      const versionSummary = `中断前自动保存阶段进度（共变更 ${changeSummary.totalChanged} 个文件）`;
+      const assistantContent =
+        accumulatedExplanation ||
+        `生成过程中途遇到异常，已自动保留中断前完成的 ${changeSummary.totalChanged} 个文件变更，可点击下方按钮继续完成剩余任务。`;
+      const recoveryErrorMessage = `${message}（已自动保存中断前的阶段版本，可点击继续）`;
+
+      const created = createAiVersionAtomic(db, {
+        sessionId: session.id,
+        parentVersionId: baseVersion?.id ?? null,
+        triggerMessageId: assistantMessageId,
+        assistantContent,
+        tokenUsage,
+        frontendStack,
+        backendStack,
+        entryFile,
+        title: versionTitle,
+        summary: versionSummary,
+        files: mergedFiles,
+        providerId,
+        modelName: model,
+      });
+
+      // createAiVersionAtomic 会将消息标为 completed，需立刻保留 resultVersionId 并还原 error 状态提示原因
+      updateMessageStatus(db, assistantMessageId, {
+        content: assistantContent,
+        status: 'error',
+        resultVersionId: created.version.id,
+        errorMessage: recoveryErrorMessage,
+        tokenUsage,
+      });
+
+      if (workspaceSandboxManager.getEngineMode() === 'workspace') {
+        try {
+          workspaceSandboxManager.syncWorkspaceFromFiles({
+            sessionId: session.id,
+            files: mergedFiles,
+            frontendStack,
+            backendStack,
+            entryFile,
+            title: versionTitle,
+            pruneRemovedSources: true,
+          });
+        } catch {
+          // 磁盘同步失败不阻断阶段快照落库
+        }
+      }
+
+      const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
+        'error',
+        created.version.id,
+      );
+      finalizeRunRecord('error', {
+        resultVersionId: created.version.id,
+        stopReason: 'error',
+        continuationCount,
+        checkpointJson,
+        errorCode: code,
+        errorMessage: recoveryErrorMessage,
+      });
+
+      try {
+        await emit({
+          event: 'version_created',
+          data: {
+            version: created.version,
+            files: created.files,
+          },
+        });
+        await emit({
+          event: 'error',
+          data: {
+            code,
+            message: recoveryErrorMessage,
+            recoverable: true,
+            savedVersionId: created.version.id,
+            stopReason: 'error',
+            continuationCount,
+            canContinue,
+            checkpointSummary,
+          },
+        });
+      } catch {
+        // 客户端已断连时忽略写流失败，数据库阶段版本与断点已安全落盘
+      }
+      return true;
+    };
+
     let pushedGuidanceInCurrentStep = false;
     const pushAgentGuidance = (content: string) => {
       // 同一轮次内合并多条提醒避免连续 user 消息，跨轮只追加绝不改写历史前缀，保全 Prompt Cache
@@ -2627,53 +2774,89 @@ export async function executeGenerationStream(
           : null;
 
       try {
-        const turnStream = runtime.plugin.streamAgentTurn!({
-          systemPrompt: agentSystemPrompt,
-          messages: messagesForTurn,
-          tools: activeTurnTools,
-          model,
-          config: runtime.config,
-          secrets: runtime.secrets,
-          signal: abortController.signal,
-          stepIndex,
-          maxSteps: stageEndStep,
-          context: {
-            sessionId: session.id,
-            userPrompt: request.prompt,
-            frontendStack,
-            backendStack,
-            baseFiles: workspaceSeedFiles,
-            history: historyForLlm,
-            attachments: mainLoopAttachmentsPayload,
-            errorContext: request.errorContext,
-            availableSkillSlugs: catalogSlugs,
-            explicitSkillSlugs: explicitSkills.map((s) => s.slug),
-          },
-        });
+        // 若上游反代先返回 200 响应头随后在产出首包前断开连接（0 chunk），安全自动重试一次当前步
+        let stepReceivedAnyChunk = false;
+        for (let streamAttempt = 0; streamAttempt <= 1; streamAttempt++) {
+          try {
+            const turnStream = runtime.plugin.streamAgentTurn!({
+              systemPrompt: agentSystemPrompt,
+              messages: messagesForTurn,
+              tools: activeTurnTools,
+              model,
+              config: runtime.config,
+              secrets: runtime.secrets,
+              signal: abortController.signal,
+              stepIndex,
+              maxSteps: stageEndStep,
+              context: {
+                sessionId: session.id,
+                userPrompt: request.prompt,
+                frontendStack,
+                backendStack,
+                baseFiles: workspaceSeedFiles,
+                history: historyForLlm,
+                attachments: mainLoopAttachmentsPayload,
+                errorContext: request.errorContext,
+                availableSkillSlugs: catalogSlugs,
+                explicitSkillSlugs: explicitSkills.map((s) => s.slug),
+              },
+            });
 
-        for await (const chunk of turnStream) {
-          if (abortController.signal.aborted) {
+            for await (const chunk of turnStream) {
+              if (abortController.signal.aborted) {
+                break;
+              }
+              stepReceivedAnyChunk = true;
+              if (chunk.type === 'reasoning_delta' && chunk.text) {
+                enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
+              } else if (chunk.type === 'text_delta' && chunk.text) {
+                if (step1Parser) {
+                  step1Parser.push(chunk.text);
+                } else {
+                  emitAgentProseDelta(chunk.text);
+                }
+              } else if (chunk.type === 'tool_call_delta') {
+                stepToolTracker.pushDelta(chunk);
+              } else if (chunk.type === 'tool_call_complete') {
+                stepToolCalls.push(chunk.call);
+              } else if (chunk.type === 'usage' && chunk.usage) {
+                stepUsage = chunk.usage;
+                if (typeof chunk.usage.inputTokens === 'number') {
+                  lastStepInputTokens = chunk.usage.inputTokens;
+                }
+                if (addTokenUsage(mergedUsage, chunk.usage)) {
+                  hasUsage = true;
+                }
+              }
+            }
             break;
-          }
-          if (chunk.type === 'reasoning_delta' && chunk.text) {
-            enqueueEvent({ event: 'reasoning_delta', data: { delta: chunk.text } });
-          } else if (chunk.type === 'text_delta' && chunk.text) {
-            if (step1Parser) {
-              step1Parser.push(chunk.text);
-            } else {
-              emitAgentProseDelta(chunk.text);
+          } catch (streamErr) {
+            const canRetryEmptyStream =
+              streamAttempt === 0 &&
+              !stepReceivedAnyChunk &&
+              stepToolCalls.length === 0 &&
+              !abortController.signal.aborted &&
+              streamErr instanceof ProviderRequestError &&
+              streamErr.code === 'PROVIDER_STREAM_INTERRUPTED';
+            if (!canRetryEmptyStream) {
+              throw streamErr;
             }
-          } else if (chunk.type === 'tool_call_delta') {
-            stepToolTracker.pushDelta(chunk);
-          } else if (chunk.type === 'tool_call_complete') {
-            stepToolCalls.push(chunk.call);
-          } else if (chunk.type === 'usage' && chunk.usage) {
-            stepUsage = chunk.usage;
-            if (typeof chunk.usage.inputTokens === 'number') {
-              lastStepInputTokens = chunk.usage.inputTokens;
-            }
-            if (addTokenUsage(mergedUsage, chunk.usage)) {
-              hasUsage = true;
+            console.warn(
+              `[agent] run=${runId} step=${stepIndex} 上游在产出首包前中断流连接，1 秒后自动重试一次：${streamErr.message}`,
+            );
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                abortController.signal.removeEventListener('abort', onAbortSleep);
+                resolve();
+              }, 1000);
+              const onAbortSleep = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              abortController.signal.addEventListener('abort', onAbortSleep, { once: true });
+            });
+            if (abortController.signal.aborted) {
+              break;
             }
           }
         }
@@ -5221,6 +5404,16 @@ export async function executeGenerationStream(
       message = err.message;
     } else if (err instanceof Error) {
       message = err.message;
+    }
+
+    if (finalizeErrorRecoveryHook) {
+      try {
+        if (await finalizeErrorRecoveryHook(code, message)) {
+          return;
+        }
+      } catch (recoveryErr) {
+        console.error('[generation] 中断阶段快照保存失败，回退常规报错处理:', recoveryErr);
+      }
     }
 
     if (assistantMessageId) {

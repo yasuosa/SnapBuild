@@ -1247,15 +1247,31 @@ export function createRunStreamProcessor(params: {
       case 'error': {
         receivedTerminalEvent = true;
         const errMsg = evt.data.message || '模型生成过程中发生错误';
+        const savedVersionId = evt.data.savedVersionId ?? createdVersionId;
+        const hasErrorRecovery =
+          evt.data.canContinue !== undefined ||
+          evt.data.checkpointSummary !== undefined ||
+          evt.data.stopReason !== undefined;
+        const errorRunOutcome: RunOutcomeInfo | undefined = hasErrorRecovery
+          ? {
+              stopReason: evt.data.stopReason ?? 'error',
+              continuationCount:
+                evt.data.continuationCount !== undefined
+                  ? evt.data.continuationCount
+                  : runMeta.continuationCount,
+              canContinue: Boolean(evt.data.canContinue),
+              checkpointSummary: evt.data.checkpointSummary ?? null,
+            }
+          : undefined;
         const streamSnap = useStreamStore.getState();
         set((state) => {
           const finalizedRun = buildFinalizedRun(
             state,
             'error',
-            createdVersionId,
+            savedVersionId,
             evt.data.code,
             errMsg,
-            undefined,
+            errorRunOutcome,
             streamSnap,
           );
           const nextReasoningByMessage = streamSnap.streamingReasoning
@@ -1283,6 +1299,14 @@ export function createRunStreamProcessor(params: {
             submittingQuestion: false,
             completedTasksByRunId: nextCompletedTasks,
             reasoningByMessage: nextReasoningByMessage,
+            ...(errorRunOutcome && resolvedRunId
+              ? {
+                  runOutcomeByRunId: {
+                    ...state.runOutcomeByRunId,
+                    [resolvedRunId]: errorRunOutcome,
+                  },
+                }
+              : {}),
             runsByMessageId: finalizedRun
               ? { ...state.runsByMessageId, [assistantMsgId]: finalizedRun }
               : state.runsByMessageId,
@@ -1292,6 +1316,7 @@ export function createRunStreamProcessor(params: {
                     ...m,
                     content: streamSnap.streamingText || m.content,
                     status: 'error',
+                    resultVersionId: savedVersionId ?? m.resultVersionId,
                     errorMessage: errMsg,
                   }
                 : m,
@@ -1328,7 +1353,11 @@ export function createRunStreamProcessor(params: {
             get().allowUserByok,
           )
         ) {
-          toast.error('生成失败', errMsg);
+          if (savedVersionId && errorRunOutcome?.canContinue) {
+            toast.warning('生成中途中断，已自动保存阶段版本', errMsg);
+          } else {
+            toast.error('生成失败', errMsg);
+          }
         }
         break;
       }

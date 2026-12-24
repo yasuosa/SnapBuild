@@ -12,10 +12,12 @@ import {
   TEST_CONNECTION_TIMEOUT_MS,
   ProviderRequestError,
   createTimeoutSignal,
+  extractNetworkErrorDetail,
   fetchWithStreamTimeouts,
   formatHttpErrorMessage,
   iterateSSELines,
   normalizeBaseUrl,
+  upstreamHttpFetch,
 } from './streamHelpers.js';
 
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -237,14 +239,17 @@ export const geminiPlugin: LLMProviderPlugin = {
     const { signal, cleanup } = createTimeoutSignal(TEST_CONNECTION_TIMEOUT_MS, externalSignal);
 
     try {
-      const res = await fetch(endpoint, {
-        method: 'GET',
-        redirect: 'error',
-        signal,
-        headers: {
-          'x-goog-api-key': apiKey,
+      const res = await upstreamHttpFetch(
+        endpoint,
+        {
+          method: 'GET',
+          signal,
+          headers: {
+            'x-goog-api-key': apiKey,
+          },
         },
-      });
+        { connectTimeoutMs: TEST_CONNECTION_TIMEOUT_MS },
+      );
 
       if (res.ok) {
         return {
@@ -260,11 +265,14 @@ export const geminiPlugin: LLMProviderPlugin = {
         latencyMs: Date.now() - start,
       };
     } catch (err) {
+      const detail = extractNetworkErrorDetail(err);
       return {
         ok: false,
         message: signal.aborted
-          ? '连接探测超时（15秒），请检查网络或代理设置'
-          : `无法连接 Gemini 接口：${err instanceof Error ? err.message : String(err)}`,
+          ? `连接探测超时（${Math.round(TEST_CONNECTION_TIMEOUT_MS / 1000)}秒），请检查网络或代理设置`
+          : err instanceof ProviderRequestError
+            ? err.message
+            : `无法连接 Gemini 接口（${detail.summary}）`,
         latencyMs: Date.now() - start,
       };
     } finally {

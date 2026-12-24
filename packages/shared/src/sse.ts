@@ -237,5 +237,10 @@ export type GenerateSSEEvent =
         code: string;
         message: string;
         recoverable: boolean;
+        savedVersionId?: string | null;
+        stopReason?: AgentStopReason;
+        continuationCount?: number;
+        canContinue?: boolean;
+        checkpointSummary?: AgentRunCheckpointSummary | null;
       };
     };

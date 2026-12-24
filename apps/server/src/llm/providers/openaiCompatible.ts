@@ -12,12 +12,14 @@ import {
   TEST_CONNECTION_TIMEOUT_MS,
   ProviderRequestError,
   createTimeoutSignal,
+  extractNetworkErrorDetail,
   fetchWithStreamTimeouts,
   formatHttpErrorMessage,
   isLocalhostUrl,
   iterateSSELines,
   normalizeBaseUrl,
   safeParseToolArguments,
+  upstreamHttpFetch,
 } from './streamHelpers.js';
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1';
@@ -306,12 +308,15 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
 
     const { signal, cleanup } = createTimeoutSignal(TEST_CONNECTION_TIMEOUT_MS, externalSignal);
     try {
-      const modelsRes = await fetch(`${baseUrl}/models`, {
-        method: 'GET',
-        redirect: 'error',
-        headers,
-        signal,
-      });
+      const modelsRes = await upstreamHttpFetch(
+        `${baseUrl}/models`,
+        {
+          method: 'GET',
+          headers,
+          signal,
+        },
+        { connectTimeoutMs: TEST_CONNECTION_TIMEOUT_MS },
+      );
 
       if (modelsRes.ok) {
         return {
@@ -323,17 +328,20 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
 
       // 部分兼容网关不开放 /models，回退到极简 1-token 对话探测
       if (modelsRes.status === 404 || modelsRes.status === 405) {
-        const chatRes = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          signal,
-          body: JSON.stringify({
-            model,
-            max_tokens: 1,
-            messages: [{ role: 'user', content: 'ping' }],
-          }),
-        });
+        const chatRes = await upstreamHttpFetch(
+          `${baseUrl}/chat/completions`,
+          {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify({
+              model,
+              max_tokens: 1,
+              messages: [{ role: 'user', content: 'ping' }],
+            }),
+          },
+          { connectTimeoutMs: TEST_CONNECTION_TIMEOUT_MS },
+        );
 
         if (chatRes.ok) {
           return {
@@ -356,10 +364,12 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
         latencyMs: Date.now() - start,
       };
     } catch (err) {
-      const msg =
-        signal.aborted
-          ? '连接探测超时（15秒），请检查网络或代理设置'
-          : `无法连接接口：${err instanceof Error ? err.message : String(err)}`;
+      const detail = extractNetworkErrorDetail(err);
+      const msg = signal.aborted
+        ? `连接探测超时（${Math.round(TEST_CONNECTION_TIMEOUT_MS / 1000)}秒），请检查网络或代理设置`
+        : err instanceof ProviderRequestError
+          ? err.message
+          : `无法连接接口（${detail.summary}）`;
       return {
         ok: false,
         message: msg,
