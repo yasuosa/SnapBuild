@@ -257,6 +257,72 @@ function hasWorkspaceFileForUiKitKey(
  * 递归物化导出工程引用到但尚未自定义的内置 shadcn/ui 组件与 @/lib/utils 源码，
  * 确保解压后无需任何 SnapBuild 私有运行时即可独立完成 Vite 构建。
  */
+const BUNDLED_TEXTURE_REF_RE =
+  /\/(?:sandbox\/)?textures\/(earth-day\.jpg|earth-night\.jpg|earth-clouds\.png|earth-topology\.png|earth-water\.png|moon\.jpg)/gi;
+
+function findSandboxTexturesRoot(): string | null {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  let cursor = currentDir;
+  for (let depth = 0; depth < 8; depth++) {
+    const publicDir = path.join(cursor, 'apps', 'web', 'public', 'sandbox', 'textures');
+    if (fs.existsSync(path.join(publicDir, 'earth-day.jpg'))) {
+      return publicDir;
+    }
+    const distDir = path.join(cursor, 'apps', 'web', 'dist', 'sandbox', 'textures');
+    if (fs.existsSync(path.join(distDir, 'earth-day.jpg'))) {
+      return distDir;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
+}
+
+/**
+ * 自动将工作区引用的 `/sandbox/textures/*` 或 `/textures/*` 内置行星贴图物化到导出工程 `public/textures/*`，
+ * 并重写源码引用为标准 `/textures/<file>`，确保导出 ZIP / GitHub 仓库完全独立离线运行。
+ */
+function materializeBundledTextures(
+  files: ExportScaffoldFile[],
+  normalizedPaths: Set<string>,
+  prefix: string,
+): { rewrittenFiles: ExportScaffoldFile[]; addedTextures: ExportScaffoldFile[] } {
+  const texturesRoot = findSandboxTexturesRoot();
+  if (!texturesRoot) {
+    return { rewrittenFiles: files, addedTextures: [] };
+  }
+
+  const referenced = new Set<string>();
+  const rewrittenFiles = files.map((file) => {
+    if (typeof file.content !== 'string' || !file.content.includes('textures/')) {
+      return file;
+    }
+    BUNDLED_TEXTURE_REF_RE.lastIndex = 0;
+    const nextContent = file.content.replace(BUNDLED_TEXTURE_REF_RE, (_m, fileName: string) => {
+      const lowerName = fileName.toLowerCase();
+      referenced.add(lowerName);
+      return `/textures/${lowerName}`;
+    });
+    return nextContent === file.content ? file : { ...file, content: nextContent };
+  });
+
+  const addedTextures: ExportScaffoldFile[] = [];
+  for (const texName of referenced) {
+    const srcPath = path.join(texturesRoot, texName);
+    const outPath = `${prefix}public/textures/${texName}`;
+    if (!normalizedPaths.has(outPath) && fs.existsSync(srcPath)) {
+      normalizedPaths.add(outPath);
+      addedTextures.push({
+        path: outPath,
+        content: fs.readFileSync(srcPath),
+      });
+    }
+  }
+
+  return { rewrittenFiles, addedTextures };
+}
+
 function materializeBuiltinUiKitFiles(
   files: ExportScaffoldFile[],
   normalizedPaths: Set<string>,
@@ -386,6 +452,12 @@ export function augmentExportFilesWithScaffold(params: {
   const prefix = hasFrontendPrefix ? 'frontend/' : '';
 
   const added: ExportScaffoldFile[] = [];
+  const { rewrittenFiles, addedTextures } = materializeBundledTextures(
+    files,
+    normalizedPaths,
+    prefix,
+  );
+  added.push(...addedTextures);
   const addIfMissing = (relPath: string, content: string) => {
     const fullPath = `${prefix}${relPath}`;
     if (!normalizedPaths.has(fullPath)) {
@@ -395,12 +467,12 @@ export function augmentExportFilesWithScaffold(params: {
   };
 
   if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
-    const materializedUiKit = materializeBuiltinUiKitFiles(files, normalizedPaths, prefix);
+    const materializedUiKit = materializeBuiltinUiKitFiles(rewrittenFiles, normalizedPaths, prefix);
     added.push(...materializedUiKit);
   }
 
   // 同时扫描工作区源码与刚物化的内置 UI Kit 源码，自动补全 @radix-ui/* / cmdk / sonner 等全部依赖
-  const optionalDeps = detectUsedOptionalPackages([...files, ...added]);
+  const optionalDeps = detectUsedOptionalPackages([...rewrittenFiles, ...added]);
   const pkgName = toSafePackageName(title);
   const safeTitle =
     title.replace(/[\r\n]+/g, ' ').replace(/[<>&"]/g, '').trim() || 'SnapBuild App';
@@ -822,5 +894,5 @@ ${dockerHint}
     });
   }
 
-  return [...files, ...added];
+  return [...rewrittenFiles, ...added];
 }

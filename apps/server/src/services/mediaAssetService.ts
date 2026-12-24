@@ -435,6 +435,108 @@ function decodeBase64Image(rawB64: string): Buffer {
  * 调用已配置的独立图片生成服务（兼容 OpenAI Images / SiliconFlow Flux / 自定义兼容网关），
  * 落盘为当前会话签名图片并返回 `/__snap_asset__/...`；未配置时平滑返回 placeholder 降级指引。
  */
+export interface FetchPublicMediaAssetInput {
+  sessionId: string | null;
+  ownerId: string | null;
+  messageId?: string | null;
+  url: string;
+  name?: string;
+  signal?: AbortSignal;
+  budget?: MediaRunBudget;
+  allowLoopback?: boolean;
+}
+
+export interface FetchPublicMediaAssetResult {
+  ok: boolean;
+  budgetExceeded?: boolean;
+  virtualUrl?: string;
+  attachmentId?: string;
+  name?: string;
+  relativePath?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  width?: number | null;
+  height?: number | null;
+  error?: string;
+}
+
+/**
+ * 安全下载任意公开 HTTPS 图片或 3D 贴图（如 NASA 纹理、Poly Haven、jsDelivr、Wikimedia 等）并落盘为同源签名素材 `/__snap_asset__/...`：
+ * 严格经过 SSRF 防护、重定向逐跳重检、<= 10MB 流式限额与真实图片魔数校验，无需配置 AI 生图 Key 即可使用。
+ */
+export async function fetchPublicMediaAsset(
+  db: DatabaseSync,
+  input: FetchPublicMediaAssetInput,
+): Promise<FetchPublicMediaAssetResult> {
+  const rawUrl = input.url.trim();
+  if (!rawUrl) {
+    return { ok: false, error: '缺少必填参数 url' };
+  }
+
+  let reserved = 0;
+  if (input.budget) {
+    reserved = input.budget.reserve(1);
+    if (reserved === 0) {
+      return {
+        ok: false,
+        budgetExceeded: true,
+        error: `本轮媒体下载/生图已达上限（最多 ${input.budget.maxImages} 张）`,
+      };
+    }
+  }
+
+  try {
+    const bytes = await safeDownloadImageBytes(rawUrl, {
+      allowLoopback: Boolean(input.allowLoopback),
+      timeoutMs: MEDIA_DOWNLOAD_TIMEOUT_MS,
+      signal: input.signal,
+    });
+    const safeName =
+      (input.name?.trim() || pathBaseFromUrl(rawUrl) || `media-${Date.now().toString(36)}.png`)
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .slice(0, 64) || 'media-asset.png';
+
+    const saved = persistSessionImageBuffer(db, {
+      sessionId: input.sessionId,
+      ownerId: input.ownerId,
+      messageId: input.messageId ?? null,
+      buffer: bytes,
+      nameHint: safeName,
+      maxBytes: MAX_MEDIA_IMAGE_BYTES,
+    });
+
+    return {
+      ok: true,
+      virtualUrl: saved.virtualUrl,
+      attachmentId: saved.id,
+      name: saved.name,
+      relativePath: saved.relativePath,
+      mimeType: saved.mimeType,
+      sizeBytes: saved.sizeBytes,
+      width: saved.width,
+      height: saved.height,
+    };
+  } catch (err) {
+    if (input.budget && reserved > 0) {
+      input.budget.release(reserved);
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function pathBaseFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const seg = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+    return seg.slice(0, 60);
+  } catch {
+    return '';
+  }
+}
+
 export async function generateImageAsset(
   db: DatabaseSync,
   input: GenerateImageAssetInput,

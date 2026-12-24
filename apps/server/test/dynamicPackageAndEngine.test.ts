@@ -445,3 +445,140 @@ export default function App() {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v0.25.0: NASA offline textures serve in Render Critic (3 viewports + interactive actions) and materialize in ZIP export', async (t) => {
+  const chromePath = findHeadlessChromePath();
+  if (!chromePath) {
+    t.skip('No local Chrome/Edge available');
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'snapbuild-nasa-earth-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const db = initDatabase(dbPath);
+
+  const earthAppSource = `import React, { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
+
+export default function App() {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [clouds, setClouds] = useState(true);
+  const [azimuth, setAzimuth] = useState(-52);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    const w = el.clientWidth || window.innerWidth;
+    const h = el.clientHeight || window.innerHeight;
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, w / h, 0.1, 100);
+    camera.position.set(0, 0.3, 6.2);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(w, h);
+    el.appendChild(renderer.domElement);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    const loader = new THREE.TextureLoader();
+    const dayTex = loader.load('/sandbox/textures/earth-day.jpg');
+    const nightTex = loader.load('/sandbox/textures/earth-night.jpg');
+    const cloudTex = loader.load('/sandbox/textures/earth-clouds.png');
+    const waterTex = loader.load('/sandbox/textures/earth-water.png');
+    const earth = new THREE.Mesh(
+      new THREE.SphereGeometry(2, 48, 36),
+      new THREE.MeshPhongMaterial({ map: dayTex, specularMap: waterTex, emissiveMap: nightTex, emissiveIntensity: 0.2 }),
+    );
+    const cloudMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(2.02, 32, 24),
+      new THREE.MeshBasicMaterial({ map: cloudTex, alphaMap: cloudTex, transparent: true, opacity: 0.55 }),
+    );
+    scene.add(earth);
+    scene.add(cloudMesh);
+    scene.add(new THREE.DirectionalLight(0xffffff, 2.2));
+    scene.add(new THREE.AmbientLight(0x334466, 0.6));
+    let raf = 0;
+    const tick = () => {
+      controls.update();
+      renderer.render(scene, camera);
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+    return () => {
+      cancelAnimationFrame(raf);
+      controls.dispose();
+      renderer.dispose();
+      renderer.domElement.remove();
+    };
+  }, []);
+
+  return (
+    <main className="relative h-screen w-screen overflow-hidden bg-[#020611] text-white">
+      <div ref={hostRef} className="absolute inset-0" />
+      <div className="pointer-events-none absolute bottom-6 left-6">
+        <h1 className="text-3xl font-semibold">在轨道上凝望我们的星球</h1>
+      </div>
+      <div className="absolute bottom-6 right-6 flex items-center gap-3 rounded-xl border border-white/15 bg-slate-950/75 px-4 py-3">
+        <button type="button" onClick={() => setClouds((v) => !v)} className="rounded-lg bg-white/10 px-3 py-1 text-xs">
+          {clouds ? '云层开启' : '云层关闭'}
+        </button>
+        <input
+          type="range"
+          aria-label="太阳方位"
+          min={-180}
+          max={180}
+          value={azimuth}
+          onChange={(e) => setAzimuth(Number(e.target.value))}
+        />
+      </div>
+    </main>
+  );
+}
+`;
+
+  try {
+    const critic = await runRenderCritic({
+      db,
+      files: new Map([['src/App.tsx', earthAppSource]]),
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      entryFile: 'src/App.tsx',
+      includeTablet: true,
+      enableInteractiveSmoke: true,
+      actions: [
+        { type: 'click', text: '云层' },
+        { type: 'set_slider', value: 40 },
+        { type: 'drag_canvas', dx: 120, dy: -30 },
+      ],
+      enableVisionCritique: false,
+      chromePath,
+    });
+
+    assert.equal(critic.skipped, false, `critic skipped: ${critic.skipReason}`);
+    assert.ok(critic.desktop && critic.tablet && critic.mobile, 'expected desktop, tablet, and mobile viewports');
+    assert.equal(critic.desktop.runtimeErrors.length, 0, `desktop errors: ${critic.desktop.runtimeErrors.join('; ')}`);
+    assert.equal(critic.desktop.cspViolations.length, 0, `csp errors: ${critic.desktop.cspViolations.join('; ')}`);
+    assert.ok(critic.interactionReport && critic.interactionReport.actionsSucceeded >= 3, 'all 3 interactive actions should succeed');
+    assert.equal(critic.interactionReport.newErrors.length, 0);
+    assert.equal(critic.passed, true, `critic failed: ${critic.p0Issues.join('; ')}`);
+
+    // ZIP export materializes referenced NASA textures into public/textures/* and rewrites /sandbox/textures/ -> /textures/
+    const exported = augmentExportFilesWithScaffold({
+      files: [{ path: 'src/App.tsx', content: earthAppSource }],
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      entryFile: 'src/App.tsx',
+      title: 'NASA 3D Earth',
+    });
+    const exportedApp = exported.find((f) => f.path === 'src/App.tsx');
+    assert.ok(exportedApp && typeof exportedApp.content === 'string');
+    assert.ok(exportedApp.content.includes('/textures/earth-day.jpg'));
+    assert.ok(!exportedApp.content.includes('/sandbox/textures/'));
+    assert.ok(exported.some((f) => f.path === 'public/textures/earth-day.jpg' && Buffer.isBuffer(f.content)));
+    assert.ok(exported.some((f) => f.path === 'public/textures/earth-night.jpg' && Buffer.isBuffer(f.content)));
+    assert.ok(exported.some((f) => f.path === 'public/textures/earth-clouds.png' && Buffer.isBuffer(f.content)));
+    assert.ok(exported.some((f) => f.path === 'public/textures/earth-water.png' && Buffer.isBuffer(f.content)));
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

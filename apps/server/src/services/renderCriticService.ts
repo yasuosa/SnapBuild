@@ -27,6 +27,15 @@ const STATIC_MIME: Record<string, string> = {
   '.woff': 'font/woff',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.glb': 'model/gltf-binary',
+  '.hdr': 'application/octet-stream',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
   '.json': 'application/json; charset=utf-8',
 };
 
@@ -39,8 +48,25 @@ export interface CriticAxeViolation {
   sampleSummary?: string;
 }
 
+export interface CriticInteractionAction {
+  type: 'click' | 'set_slider' | 'drag_canvas' | 'wait';
+  selector?: string;
+  text?: string;
+  value?: number;
+  dx?: number;
+  dy?: number;
+  ms?: number;
+}
+
+export interface CriticInteractionReport {
+  actionsRun: number;
+  actionsSucceeded: number;
+  newErrors: string[];
+  logs: string[];
+}
+
 export interface CriticViewportReport {
-  viewport: 'desktop' | 'mobile';
+  viewport: 'desktop' | 'tablet' | 'mobile';
   width: number;
   height: number;
   rootHeight: number;
@@ -51,9 +77,11 @@ export interface CriticViewportReport {
   loadedFontsCount: number;
   loadedFontFamilies: string[];
   canvasCount?: number;
+  nativeScrollbarsCount?: number;
   largeEmojiNodesCount: number;
   nestedBorderDepth3PlusCount: number;
   runtimeErrors: string[];
+  consoleWarnings?: string[];
   cspViolations: string[];
   axeViolations: CriticAxeViolation[];
   screenshotBase64: string;
@@ -80,7 +108,9 @@ export interface RenderCriticResult {
   entryFile: string;
   detectedTheme: 'dark' | 'light';
   desktop: CriticViewportReport | null;
+  tablet?: CriticViewportReport | null;
   mobile: CriticViewportReport | null;
+  interactionReport?: CriticInteractionReport | null;
   p0Issues: string[];
   axeViolationCount: number;
   vision: CriticVisionAssessment | null;
@@ -105,6 +135,12 @@ export interface RunRenderCriticInput {
   userPrompt?: string;
   enableVisionCritique?: boolean;
   visionTarget?: RenderCriticVisionTarget | null;
+  /** 是否同时验收平板视口（768×1024） */
+  includeTablet?: boolean;
+  /** 是否在桌面端自动执行真实控件点击/滑块/画布拖拽冒烟测试 */
+  enableInteractiveSmoke?: boolean;
+  /** 可选自定义交互动作序列（供 inspect_preview 工具定向验证控件） */
+  actions?: CriticInteractionAction[];
   signal?: AbortSignal;
   chromePath?: string;
 }
@@ -554,7 +590,11 @@ const DOM_AUDIT_EXPRESSION = `
       await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
     }
   } catch (_) {}
-  await new Promise((r) => setTimeout(r, 200));
+  // 给 Three.js TextureLoader 异步贴图上传与 SwiftShader 首帧渲染充足稳定窗口
+  await new Promise((r) => setTimeout(r, 550));
+  for (let f = 0; f < 3; f++) {
+    await new Promise((r) => requestAnimationFrame(() => r()));
+  }
 
   const root = document.getElementById('root') || document.body;
   const rootRect = root ? root.getBoundingClientRect() : { height: 0 };
@@ -587,11 +627,21 @@ const DOM_AUDIT_EXPRESSION = `
 
   let largeEmojiNodesCount = 0;
   let nestedBorderDepth3PlusCount = 0;
+  let nativeScrollbarsCount = 0;
   const emojiRe = /\\p{Extended_Pictographic}/u;
   const allEls = Array.from(document.querySelectorAll('body *')).slice(0, 800);
   for (const el of allEls) {
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (
+      (cs.overflowX === 'auto' || cs.overflowX === 'scroll') &&
+      el.scrollWidth > el.clientWidth + 8 &&
+      el.clientHeight > 0 &&
+      el.clientHeight < 180 &&
+      cs.scrollbarWidth !== 'none'
+    ) {
+      nativeScrollbarsCount += 1;
+    }
     const fontSize = parseFloat(cs.fontSize || '14');
     if (fontSize >= 28 && el.children.length === 0) {
       const t = (el.textContent || '').trim();
@@ -622,9 +672,11 @@ const DOM_AUDIT_EXPRESSION = `
     loadedFontsCount: loadedSet.size,
     loadedFontFamilies: Array.from(loadedSet).slice(0, 12),
     canvasCount,
+    nativeScrollbarsCount,
     largeEmojiNodesCount,
     nestedBorderDepth3PlusCount,
     runtimeErrors: Array.isArray(window.__SNAP_CRITIC_ERRORS__) ? window.__SNAP_CRITIC_ERRORS__.slice(0, 10) : [],
+    consoleWarnings: Array.isArray(window.__SNAP_CRITIC_WARNINGS__) ? window.__SNAP_CRITIC_WARNINGS__.slice(0, 8) : [],
     cspViolations: Array.isArray(window.__SNAP_CRITIC_CSP__) ? window.__SNAP_CRITIC_CSP__.slice(0, 10) : [],
   };
 })()
@@ -657,15 +709,173 @@ const AXE_AUDIT_EXPRESSION = `
 })()
 `;
 
+async function runInteractiveChecksInChrome(
+  cdp: SimpleCdpClient,
+  evalSession: string,
+  actions?: CriticInteractionAction[],
+): Promise<CriticInteractionReport> {
+  const safeActions = Array.isArray(actions) ? actions.slice(0, 8) : [];
+  const expression = `
+(async () => {
+  const beforeCount = Array.isArray(window.__SNAP_CRITIC_ERRORS__) ? window.__SNAP_CRITIC_ERRORS__.length : 0;
+  const logs = [];
+  let actionsRun = 0;
+  let actionsSucceeded = 0;
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 8 && r.height > 8;
+  };
+
+  const dragElement = async (el, dx, dy) => {
+    const r = el.getBoundingClientRect();
+    const sx = r.left + r.width * 0.5;
+    const sy = r.top + r.height * 0.5;
+    const mk = (type, x, y, buttons) => new PointerEvent(type, {
+      bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true
+    });
+    const mkMouse = (type, x, y, buttons) => new MouseEvent(type, {
+      bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons
+    });
+    el.dispatchEvent(mk('pointerdown', sx, sy, 1));
+    el.dispatchEvent(mkMouse('mousedown', sx, sy, 1));
+    for (let s = 1; s <= 4; s++) {
+      const cx = sx + (dx * s) / 4;
+      const cy = sy + (dy * s) / 4;
+      window.dispatchEvent(mk('pointermove', cx, cy, 1));
+      window.dispatchEvent(mkMouse('mousemove', cx, cy, 1));
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    window.dispatchEvent(mk('pointerup', sx + dx, sy + dy, 0));
+    window.dispatchEvent(mkMouse('mouseup', sx + dx, sy + dy, 0));
+  };
+
+  const setSliderVal = (input, val) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (setter) setter.call(input, String(val));
+    else input.value = String(val);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  const explicit = ${JSON.stringify(safeActions)};
+  if (explicit.length > 0) {
+    for (const act of explicit) {
+      actionsRun += 1;
+      try {
+        if (act.type === 'wait') {
+          await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(50, Number(act.ms || 250)))));
+          actionsSucceeded += 1;
+          logs.push('wait ' + (act.ms || 250) + 'ms');
+        } else if (act.type === 'click') {
+          let target = act.selector ? document.querySelector(act.selector) : null;
+          if (!target && act.text) {
+            const needle = String(act.text).trim().toLowerCase();
+            target = Array.from(document.querySelectorAll('button, [role="button"], [role="switch"], [role="tab"]'))
+              .find((el) => isVisible(el) && (el.textContent || '').trim().toLowerCase().includes(needle)) || null;
+          }
+          if (target && typeof target.click === 'function') {
+            target.click();
+            await new Promise((r) => setTimeout(r, 120));
+            actionsSucceeded += 1;
+            logs.push('click ok: ' + (act.text || act.selector || target.tagName));
+          } else {
+            logs.push('click target not found: ' + (act.text || act.selector || ''));
+          }
+        } else if (act.type === 'set_slider') {
+          const slider = act.selector
+            ? document.querySelector(act.selector)
+            : Array.from(document.querySelectorAll('input[type="range"]')).find(isVisible);
+          if (slider && slider.tagName === 'INPUT') {
+            setSliderVal(slider, act.value ?? 50);
+            await new Promise((r) => setTimeout(r, 120));
+            actionsSucceeded += 1;
+            logs.push('slider set to ' + String(act.value ?? 50));
+          } else {
+            logs.push('slider not found');
+          }
+        } else if (act.type === 'drag_canvas') {
+          const canvas = Array.from(document.querySelectorAll('canvas')).find(isVisible);
+          if (canvas) {
+            await dragElement(canvas, Number(act.dx ?? 120), Number(act.dy ?? -30));
+            actionsSucceeded += 1;
+            logs.push('drag_canvas ok (' + (act.dx ?? 120) + ',' + (act.dy ?? -30) + ')');
+          } else {
+            logs.push('drag_canvas skipped: no visible canvas');
+          }
+        }
+      } catch (err) {
+        logs.push('action error: ' + String(err && err.message ? err.message : err).slice(0, 100));
+      }
+    }
+  } else {
+    // 默认交互冒烟：验证可见交互按钮、滑块与 3D/Canvas 拖拽操作零崩溃
+    const buttons = Array.from(document.querySelectorAll('button:not([disabled]), [role="switch"]')).filter(isVisible).slice(0, 2);
+    for (const btn of buttons) {
+      actionsRun += 1;
+      try {
+        btn.click();
+        await new Promise((r) => setTimeout(r, 100));
+        actionsSucceeded += 1;
+        logs.push('smoke click: ' + ((btn.textContent || btn.getAttribute('aria-label') || 'button').trim().slice(0, 24)));
+      } catch (_) {}
+    }
+    const slider = Array.from(document.querySelectorAll('input[type="range"]')).find(isVisible);
+    if (slider) {
+      actionsRun += 1;
+      try {
+        const min = Number(slider.min || 0);
+        const max = Number(slider.max || 100);
+        setSliderVal(slider, Math.round(min + (max - min) * 0.65));
+        await new Promise((r) => setTimeout(r, 100));
+        actionsSucceeded += 1;
+        logs.push('smoke slider adjusted');
+      } catch (_) {}
+    }
+    const canvas = Array.from(document.querySelectorAll('canvas')).find(isVisible);
+    if (canvas) {
+      actionsRun += 1;
+      try {
+        await dragElement(canvas, 110, -28);
+        actionsSucceeded += 1;
+        logs.push('smoke canvas drag ok');
+      } catch (_) {}
+    }
+  }
+
+  await new Promise((r) => setTimeout(r, 180));
+  const allErrors = Array.isArray(window.__SNAP_CRITIC_ERRORS__) ? window.__SNAP_CRITIC_ERRORS__ : [];
+  const newErrors = allErrors.slice(beforeCount, beforeCount + 6);
+  return { actionsRun, actionsSucceeded, newErrors, logs: logs.slice(0, 10) };
+})()
+`;
+
+  try {
+    return await cdp.evaluate<CriticInteractionReport>(expression, evalSession, 8000);
+  } catch (err) {
+    return {
+      actionsRun: safeActions.length,
+      actionsSucceeded: 0,
+      newErrors: [err instanceof Error ? err.message.slice(0, 180) : '交互测试执行异常'],
+      logs: [],
+    };
+  }
+}
+
 async function evaluateViewportInChrome(params: {
   cdp: SimpleCdpClient;
   pageSessionId: string;
   hostUrl: string;
-  viewport: 'desktop' | 'mobile';
+  viewport: 'desktop' | 'tablet' | 'mobile';
   width: number;
   height: number;
   axeSource: string | null;
-}): Promise<CriticViewportReport> {
+  runInteractive?: boolean;
+  actions?: CriticInteractionAction[];
+}): Promise<{ report: CriticViewportReport; interactionReport: CriticInteractionReport | null }> {
   const { cdp, pageSessionId, hostUrl, viewport, width, height, axeSource } = params;
 
   await cdp.send(
@@ -737,11 +947,14 @@ async function evaluateViewportInChrome(params: {
       brokenImages: Array<{ src: string; alt: string }>;
       loadedFontsCount: number;
       loadedFontFamilies: string[];
+      canvasCount: number;
+      nativeScrollbarsCount: number;
       largeEmojiNodesCount: number;
       nestedBorderDepth3PlusCount: number;
       runtimeErrors: string[];
+      consoleWarnings: string[];
       cspViolations: string[];
-    }>(DOM_AUDIT_EXPRESSION, evalSession, 6000);
+    }>(DOM_AUDIT_EXPRESSION, evalSession, 8000);
 
     // 注入并运行真实 axe-core WCAG 审计
     let axeViolations: CriticAxeViolation[] = [];
@@ -767,6 +980,11 @@ async function evaluateViewportInChrome(params: {
       pageSessionId,
       6000,
     );
+
+    let interactionReport: CriticInteractionReport | null = null;
+    if (viewport === 'desktop' && (params.runInteractive || (params.actions && params.actions.length > 0))) {
+      interactionReport = await runInteractiveChecksInChrome(cdp, evalSession, params.actions);
+    }
 
     let midPageScreenshotBase64: string | undefined;
     if (viewport === 'desktop' && domMetrics.rootHeight >= 1400) {
@@ -800,13 +1018,16 @@ async function evaluateViewportInChrome(params: {
     }
 
     return {
-      viewport,
-      width,
-      height,
-      ...domMetrics,
-      axeViolations,
-      screenshotBase64: shot.data ?? '',
-      ...(midPageScreenshotBase64 ? { midPageScreenshotBase64 } : {}),
+      report: {
+        viewport,
+        width,
+        height,
+        ...domMetrics,
+        axeViolations,
+        screenshotBase64: shot.data ?? '',
+        ...(midPageScreenshotBase64 ? { midPageScreenshotBase64 } : {}),
+      },
+      interactionReport,
     };
   } finally {
     offAttach();
@@ -816,14 +1037,21 @@ async function evaluateViewportInChrome(params: {
 export function evaluateDeterministicP0Issues(
   desktop: CriticViewportReport | null,
   mobile: CriticViewportReport | null,
+  tablet: CriticViewportReport | null = null,
+  interactionReport: CriticInteractionReport | null = null,
 ): string[] {
   const issues: string[] = [];
 
-  for (const vp of [desktop, mobile]) {
+  for (const vp of [desktop, tablet, mobile]) {
     if (!vp) continue;
-    const label = vp.viewport === 'desktop' ? '桌面端(1440×900)' : '移动端(390×844)';
+    const label =
+      vp.viewport === 'desktop'
+        ? '桌面端(1440×900)'
+        : vp.viewport === 'tablet'
+          ? '平板端(768×1024)'
+          : '移动端(390×844)';
     if (vp.runtimeErrors.length > 0) {
-      issues.push(`${label}出现运行时报错：${vp.runtimeErrors[0]}`);
+      issues.push(`${label}出现运行时/控制台报错：${vp.runtimeErrors[0]}`);
     }
     if (vp.isEmptyRoot || vp.rootHeight < 120 || (vp.textLength < 15 && (vp.canvasCount ?? 0) === 0)) {
       issues.push(`${label}疑似白屏或内容塌陷（rootHeight=${vp.rootHeight}px, 有效文本=${vp.textLength}字）`);
@@ -851,6 +1079,10 @@ export function evaluateDeterministicP0Issues(
         );
       }
     }
+  }
+
+  if (interactionReport && interactionReport.newErrors.length > 0) {
+    issues.push(`真实交互测试（点击控件/拖动滑块或画布）触发报错：${interactionReport.newErrors[0]}`);
   }
 
   return issues;
@@ -899,7 +1131,9 @@ function parseVisionCritiqueJson(rawText: string): {
 async function runVisionMllmCritique(params: {
   visionTarget: RenderCriticVisionTarget;
   desktop: CriticViewportReport;
+  tablet?: CriticViewportReport | null;
   mobile: CriticViewportReport;
+  interactionReport?: CriticInteractionReport | null;
   p0Issues: string[];
   usedLibraries?: string[];
   userPrompt?: string;
@@ -922,6 +1156,13 @@ async function runVisionMllmCritique(params: {
       mimeType: 'image/png',
       base64: params.desktop.midPageScreenshotBase64,
     });
+  } else if (params.tablet?.screenshotBase64) {
+    images.push({
+      id: 'critic-tablet',
+      name: 'tablet-768x1024.png',
+      mimeType: 'image/png',
+      base64: params.tablet.screenshotBase64,
+    });
   }
   if (params.mobile.screenshotBase64) {
     images.push({
@@ -935,19 +1176,33 @@ async function runVisionMllmCritique(params: {
 
   const domFacts = {
     detectedLibraries: params.usedLibraries ?? [],
+    interactionReport: params.interactionReport ?? null,
     desktop: {
       rootHeight: params.desktop.rootHeight,
       canvasCount: params.desktop.canvasCount ?? 0,
+      nativeScrollbarsCount: params.desktop.nativeScrollbarsCount ?? 0,
       overflowPx: params.desktop.horizontalOverflowPx,
       brokenImages: params.desktop.brokenImages.length,
       loadedFonts: params.desktop.loadedFontFamilies,
       largeEmojis: params.desktop.largeEmojiNodesCount,
       nestedBorders3Plus: params.desktop.nestedBorderDepth3PlusCount,
+      consoleWarnings: params.desktop.consoleWarnings ?? [],
       axeViolations: params.desktop.axeViolations,
     },
+    ...(params.tablet
+      ? {
+          tablet: {
+            rootHeight: params.tablet.rootHeight,
+            canvasCount: params.tablet.canvasCount ?? 0,
+            overflowPx: params.tablet.horizontalOverflowPx,
+            brokenImages: params.tablet.brokenImages.length,
+          },
+        }
+      : {}),
     mobile: {
       rootHeight: params.mobile.rootHeight,
       canvasCount: params.mobile.canvasCount ?? 0,
+      nativeScrollbarsCount: params.mobile.nativeScrollbarsCount ?? 0,
       overflowPx: params.mobile.horizontalOverflowPx,
       brokenImages: params.mobile.brokenImages.length,
       axeViolations: params.mobile.axeViolations,
@@ -956,21 +1211,22 @@ async function runVisionMllmCritique(params: {
   };
 
   const systemPrompt = [
-    '你是 SnapBuild 的【v0.dev 对标级视觉与成品完整度评审专家（Render Critic）】。',
-    '你会收到同一页面的桌面端首屏（1440×900）、桌面端中段滚动屏（若为长页）以及移动端（390×844）真实渲染截图，以及确定性 DOM 与 axe-core 审计 JSON。',
-    '请严格基于截图肉眼可见事实与 DOM 事实打分（严禁臆造不存在的缺陷），并仅输出一个 JSON 对象：',
-    '{"score":4.4,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的组件/Tailwind修补指令，指明要改哪块视觉或调用 generate_image 补图"]}',
+    '你是 SnapBuild 最严苛的【v0.dev 旗舰画质验收总监（Render Critic）】。你的目标是绝不放行任何粗糙、廉价、半成品或像学生作业的界面！',
+    '你会收到同一页面的桌面端（1440×900）、平板或中段屏以及移动端（390×844）真实渲染截图，以及确定性 DOM / 交互测试 / axe-core 审计 JSON。',
+    '请严格基于截图肉眼可见像素品质打分（宁严勿松），仅输出一个 JSON 对象：',
+    '{"score":4.4,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的源码修补指令，明确要改哪个材质/着色器/贴图/布局/组件"]}',
     '',
-    '## v0 级评分标准与 6 条一票否决红线（命中任一红线则 score 必须 <= 3.7）',
-    '- **4.5~5.0**：商业旗舰成品水准，首屏饱满平衡、摄影图/3D画布/界面视觉高级、层级克制、数据真实丰满。',
-    '- **4.2~4.4**：现代整洁可直接交付，无明显视觉瑕疵与半成品感。',
-    '- **<= 4.1（触发自动定向精修）**：存在以下任一红线或明显廉价感：',
-    '  1. **半成品/空壳感**：页面内容稀疏、存在空白战绩/空卡片、“敬请期待”占位块、或明显缺失该品类核心模块。',
-    '  2. **廉价手绘 SVG 假写真 / 破图**：用简笔画火柴人、几何圆点阵列冒充照片或海报，或存在破损图片与粗糙占位框。',
-    '  3. **首屏失衡或大面积空白空洞**：Hero 区超过 35% 无意义空白、图文元素重叠错位、或移动端严重挤压溢出。',
-    '  4. **中文排版与对比度硬伤**：中文大标题出现发糊描边、明显孤字折行、或浅色底配浅色字 / 蓝底淡蓝字等 WCAG 对比度不足。',
-    '  5. **廉价 AI 模板配色**：毫无层次的默认紫粉暗黑背景、刺眼荧光撞色、或密密麻麻框套框线框图。',
-    '  6. **专业技术需求造假**：当用户要求 3D/WebGL、地理地图、知识图谱、流程图、物理模拟或音频合成器时，严禁用平面 <img> 套 CSS 旋转、静态方块或空白画布敷衍。',
+    '## v0.dev 旗舰打分标尺与 7 条铁律一票否决红线',
+    '- **4.6~5.0**：媲美 v0.dev / Apple / Linear 官网或 NASA 影视级 3D 展示，光影细腻、材质真实、构图克制高级。',
+    '- **4.2~4.5**：商业级成品，无肉眼瑕疵、无简陋绘图、无布局挤压或原生滚动条。',
+    '- **<= 4.1（触发强制自动精修；命中第 6/7 条重度画质问题则 score 必须 <= 2.8）**：',
+    '  1. **半成品/空壳感**：页面稀疏、空战绩/空卡片、“尚未拾取/敬请期待”无意义空框、或明显缺失品类核心功能。',
+    '  2. **廉价手绘 SVG 假写真 / 破图**：简笔画火柴人、几何圆点阵列冒充照片或海报，或存在破损图片与粗糙占位框。',
+    '  3. **构图失衡 / 主体被裁切或元素重叠遮挡（含移动端）**：Hero 大面积空洞、核心 3D 球体/视觉主体被推到边缘或裁切、或者桌面/平板/移动端任意视口出现**悬浮控制面板覆盖遮挡主标题文案**，直接判 score <= 3.0。',
+    '  4. **中文排版与对比度硬伤**：中文大标题发糊描边、孤字折行、或浅底浅字 / WCAG 对比度不足。',
+    '  5. **廉价 AI 模板与原生滚动条丑陋外露**：无层次紫粉渐变、框套框线框图、或悬浮卡片/标签栏露出灰白原生浏览器水平滚动条（`nativeScrollbarsCount > 0`）。',
+    '  6. **专业技术需求造假**：要求 3D/WebGL、地理地图、知识图谱、流程图、物理模拟或音频合成器时，用平面 `<img>` 套 CSS 旋转、静态方块或空白画布敷衍。',
+    '  7. **3D / WebGL 材质、光影或背光黑球硬伤（重度否决，score <= 2.8）**：如用户要求 3D 地球/行星，出现以下任一情况必须直接判不及格（score <= 2.8）：(a) 表面是手绘绿色椭圆/色块/单调平面多边形（未加载内置 NASA 卫星贴图 `/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`）；(b) **首屏正面几乎是全黑背光暗面**（太阳方向向量 `z` 错设为负值导致看不到明亮的蓝色海洋、大陆与白云，必须要求将 `sunDir` 设为 `vec3(sin(rad), 0.32, cos(rad))` 照亮正面 60%~70%）；(c) 球体周围出现生硬实心纯色圆环或几乎看不见柔和蓝色大气辉光。',
   ].join('\n');
 
   const userContent = [
@@ -1120,7 +1376,7 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
     const axeSource = loadAxeCoreSource();
     const hostUrl = `${srv.origin}/host.html`;
 
-    const desktop = await evaluateViewportInChrome({
+    const desktopEval = await evaluateViewportInChrome({
       cdp,
       pageSessionId,
       hostUrl,
@@ -1128,9 +1384,27 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
       width: 1440,
       height: 900,
       axeSource,
+      runInteractive: input.enableInteractiveSmoke ?? false,
+      actions: input.actions,
     });
+    const desktop = desktopEval.report;
+    const interactionReport = desktopEval.interactionReport;
 
-    const mobile = await evaluateViewportInChrome({
+    let tablet: CriticViewportReport | null = null;
+    if (input.includeTablet) {
+      const tabletEval = await evaluateViewportInChrome({
+        cdp,
+        pageSessionId,
+        hostUrl,
+        viewport: 'tablet',
+        width: 768,
+        height: 1024,
+        axeSource: null,
+      });
+      tablet = tabletEval.report;
+    }
+
+    const mobileEval = await evaluateViewportInChrome({
       cdp,
       pageSessionId,
       hostUrl,
@@ -1139,8 +1413,9 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
       height: 844,
       axeSource,
     });
+    const mobile = mobileEval.report;
 
-    const p0Issues = evaluateDeterministicP0Issues(desktop, mobile);
+    const p0Issues = evaluateDeterministicP0Issues(desktop, mobile, tablet, interactionReport);
     const axeViolationCount =
       desktop.axeViolations.reduce((sum, v) => sum + v.nodeCount, 0) +
       mobile.axeViolations.reduce((sum, v) => sum + v.nodeCount, 0);
@@ -1150,7 +1425,9 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
       vision = await runVisionMllmCritique({
         visionTarget: input.visionTarget,
         desktop,
+        tablet,
         mobile,
+        interactionReport,
         p0Issues,
         usedLibraries: compiled.usedLibraries,
         userPrompt: input.userPrompt,
@@ -1168,7 +1445,9 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
       entryFile: compiled.entryFile,
       detectedTheme: compiled.detectedTheme,
       desktop,
+      ...(tablet ? { tablet } : {}),
       mobile,
+      ...(interactionReport ? { interactionReport } : {}),
       p0Issues,
       axeViolationCount,
       vision,

@@ -2,6 +2,19 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.25.0
+
+- **对标 v0.dev 浏览器真机自检闭环：新增 `inspect_preview` 与 `fetch_media_asset` 内置 Agent 工具**：
+  - 新增 `inspect_preview` 工具（`agent/tools.ts` + `renderCriticService.ts`）：让写码 Agent 在多步工具循环内直接驱动服务端无头 Chrome（ANGLE + SwiftShader WebGL）渲染当前工作区，覆盖**桌面（1440×900）、平板（768×1024）、手机（390×844）三视口**，支持真实交互动作测试（点击指定文案/选择器按钮、调整 `<input type="range">` 滑块、指针拖拽 `<canvas>`、等待帧稳）与默认交互冒烟检查，实时捕获 `console.error`、WebGL/Shader 警告、破损图片、原生水平滚动条外露（`nativeScrollbarsCount`）、横向溢出与 `axe-core` 无障碍违规，并联合视觉模型返回像素级修补指令；当 Agent 已在最后一次改码后主动 `inspect_preview` 通过时自动跳过重复收尾自审，节省等待时长。
+  - 新增 `fetch_media_asset` 工具（`mediaAssetService.ts` + `agent/tools.ts`）：无需配置 AI 生图 Key，允许 Agent 从公开 HTTPS 开源地址安全下载高清图片或 3D PBR 贴图（经 SSRF 防护、3 跳重定向重检、10MB 流式限额与魔数校验），持久化落盘为同源免 CORS 的 `/__snap_asset__/...` 素材。
+- **随包内置 NASA 公共领域 2K 行星贴图库与影视级 GLSL 3D 地球范式**：
+  - 在 `apps/web/public/sandbox/textures/` 内置 6 张离线 NASA 公共领域贴图（`earth-day.jpg` Blue Marble、`earth-night.jpg` Black Marble、`earth-clouds.png` 规范化灰度透明通道云层、`earth-water.png` 海洋高光遮罩、`earth-topology.png` 地形高程与 `moon.jpg` 月面贴图），全面贯通前端沙箱（`sandboxCompiler.ts`）、Render Critic（`renderCriticCompiler.ts` + `renderCriticService.ts` 补齐图片/音频/GLB MIME）及 ZIP/GitHub 导出（`zipScaffold.ts` 自动物化引用的贴图到 `public/textures/` 并重写源码路径），同步放行同源 `/sandbox/textures/` 与 `/api/public/assets/` 的 `connect-src` 支持 `GLTFLoader`/`RGBELoader`。
+  - 全面重写 `skills/interactive-3d-and-canvas/SKILL.md` 与 `domainBlueprints.ts`（`spatial_3d`），提供经实测验证的 GLSL 昼夜分界 + 海洋太阳高光 + 晨昏线散射 + 卫星云层光照 + 透视精确柔和瑞利大气外晕（`dot(N, V)` 最外缘归零，彻底消灭实心蓝环与背光黑球）+ 23.4° 地轴倾角 + 响应式零重叠深空编辑部 HUD 范式。
+- **修复真实线上复现的 3 项关键链路缺陷并收紧 Render Critic 7 条红线**：
+  - **修复报错自动修复（Auto-Heal）与短句追问时的领域蓝图失忆问题**：`generationService.ts` 回溯会话标题与首轮用户需求解析 `domainRecipe`，并针对所有专业引擎驱动型应用在首轮即**自动挂载 `interactive-3d-and-canvas` 技能**，彻底消除依赖模型主动 `load_skill` 失败导致退化成 3 个绿色椭圆的问题。
+  - **修复预拉图超时后落盘仅含 `src/index.css` 引发 `Minified React error #130` 的严重缺陷**：为 `preExecuteDesignMediaPlan` 增加 45 秒硬超时截止（`PREFETCH_MEDIA_DEADLINE_MS`），并在 `generationService.ts` 落盘前校验工作区必须存在真实可执行前端入口源码，杜绝空壳 CSS 版本污染历史。
+  - **升级 Render Critic 三视口 + 自动交互冒烟 + 控制台/WebGL 报错拦截 + 第 7 条 3D 影视画质一票否决红线**：严厉阻断手绘绿色椭圆地球、背光全黑球、生硬纯色圆环、移动端控台遮挡标题与悬浮原生灰色滚动条。
+
 ## v0.24.0
 
 - **自托管按需动态 NPM-to-ESM 打包与持久化缓存服务（方案 C · `SnapPkg`）**：
