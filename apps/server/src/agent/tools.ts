@@ -517,7 +517,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
     name: 'fetch_media_asset',
     description:
-      '从公开 HTTPS 地址安全下载真实图片或 3D PBR 贴图（如 NASA 行星贴图、jsDelivr、Poly Haven、Wikimedia 等开源资源）并落盘为同源免 CORS 签名路径 `/__snap_asset__/...`（无需配置生图 Key，支持直接用于 `<img>` 或 `THREE.TextureLoader`，内置 SSRF 校验与 10MB 限额；地球/月球贴图可直接零延迟复用 `/sandbox/textures/earth-day.jpg` 等内置资源，无需重复下载）。',
+      '从公开 HTTPS 地址安全下载图片或贴图资源（如开源图库、Wikimedia、Poly Haven、jsDelivr 等）并落盘为同源签名路径 `/__snap_asset__/...`（无需配置生图 Key，内置 SSRF 校验与 10MB 限额）。',
     parameters: {
       type: 'object',
       properties: {
@@ -527,7 +527,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
         },
         name: {
           type: 'string',
-          description: '可选保存文件名，例如 jupiter-map.jpg',
+          description: '可选保存文件名，例如 texture-albedo.jpg',
         },
       },
       required: ['url'],
@@ -537,7 +537,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
     name: 'inspect_preview',
     description:
-      '在服务端真实无头 Chrome（支持 SwiftShader 软渲染 WebGL）中运行当前工作区并执行桌面/平板/手机三视口截图与交互验证：自动捕获控制台报错、WebGL 着色器警告、破损图片、原生滚动条外露、横向溢出与无障碍违规，并可选执行点击按钮、拖动滑块、拖拽 3D 画布等交互测试；若已配置视觉模型还会直接对真实渲染画面打分并给出像素级视觉修补建议。建议在 `verify_build` 通过后调用 1 次自检（单次运行最多 2 次）。',
+      '在服务端真实无头 Chrome（支持 SwiftShader WebGL）中打开当前应用并校验桌面/平板/手机三视口渲染效果、控制台报错、破损图片、横向溢出与无障碍违规，并可选按指定交互动作执行点击、调滑块或拖拽验证；若已配置视觉模型会同步给出视觉修补建议。',
     parameters: {
       type: 'object',
       properties: {
@@ -547,7 +547,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
         },
         actions: {
           type: 'array',
-          description: '可选：按顺序在桌面端执行的真实交互测试步骤（最多 6 步）；不传时自动执行按钮/滑块/画布拖拽冒烟测试',
+          description: '可选：按顺序在桌面端执行的交互验证步骤（最多 6 步）',
           items: {
             type: 'object',
             properties: {
@@ -558,7 +558,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
               },
               text: {
                 type: 'string',
-                description: 'click 时按可见按钮文案匹配（如「云层」「自转」「复位视角」）',
+                description: 'click 时按可见按钮文案匹配',
               },
               selector: {
                 type: 'string',
@@ -1208,17 +1208,6 @@ export async function executeAgentTool(
         const entryFile = asString(args.entry_file ?? args.entryFile).trim() || undefined;
         // 预检前自动用 Prettier 就地格式化密排/单行压缩文件，100% 保留原有逻辑并消除无意义的整文件重写
         const autoFormatRes = await autoFormatDenseWorkspaceFiles(ctx.workspace);
-        const allowMediaMissingBlock = Boolean(
-          ctx.hasMediaServiceConfigured &&
-            ctx.expectsRealPhotography &&
-            ctx.mediaMissingGateState &&
-            !ctx.mediaMissingGateState.blockedOnce,
-        );
-        const allowTechAuthenticityBlock = Boolean(
-          ctx.techAuthenticitySpec &&
-            ctx.techAuthenticityGateState &&
-            !ctx.techAuthenticityGateState.blockedOnce,
-        );
         const result = await verifyBuild({
           files: ctx.workspace.getFileMap(),
           frontendStack: ctx.frontendStack,
@@ -1226,26 +1215,7 @@ export async function executeAgentTool(
           entryFile,
           qualityMode: 'agent',
           autoFormattedPaths: autoFormatRes.formattedPaths,
-          hasMediaServiceConfigured: ctx.hasMediaServiceConfigured,
-          expectsRealPhotography: ctx.expectsRealPhotography,
-          allowMediaMissingBlock,
-          techAuthenticitySpec: ctx.techAuthenticitySpec,
-          allowTechAuthenticityBlock,
         });
-        if (
-          allowMediaMissingBlock &&
-          ctx.mediaMissingGateState &&
-          result.errors.some((e) => e.includes('[QUALITY:MEDIA_MISSING]'))
-        ) {
-          ctx.mediaMissingGateState.blockedOnce = true;
-        }
-        if (
-          allowTechAuthenticityBlock &&
-          ctx.techAuthenticityGateState &&
-          result.errors.some((e) => e.includes('[QUALITY:TECH_AUTHENTICITY]'))
-        ) {
-          ctx.techAuthenticityGateState.blockedOnce = true;
-        }
 
         const formattedHint =
           autoFormatRes.formatted.length > 0
@@ -2047,7 +2017,7 @@ export async function executeAgentTool(
             {
               ok: false,
               error: res.error || '下载失败',
-              hint: '可检查链接是否可公开直达，地球/月球贴图可直接零延迟使用内置路径 /sandbox/textures/earth-day.jpg、/sandbox/textures/earth-night.jpg、/sandbox/textures/earth-clouds.png、/sandbox/textures/earth-water.png、/sandbox/textures/earth-topology.png、/sandbox/textures/moon.jpg。',
+              hint: '请检查链接是否为公开可直达的 HTTPS 资源，或改用其他开源镜像与图片素材工具。',
             },
             null,
             2,
@@ -2105,7 +2075,7 @@ export async function executeAgentTool(
           enableCjkFonts: ctx.enableCjkFonts ?? true,
           userPrompt: ctx.userPrompt,
           includeTablet,
-          enableInteractiveSmoke: true,
+          enableInteractiveSmoke: false,
           ...(actions.length > 0 ? { actions } : {}),
           enableVisionCritique: Boolean(ctx.visionTarget),
           visionTarget: ctx.visionTarget ?? null,

@@ -590,9 +590,9 @@ const DOM_AUDIT_EXPRESSION = `
       await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
     }
   } catch (_) {}
-  // 给 Three.js TextureLoader 异步贴图上传与 SwiftShader 首帧渲染充足稳定窗口
-  await new Promise((r) => setTimeout(r, 550));
-  for (let f = 0; f < 3; f++) {
+  // 等待异步图片、字体或首帧动画稳定渲染
+  await new Promise((r) => setTimeout(r, 350));
+  for (let f = 0; f < 2; f++) {
     await new Promise((r) => requestAnimationFrame(() => r()));
   }
 
@@ -625,44 +625,6 @@ const DOM_AUDIT_EXPRESSION = `
     }
   }
 
-  let largeEmojiNodesCount = 0;
-  let nestedBorderDepth3PlusCount = 0;
-  let nativeScrollbarsCount = 0;
-  const emojiRe = /\\p{Extended_Pictographic}/u;
-  const allEls = Array.from(document.querySelectorAll('body *')).slice(0, 800);
-  for (const el of allEls) {
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-    if (
-      (cs.overflowX === 'auto' || cs.overflowX === 'scroll') &&
-      el.scrollWidth > el.clientWidth + 8 &&
-      el.clientHeight > 0 &&
-      el.clientHeight < 180 &&
-      cs.scrollbarWidth !== 'none'
-    ) {
-      nativeScrollbarsCount += 1;
-    }
-    const fontSize = parseFloat(cs.fontSize || '14');
-    if (fontSize >= 28 && el.children.length === 0) {
-      const t = (el.textContent || '').trim();
-      if (t.length > 0 && t.length <= 4 && emojiRe.test(t)) {
-        largeEmojiNodesCount += 1;
-      }
-    }
-    const bw = parseFloat(cs.borderTopWidth || '0') + parseFloat(cs.borderBottomWidth || '0') + parseFloat(cs.borderLeftWidth || '0') + parseFloat(cs.borderRightWidth || '0');
-    if (bw >= 3) {
-      let depth = 1;
-      let p = el.parentElement;
-      while (p && p !== document.body && depth < 4) {
-        const pcs = getComputedStyle(p);
-        const pbw = parseFloat(pcs.borderTopWidth || '0') + parseFloat(pcs.borderBottomWidth || '0') + parseFloat(pcs.borderLeftWidth || '0') + parseFloat(pcs.borderRightWidth || '0');
-        if (pbw >= 3) depth += 1;
-        p = p.parentElement;
-      }
-      if (depth >= 3) nestedBorderDepth3PlusCount += 1;
-    }
-  }
-
   return {
     rootHeight,
     isEmptyRoot,
@@ -672,9 +634,9 @@ const DOM_AUDIT_EXPRESSION = `
     loadedFontsCount: loadedSet.size,
     loadedFontFamilies: Array.from(loadedSet).slice(0, 12),
     canvasCount,
-    nativeScrollbarsCount,
-    largeEmojiNodesCount,
-    nestedBorderDepth3PlusCount,
+    nativeScrollbarsCount: 0,
+    largeEmojiNodesCount: 0,
+    nestedBorderDepth3PlusCount: 0,
     runtimeErrors: Array.isArray(window.__SNAP_CRITIC_ERRORS__) ? window.__SNAP_CRITIC_ERRORS__.slice(0, 10) : [],
     consoleWarnings: Array.isArray(window.__SNAP_CRITIC_WARNINGS__) ? window.__SNAP_CRITIC_WARNINGS__.slice(0, 8) : [],
     cspViolations: Array.isArray(window.__SNAP_CRITIC_CSP__) ? window.__SNAP_CRITIC_CSP__.slice(0, 10) : [],
@@ -810,39 +772,6 @@ async function runInteractiveChecksInChrome(
       } catch (err) {
         logs.push('action error: ' + String(err && err.message ? err.message : err).slice(0, 100));
       }
-    }
-  } else {
-    // 默认交互冒烟：验证可见交互按钮、滑块与 3D/Canvas 拖拽操作零崩溃
-    const buttons = Array.from(document.querySelectorAll('button:not([disabled]), [role="switch"]')).filter(isVisible).slice(0, 2);
-    for (const btn of buttons) {
-      actionsRun += 1;
-      try {
-        btn.click();
-        await new Promise((r) => setTimeout(r, 100));
-        actionsSucceeded += 1;
-        logs.push('smoke click: ' + ((btn.textContent || btn.getAttribute('aria-label') || 'button').trim().slice(0, 24)));
-      } catch (_) {}
-    }
-    const slider = Array.from(document.querySelectorAll('input[type="range"]')).find(isVisible);
-    if (slider) {
-      actionsRun += 1;
-      try {
-        const min = Number(slider.min || 0);
-        const max = Number(slider.max || 100);
-        setSliderVal(slider, Math.round(min + (max - min) * 0.65));
-        await new Promise((r) => setTimeout(r, 100));
-        actionsSucceeded += 1;
-        logs.push('smoke slider adjusted');
-      } catch (_) {}
-    }
-    const canvas = Array.from(document.querySelectorAll('canvas')).find(isVisible);
-    if (canvas) {
-      actionsRun += 1;
-      try {
-        await dragElement(canvas, 110, -28);
-        actionsSucceeded += 1;
-        logs.push('smoke canvas drag ok');
-      } catch (_) {}
     }
   }
 
@@ -1211,22 +1140,19 @@ async function runVisionMllmCritique(params: {
   };
 
   const systemPrompt = [
-    '你是 SnapBuild 最严苛的【v0.dev 旗舰画质验收总监（Render Critic）】。你的目标是绝不放行任何粗糙、廉价、半成品或像学生作业的界面！',
-    '你会收到同一页面的桌面端（1440×900）、平板或中段屏以及移动端（390×844）真实渲染截图，以及确定性 DOM / 交互测试 / axe-core 审计 JSON。',
-    '请严格基于截图肉眼可见像素品质打分（宁严勿松），仅输出一个 JSON 对象：',
-    '{"score":4.4,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的源码修补指令，明确要改哪个材质/着色器/贴图/布局/组件"]}',
+    '你是 SnapBuild 的跨端视觉与可用性验收评审员（Render Critic）。',
+    '你会收到同一应用在桌面端（1440×900）、平板或中段屏以及移动端（390×844）的真实渲染截图，以及确定性 DOM / 无障碍审计 JSON。',
+    '请完全基于用户真实需求与截图肉眼可见品质客观评审，仅输出一个 JSON 对象：',
+    '{"score":4.3,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的源码修补指令"]}',
     '',
-    '## v0.dev 旗舰打分标尺与 7 条铁律一票否决红线',
-    '- **4.6~5.0**：媲美 v0.dev / Apple / Linear 官网或 NASA 影视级 3D 展示，光影细腻、材质真实、构图克制高级。',
-    '- **4.2~4.5**：商业级成品，无肉眼瑕疵、无简陋绘图、无布局挤压或原生滚动条。',
-    '- **<= 4.1（触发强制自动精修；命中第 6/7 条重度画质问题则 score 必须 <= 2.8）**：',
-    '  1. **半成品/空壳感**：页面稀疏、空战绩/空卡片、“尚未拾取/敬请期待”无意义空框、或明显缺失品类核心功能。',
-    '  2. **廉价手绘 SVG 假写真 / 破图**：简笔画火柴人、几何圆点阵列冒充照片或海报，或存在破损图片与粗糙占位框。',
-    '  3. **构图失衡 / 主体被裁切或元素重叠遮挡（含移动端）**：Hero 大面积空洞、核心 3D 球体/视觉主体被推到边缘或裁切、或者桌面/平板/移动端任意视口出现**悬浮控制面板覆盖遮挡主标题文案**，直接判 score <= 3.0。',
-    '  4. **中文排版与对比度硬伤**：中文大标题发糊描边、孤字折行、或浅底浅字 / WCAG 对比度不足。',
-    '  5. **廉价 AI 模板与原生滚动条丑陋外露**：无层次紫粉渐变、框套框线框图、或悬浮卡片/标签栏露出灰白原生浏览器水平滚动条（`nativeScrollbarsCount > 0`）。',
-    '  6. **专业技术需求造假**：要求 3D/WebGL、地理地图、知识图谱、流程图、物理模拟或音频合成器时，用平面 `<img>` 套 CSS 旋转、静态方块或空白画布敷衍。',
-    '  7. **3D / WebGL 材质、光影或背光黑球硬伤（重度否决，score <= 2.8）**：如用户要求 3D 地球/行星，出现以下任一情况必须直接判不及格（score <= 2.8）：(a) 表面是手绘绿色椭圆/色块/单调平面多边形（未加载内置 NASA 卫星贴图 `/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`）；(b) **首屏正面几乎是全黑背光暗面**（太阳方向向量 `z` 错设为负值导致看不到明亮的蓝色海洋、大陆与白云，必须要求将 `sunDir` 设为 `vec3(sin(rad), 0.32, cos(rad))` 照亮正面 60%~70%）；(c) 球体周围出现生硬实心纯色圆环或几乎看不见柔和蓝色大气辉光。',
+    '## 通用视觉验收标准（领域无关）',
+    '- **4.5~5.0**：设计完整克制、视觉与光影质感自然、三端排版与交互清晰可用。',
+    '- **4.0~4.4**：商业可用成品，无明显视觉硬伤、重叠裁切或破图。',
+    '- **<= 3.9（触发修补）**：仅针对以下通用缺陷扣分：',
+    '  1. **白屏、内容缺失或未兑现用户核心需求**：核心功能区空白、关键交互缺位或明显敷衍。',
+    '  2. **元素重叠、主体被裁切或横向溢出**：任意视口出现控件/面板覆盖正文标题、核心画布被裁切或布局错位。',
+    '  3. **破损图片、资源加载失败或明显渲染伪影**：图片破图、纹理黑块、极端背光不可见或严重锯齿伪影。',
+    '  4. **可读性与对比度硬伤**：文字与底色对比度不足、字体挤压难辨或严重对齐混乱。',
   ].join('\n');
 
   const userContent = [

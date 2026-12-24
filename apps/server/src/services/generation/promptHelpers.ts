@@ -31,10 +31,6 @@ import {
   PROMPT_CACHE_BOUNDARY_MARKER,
 } from '../../llm/prompts.js';
 import { sanitizeFilePath } from '../../security/pathSanitizer.js';
-import {
-  formatDomainExecutionRecipeBlock,
-  resolveDomainBlueprint,
-} from './domainBlueprints.js';
 
 export const MAX_TOOL_CALLS_PER_STEP = 8;
 export const MAX_QUESTIONS_PER_RUN = 1;
@@ -874,35 +870,23 @@ export function buildThinkerBriefRequest(params: {
   const feOpt = getFrontendStackOption(params.frontendStack);
   const beOpt = getBackendStackOption(params.backendStack);
   const entryFile = getDefaultEntryFile(params.frontendStack, params.backendStack);
-  const domainRecipe = resolveDomainBlueprint(params.userPrompt);
 
   const systemPrompt = [
-    '你是 SnapBuild 视觉与架构规划引擎（Design Blueprint Architect）。',
-    '你的唯一职责是在执行模型开始编写代码前，先深度规划产品完整度、视觉美学、多文件模块拆解与真实摄影配图方案，产出一份高密度、可直接落地的中文【成品架构简报】。',
+    '你是 SnapBuild 的软件架构与界面规划助手。',
+    '在执行模型写码之前，请围绕用户真实需求产出一份简洁、具体、可直接落地的中文【架构规划简报】。',
     '',
-    '## 目标技术栈与沙箱约束',
+    '## 目标技术栈',
     `- 前端：${feOpt.label} (\`${params.frontendStack}\`)`,
     `- 后端：${beOpt.label} (\`${params.backendStack}\`)`,
     ...getBriefStackConstraintLines(params.frontendStack, params.backendStack, entryFile),
     '',
-    formatDomainExecutionRecipeBlock(domainRecipe),
-    '',
-    '## 输出规范（严格遵守）',
-    '1. 仅输出清晰简洁的结构化中文架构简报，总字数控制在 600~1800 字（绝不超过 3200 字）。',
-    '2. **严禁输出完整源码、大段代码块或 `<snap_artifact>` / `<snap_file>` XML 标签**（写码将由下游执行模型接力完成）。',
-    '3. 请按以下 4 个小节精炼输出，并在末尾附带 1 块结构化 `snap-design-brief` JSON 蓝图：',
-    domainRecipe.isEngineDriven
-      ? `   - **一、专业引擎选型与沉浸式主舞台布局**：明确声明要采用的真实图形/领域引擎（如 ${domainRecipe.recommendedEngine ?? '专业浏览器引擎'}）与核心渲染/物理/交互管线，规划全视口主舞台 + 克制悬浮 HUD 布局，严禁做成营销官网或用平面图片假冒真实引擎效果。`
-      : '   - **一、商用成品模块闭环与首屏设计**：明确 5~7 个节奏交替的页面区块（或完整游戏/工作台交互模块），杜绝首屏大面积留白、空状态首页或半成品骨架。',
-    '   - **二、多文件拆分与模块契约**：规划 5~8 个职责清晰的文件（含 `src/index.css`、`src/data/*` 与独立引擎/UI 组件），明确核心数据结构、状态与 props 边界。',
-    '   - **三、丰满预置数据与交互细节**：规划 6~14 条地道贴合行业的初始数据、完整筛选/弹窗/抽屉/相机操控/参数调节与状态反馈（禁用 Northstar、北极星、Orbit Studio、Acme、Nexus、Aura、Lumina、林知夏/林予安/林晚/林澈/林晓，禁用 `TODO`/`敬请期待`）。',
-    domainRecipe.isEngineDriven
-      ? '   - **四、HUD 视觉美学令牌与离线可靠性**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配与 HUD 表面层次；3D/画布纹理与数据优先采用程序化 `CanvasTexture`、内置着色器或 npm 离线数据包（零外网 404/CORS 风险），`mediaPlan` 必须留空数组 `[]`。'
-      : '   - **四、视觉美学令牌、真实摄影媒体策略与排版避坑**：明确 3~5 色高对比色板（WCAG AA >= 4.5:1）、沙箱离线字体搭配（`font-display`/`font-serif`/`font-sans`/`font-mono`，大标题 `text-balance`，严禁对中文标题用 `-webkit-text-stroke`）、内置 `@/components/ui/*` 与 2~3 处 `@/components/motion/*` 焦点选型；**严禁手绘大尺寸 SVG 简笔画冒充摄影或 Emoji 冒充大图**，视觉品类必须规划真实摄影配图（`mediaPlan`）。',
-    '4. 末尾附带一段紧凑的 ` ```snap-design-brief ` JSON（包含精准 hex 颜色令牌、组件选型与 2~3 条高质感英文摄影配图 `mediaPlan`，供下游自动并行预生成真实图片；纯后台看板/小游戏等非摄影品类 `mediaPlan` 可留空数组 `[]`）：',
-    '```snap-design-brief',
-    '{"archetype":"dark_dashboard|editorial|consumer_lifestyle|playful_interactive|minimal_workspace|luxury_brand","themeMode":"dark|light","visualDirection":"一句话定调","tokens":{"--background":"#09090b","--foreground":"#fafafa","--card":"#141418","--primary":"#f97316","--muted":"#1f1f26","--muted-foreground":"#a1a1aa","--border":"#27272a","--radius":"0.625rem"},"typography":{"display":"Space Grotesk","body":"Plus Jakarta Sans","mono":"JetBrains Mono"},"uiKitComponents":["button","card","tabs","dialog","sheet","sonner"],"motionPrimitives":["blur-fade","marquee","border-beam"],"componentTree":["src/index.css","src/data/mock.ts","src/components/Navbar.tsx","src/components/HeroSection.tsx","src/App.tsx"],"mediaPlan":[{"slot":"hero","mode":"generate","promptOrQuery":"editorial studio photography of ..., dramatic natural lighting, 35mm lens, no text, no watermark","aspectRatio":"16:9"}]}',
-    '```',
+    '## 输出规范',
+    '1. 仅输出清晰简洁的结构化中文简报，字数控制在 500~1500 字（绝不超过 2800 字），严禁输出大段完整源码或 `<snap_artifact>` 标签。',
+    '2. 请结合用户实际业务场景，精炼规划以下 4 项：',
+    '   - **一、技术选型与主界面布局**：根据需求本身选择最合适的专业开源库与界面形态（例如工作台、交互画布、多栏工具、营销官网或 3D 舞台），不套用无关模板。',
+    '   - **二、文件与模块拆分**：规划清晰的源码目录、数据模型与核心组件边界。',
+    '   - **三、核心交互与初始数据**：明确关键用户操作闭环、状态持久化、边界降级与贴合业务的初始示例数据。',
+    '   - **四、视觉方向与媒体策略**：明确契合业务的色彩对比度（满足 WCAG AA）、字体层次与真实图片/素材获取方式。',
   ].join('\n');
 
   const sections: string[] = [];

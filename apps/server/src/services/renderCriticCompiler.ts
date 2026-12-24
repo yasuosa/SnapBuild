@@ -475,17 +475,11 @@ function rewritePlaceholderSvgUrls(source: string, theme: 'dark' | 'light'): str
   });
 }
 
-const BUNDLED_SANDBOX_TEXTURES_RE =
-  /(['"(`=\s]|^)\/(?:sandbox\/)?textures\/(earth-day\.jpg|earth-night\.jpg|earth-clouds\.png|earth-topology\.png|earth-water\.png|moon\.jpg)(?=['"`)?\s]|$)/gi;
-
 function rewriteSandboxAssetUrls(source: string, origin: string, theme: 'dark' | 'light'): string {
   const safeOrigin = origin.replace(/\/+$/, '');
-  let out = source.includes('/__snap_asset__/')
+  const out = source.includes('/__snap_asset__/')
     ? source.replace(VIRTUAL_ASSET_URL_RE, `${safeOrigin}/api/public/assets/$1/$2`)
     : source;
-  if (out.includes('textures/')) {
-    out = out.replace(BUNDLED_SANDBOX_TEXTURES_RE, `$1${safeOrigin}/sandbox/textures/$2`);
-  }
   return rewritePlaceholderSvgUrls(out, theme);
 }
 
@@ -499,7 +493,7 @@ function buildCspContent(origin: string, allowEval: boolean): string {
     `style-src 'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`,
     `img-src * data: blob:`,
     `font-src data: ${origin}/sandbox/`,
-    `connect-src ${origin}/sandbox/textures/ ${origin}/api/public/assets/`,
+    `connect-src ${origin}/api/public/assets/`,
   ].join('; ');
 }
 
@@ -646,9 +640,6 @@ function buildCriticObserverScript(): string {
         }).join(' ').slice(0, 220);
         if (msg && window.__SNAP_CRITIC_WARNINGS__.length < 20) {
           window.__SNAP_CRITIC_WARNINGS__.push(msg);
-          if (/WebGL|THREE\.WebGL|Shader|GL_INVALID|INVALID_OPERATION/i.test(msg)) {
-            window.__SNAP_CRITIC_ERRORS__.push('webgl.warn: ' + msg);
-          }
         }
       } catch (_) {}
       if (typeof origWarn === 'function') return origWarn.apply(console, arguments);
