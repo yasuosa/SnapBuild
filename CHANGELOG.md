@@ -2,6 +2,12 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.4
+
+- **修复模型自定义 `vite.config.ts` 未读取 `SNAPBUILD_BASE_PATH` 导致「Vite 实时」预览白屏与模块 MIME 报错**：
+  - `LocalProcessSandboxProvider` 与 `DockerSandboxProvider` 启动 Vite Dev Server 时统一在命令行显式传入 `--base <normalizedBase>`（Vite 合并优先级高于用户 `vite.config.ts` 内的 `base`），彻底解决自定义 `vite.config.ts` 导致 `/@vite/client`、`/@react-refresh`、`/src/main.tsx` 误落回主站 SPA 返回 `text/html` 的白屏缺陷。
+  - 同步加固 `proxyHttpRequest` 与 `handleWebSocketUpgrade`：本机全栈模式下 `/api/*` HTTP 与 WS 直达真实后端端口（不依赖用户 `vite.config.ts` 是否保留 `server.proxy`），修复 WS 路径正则防止查询串污染 `proxyToken`，并在预览运行时桥接脚本补齐 `window.Audio` 前缀重写；同时将 `liveBrowserInspector` 的 `Page.navigate` 超时放宽至 20s 提升并发稳定性。
+
 ## v0.27.3
 
 - **修复 Linux 生产环境 Docker 沙箱「Vite 实时」预览报错 `EACCES` 与 `500 INTERNAL_ERROR`**：

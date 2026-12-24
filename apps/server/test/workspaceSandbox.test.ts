@@ -511,3 +511,122 @@ server.listen(port, '127.0.0.1');
     fs.rmSync(manager.getSessionWorkDir(fullstackSessionId), { recursive: true, force: true });
   }
 });
+
+test('Custom AI-written vite.config.ts without base still loads @vite/client, @react-refresh & main.tsx via /preview proxy with zero MIME errors', async () => {
+  const manager = new WorkspaceSandboxManager();
+  const sessionId = `test-custom-vitecfg-${Date.now()}`;
+  let proxyServer: http.Server | null = null;
+
+  try {
+    // 精确复现线上白屏场景：模型覆写了不含 base 的极简 vite.config.ts
+    const files = new Map<string, string>([
+      [
+        'vite.config.ts',
+        `import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+});
+`,
+      ],
+      [
+        'src/App.tsx',
+        `export default function App() {
+  return (
+    <main className="min-h-screen bg-zinc-950 text-amber-200 p-8 flex items-center justify-center">
+      <h1 className="text-3xl font-bold">Custom Vite Config Works</h1>
+    </main>
+  );
+}
+`,
+      ],
+    ]);
+
+    const live = await manager.ensureLivePreview({
+      sessionId,
+      ownerId: 'test-owner',
+      filesOverride: files,
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+      entryFile: 'src/App.tsx',
+    });
+    assert.equal(live.status, 'running', `sandbox failed: ${live.errorMessage}`);
+    assert.ok(live.previewUrl);
+    const tokenMatch = /\/preview\/[^/]+\/([0-9a-f]+)\//.exec(live.previewUrl);
+    assert.ok(tokenMatch?.[1]);
+    const proxyToken = tokenMatch![1];
+    const basePrefix = `/preview/${sessionId}/${proxyToken}`;
+
+    // 启动真实本地 HTTP 代理服务器（模拟生产主机同时挂 /preview/ 反代与根路径 SPA HTML 回退）
+    proxyServer = http.createServer(async (req, res) => {
+      const rawUrl = req.url || '/';
+      if (rawUrl.startsWith(`${basePrefix}/`)) {
+        const subPath = rawUrl.slice(basePrefix.length) || '/';
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string') headers.set(k, v);
+        }
+        const proxied = await manager.proxyHttpRequest({
+          sessionId,
+          proxyToken,
+          subPath,
+          method: req.method || 'GET',
+          headers,
+        });
+        res.statusCode = proxied.status;
+        proxied.headers.forEach((v, k) => res.setHeader(k, v));
+        const buf = Buffer.from(await proxied.arrayBuffer());
+        res.end(buf);
+        return;
+      }
+      // 模拟 SnapBuild 主站 SPA fallback（若模块错误请求到根路径 /@react-refresh 会拿到 text/html 导致复现 MIME 报错）
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>SnapBuild Host SPA</body></html>');
+    });
+    await new Promise<void>((resolve) => proxyServer!.listen(0, '127.0.0.1', resolve));
+    const hostPort = (proxyServer.address() as net.AddressInfo).port;
+    const proxiedOriginUrl = `http://127.0.0.1:${hostPort}${basePrefix}/`;
+
+    // 1. 验证 HTML 中 @vite/client、@react-refresh 与 main.tsx 全部带 /preview/<sid>/<tok>/ 前缀
+    const htmlResp = await fetch(proxiedOriginUrl);
+    assert.equal(htmlResp.status, 200);
+    const html = await htmlResp.text();
+    assert.ok(html.includes(`${basePrefix}/@vite/client`), 'HTML 必须带预览前缀加载 @vite/client');
+    assert.ok(html.includes(`${basePrefix}/@react-refresh`), 'HTML 必须带预览前缀加载 @react-refresh');
+    assert.ok(html.includes(`${basePrefix}/src/main.tsx`), 'HTML 必须带预览前缀加载 main.tsx');
+    assert.ok(html.includes('data-snapbuild-base-shim'));
+    assert.ok(html.includes('data-snapbuild-scrollbar-base'));
+
+    // 2. 验证每个脚本模块均返回 JS MIME 而非主站 SPA text/html
+    for (const modPath of ['/@vite/client', '/@react-refresh', '/src/main.tsx']) {
+      const modResp = await fetch(`http://127.0.0.1:${hostPort}${basePrefix}${modPath}`);
+      assert.equal(modResp.status, 200, `${modPath} 应返回 200`);
+      const ct = modResp.headers.get('content-type') ?? '';
+      assert.match(ct, /javascript/i, `${modPath} MIME 应为 JavaScript，实际为 ${ct}`);
+    }
+
+    // 3. 真机无头 Chrome 通过主站反代 URL 打开预览，确认零白屏、零 MIME 报错
+    const chromePath = findHeadlessChromePath();
+    if (chromePath) {
+      const inspected = await inspectLivePreviewUrl({
+        baseUrl: proxiedOriginUrl,
+        includeTablet: false,
+        includeMobile: false,
+        chromePath,
+      });
+      assert.equal(inspected.skipped, false);
+      assert.equal(inspected.passed, true, `proxied Chrome render failed: ${inspected.p0Issues.join('; ')}`);
+      assert.equal(inspected.desktop?.consoleErrors.length, 0);
+      assert.equal(inspected.desktop?.networkErrors.length, 0);
+      assert.ok((inspected.desktop?.textLength ?? 0) > 10);
+    }
+  } finally {
+    if (proxyServer) {
+      await new Promise<void>((resolve) => proxyServer!.close(() => resolve()));
+    }
+    await manager.stopAll();
+    fs.rmSync(manager.getSessionWorkDir(sessionId), { recursive: true, force: true });
+  }
+});

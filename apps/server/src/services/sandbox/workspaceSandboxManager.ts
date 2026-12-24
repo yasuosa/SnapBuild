@@ -909,14 +909,30 @@ class LocalProcessSandboxProvider implements SandboxProvider {
       throw new Error(`工作区未找到 Vite 可执行入口：${viteBin}`);
     }
 
+    const normalizedBase = params.basePath
+      ? params.basePath.endsWith('/')
+        ? params.basePath
+        : `${params.basePath}/`
+      : '/';
     const viteEnv = buildSafeSandboxEnv({
-      SNAPBUILD_BASE_PATH: params.basePath || '/',
+      SNAPBUILD_BASE_PATH: normalizedBase,
       ...(params.backendPort ? { SNAPBUILD_API_TARGET: `http://127.0.0.1:${params.backendPort}` } : {}),
     });
 
+    // 通过 CLI --base 强制指定公共前缀（Vite 合并优先级高于 vite.config.ts），
+    // 确保即便模型或用户自定义了不含 base 的 vite.config.ts，/@vite/client、/@react-refresh 与 /src/main.tsx 也始终带正确预览前缀。
     viteProc = spawn(
       process.execPath,
-      [viteBin, '--host', '127.0.0.1', '--port', String(params.vitePort), '--strictPort'],
+      [
+        viteBin,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(params.vitePort),
+        '--strictPort',
+        '--base',
+        normalizedBase,
+      ],
       {
         cwd: params.frontendDir,
         env: viteEnv,
@@ -1130,10 +1146,16 @@ class DockerSandboxProvider implements SandboxProvider {
     const apiEnvArgs = hasNodeBackend
       ? ['-e', `SNAPBUILD_API_TARGET=http://127.0.0.1:${params.backendPort}`]
       : [];
+    const normalizedBase = params.basePath
+      ? params.basePath.endsWith('/')
+        ? params.basePath
+        : `${params.basePath}/`
+      : '/';
     const userAndEnvArgs = buildDockerUserAndEnvArgs({
       npmRegistry: getConfiguredRegistries()[0],
     });
-    const viteBootCmd = `([ -f node_modules/vite/bin/vite.js ] && exec node node_modules/vite/bin/vite.js --host 0.0.0.0 --port ${params.vitePort} --strictPort || exec npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort)`;
+    // CLI --base "$SNAPBUILD_BASE_PATH" 优先级高于用户自定义 vite.config.ts 中的 base 配置
+    const viteBootCmd = `([ -f node_modules/vite/bin/vite.js ] && exec node node_modules/vite/bin/vite.js --host 0.0.0.0 --port ${params.vitePort} --strictPort --base "$SNAPBUILD_BASE_PATH" || exec npx vite --host 0.0.0.0 --port ${params.vitePort} --strictPort --base "$SNAPBUILD_BASE_PATH")`;
     const startupCmd = hasNodeBackend
       ? `cd /workspace/backend && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && PORT=${params.backendPort} npx -y tsx src/index.ts & cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && ${viteBootCmd}`
       : `cd ${feContainerDir} && ([ -d node_modules ] || npm install --no-audit --no-fund --legacy-peer-deps) && ${viteBootCmd}`;
@@ -1153,7 +1175,7 @@ class DockerSandboxProvider implements SandboxProvider {
         '-p',
         `127.0.0.1:${params.vitePort}:${params.vitePort}`,
         '-e',
-        `SNAPBUILD_BASE_PATH=${params.basePath || '/'}`,
+        `SNAPBUILD_BASE_PATH=${normalizedBase}`,
         ...apiEnvArgs,
         '-v',
         `${path.resolve(params.workDir)}:/workspace`,
@@ -2319,13 +2341,17 @@ export class WorkspaceSandboxManager {
     const cleanSub = params.subPath.startsWith('/') ? params.subPath : `/${params.subPath}`;
     const cleanSubPathOnly = cleanSub.split('?')[0] ?? '/';
     const isApiRoute = cleanSubPathOnly === '/api' || cleanSubPathOnly.startsWith('/api/');
-    // /api/* 直接发给 Vite server.proxy['/api']，兼容历史工作区未重写前缀的 vite.config.ts；
-    // 其余页面/模块/静态资源保留 inst.basePath 前缀，与 Vite base 原生匹配。
-    const upstreamPath =
-      isApiRoute || inst.basePath === '/'
+    // 本机模式下 /api/* 直接转发到已启动的真实后端端口，即便用户自定义 vite.config.ts 未配 server.proxy 也稳定生效；
+    // Docker 模式下后端位于容器内网络命名空间，走容器内 Vite 代理；其余页面/模块/静态资源保留 inst.basePath 前缀与 Vite --base 原生匹配。
+    const directBackendPort =
+      isApiRoute && inst.providerKind === 'local' && inst.backendPort ? inst.backendPort : null;
+    const targetPort = directBackendPort ?? inst.vitePort;
+    const upstreamPath = directBackendPort
+      ? cleanSub
+      : isApiRoute || inst.basePath === '/'
         ? cleanSub
         : `${inst.basePath.replace(/\/+$/, '')}${cleanSub}`;
-    const targetUrl = `http://127.0.0.1:${inst.vitePort}${upstreamPath}`;
+    const targetUrl = `http://127.0.0.1:${targetPort}${upstreamPath}`;
 
     const forwardHeaders = new Headers();
     for (const [k, v] of params.headers.entries()) {
@@ -2338,7 +2364,7 @@ export class WorkspaceSandboxManager {
       }
       forwardHeaders.set(k, v);
     }
-    forwardHeaders.set('host', `127.0.0.1:${inst.vitePort}`);
+    forwardHeaders.set('host', `127.0.0.1:${targetPort}`);
 
     const fetchInit: RequestInit & { duplex?: 'half' } = {
       method: params.method,
@@ -2433,12 +2459,14 @@ export class WorkspaceSandboxManager {
    */
   handleWebSocketUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): boolean {
     const rawUrl = req.url ?? '';
-    const match = /^\/preview\/([^/]+)\/([^/]+)(\/.*)?$/.exec(rawUrl);
+    const match = /^\/preview\/([^/?]+)\/([^/?]+)(\/[^?]*)?(\?.*)?$/.exec(rawUrl);
     if (!match) return false;
 
     const sessionId = decodeURIComponent(match[1]);
     const token = decodeURIComponent(match[2]);
-    const subPath = match[3] || '/';
+    const pathPart = match[3] || '/';
+    const queryPart = match[4] || '';
+    const subPath = `${pathPart}${queryPart}`;
     const inst = this.resolveVerifiedProxyInstance(sessionId, token);
     if (!inst || inst.status !== 'running' || !inst.vitePort) {
       socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
@@ -2446,20 +2474,26 @@ export class WorkspaceSandboxManager {
       return true;
     }
 
-    const subPathOnly = subPath.split('?')[0] ?? '/';
-    const isApiWs = subPathOnly === '/api' || subPathOnly.startsWith('/api/');
-    const upstreamWsPath = isApiWs || inst.basePath === '/' ? subPath : rawUrl;
+    const isApiWs = pathPart === '/api' || pathPart.startsWith('/api/');
+    const directBackendPort =
+      isApiWs && inst.providerKind === 'local' && inst.backendPort ? inst.backendPort : null;
+    const targetPort = directBackendPort ?? inst.vitePort;
+    const upstreamWsPath = directBackendPort
+      ? subPath
+      : isApiWs || inst.basePath === '/'
+        ? subPath
+        : `${inst.basePath.replace(/\/+$/, '')}${subPath}`;
 
-    const upstream = net.connect(inst.vitePort, '127.0.0.1', () => {
+    const upstream = net.connect(targetPort, '127.0.0.1', () => {
       const lines = [`${req.method || 'GET'} ${upstreamWsPath} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const k = req.rawHeaders[i];
         const v = req.rawHeaders[i + 1];
         const lower = k.toLowerCase();
         if (lower === 'host') {
-          lines.push(`Host: 127.0.0.1:${inst.vitePort}`);
+          lines.push(`Host: 127.0.0.1:${targetPort}`);
         } else if (lower === 'origin') {
-          lines.push(`Origin: http://127.0.0.1:${inst.vitePort}`);
+          lines.push(`Origin: http://127.0.0.1:${targetPort}`);
         } else if (lower === 'cookie') {
           const sanitizedCookie = this.stripHostAuthCookies(v);
           if (sanitizedCookie) lines.push(`${k}: ${sanitizedCookie}`);
