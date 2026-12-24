@@ -124,8 +124,11 @@ import { autoFormatDenseWorkspaceFiles } from './codeFormatter.js';
 import {
   formatRenderCriticFeedbackMessage,
   runRenderCritic,
+  type RenderCriticResult,
   type RenderCriticVisionTarget,
 } from './renderCriticService.js';
+import { inspectLivePreviewUrl } from './sandbox/liveBrowserInspector.js';
+import { workspaceSandboxManager } from './sandbox/workspaceSandboxManager.js';
 import {
   buildStyleDirectionQuestionItem,
   buildStyleDirectionsRequest,
@@ -2947,20 +2950,99 @@ export async function executeGenerationStream(
                 });
               }
 
-              const criticRes = await runRenderCritic({
-                db,
-                files: workspace.getFileMap(),
-                frontendStack,
-                backendStack,
-                entryFile: lastVerifyEntryFile,
-                enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
-                userPrompt: request.prompt,
-                includeTablet: true,
-                enableInteractiveSmoke: false,
-                enableVisionCritique: latestSiteOps.enableRenderCriticVision,
-                visionTarget: criticVisionTarget,
-                signal: abortController.signal,
-              });
+              let criticRes: RenderCriticResult;
+              if (workspaceSandboxManager.getEngineMode() === 'workspace') {
+                const liveSb = await workspaceSandboxManager.ensureLivePreview({
+                  sessionId: session.id,
+                  ownerId,
+                  filesOverride: workspace.getFileMap(),
+                  frontendStack,
+                  backendStack,
+                  entryFile: lastVerifyEntryFile,
+                  title: session.title,
+                  signal: abortController.signal,
+                });
+                if (liveSb.status === 'running' && liveSb.previewUrl) {
+                  const live = await inspectLivePreviewUrl({
+                    baseUrl: liveSb.previewUrl,
+                    includeTablet: true,
+                    includeMobile: true,
+                    visionTarget: latestSiteOps.enableRenderCriticVision ? criticVisionTarget : null,
+                    userPrompt: request.prompt,
+                    signal: abortController.signal,
+                  });
+                  const toVp = (vp: typeof live.desktop) =>
+                    vp
+                      ? {
+                          viewport: vp.viewport,
+                          width: vp.width,
+                          height: vp.height,
+                          rootHeight: vp.rootHeight,
+                          isEmptyRoot: vp.isEmptyRoot,
+                          textLength: vp.textLength,
+                          horizontalOverflowPx: vp.horizontalOverflowPx,
+                          brokenImages: vp.brokenImages,
+                          loadedFontsCount: 0,
+                          loadedFontFamilies: [],
+                          canvasCount: vp.canvasCount,
+                          largeEmojiNodesCount: 0,
+                          nestedBorderDepth3PlusCount: 0,
+                          runtimeErrors: vp.consoleErrors,
+                          consoleWarnings: vp.consoleWarnings,
+                          cspViolations: [],
+                          axeViolations: vp.axeViolations,
+                          screenshotBase64: vp.screenshotBase64,
+                        }
+                      : null;
+                  const axeCount =
+                    (live.desktop?.axeViolations.reduce((s, v) => s + v.nodeCount, 0) ?? 0) +
+                    (live.mobile?.axeViolations.reduce((s, v) => s + v.nodeCount, 0) ?? 0);
+                  criticRes = {
+                    passed: live.passed,
+                    skipped: live.skipped,
+                    skipReason: live.skipReason,
+                    entryFile: lastVerifyEntryFile ?? '',
+                    detectedTheme: 'dark',
+                    desktop: toVp(live.desktop),
+                    tablet: toVp(live.tablet),
+                    mobile: toVp(live.mobile),
+                    p0Issues: live.p0Issues,
+                    axeViolationCount: axeCount,
+                    vision: live.vision,
+                    durationMs: live.durationMs,
+                  };
+                } else {
+                  criticRes = await runRenderCritic({
+                    db,
+                    files: workspace.getFileMap(),
+                    frontendStack,
+                    backendStack,
+                    entryFile: lastVerifyEntryFile,
+                    enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
+                    userPrompt: request.prompt,
+                    includeTablet: true,
+                    enableInteractiveSmoke: false,
+                    enableVisionCritique: latestSiteOps.enableRenderCriticVision,
+                    visionTarget: criticVisionTarget,
+                    signal: abortController.signal,
+                  });
+                }
+              } else {
+                criticRes = await runRenderCritic({
+                  db,
+                  files: workspace.getFileMap(),
+                  frontendStack,
+                  backendStack,
+                  entryFile: lastVerifyEntryFile,
+                  enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
+                  userPrompt: request.prompt,
+                  includeTablet: true,
+                  enableInteractiveSmoke: false,
+                  enableVisionCritique: latestSiteOps.enableRenderCriticVision,
+                  visionTarget: criticVisionTarget,
+                  signal: abortController.signal,
+                });
+              }
 
               if (criticRes.vision?.usage && addTokenUsage(mergedUsage, criticRes.vision.usage)) {
                 hasUsage = true;
@@ -4876,6 +4958,22 @@ export async function executeGenerationStream(
       providerId,
       modelName: model,
     });
+
+    if (workspaceSandboxManager.getEngineMode() === 'workspace') {
+      try {
+        workspaceSandboxManager.syncWorkspaceFromFiles({
+          sessionId: session.id,
+          files: mergedFiles,
+          frontendStack,
+          backendStack,
+          entryFile,
+          title: versionTitle,
+          pruneRemovedSources: true,
+        });
+      } catch {
+        // 磁盘同步失败不阻断版本落库，前端启动预览时会再次同步
+      }
+    }
 
     const stopReason = determineStopReason();
     const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(

@@ -2,6 +2,22 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.26.0
+
+- **Phase 0：彻底清零全仓硬编码补丁与跨品类污染源**：
+  - 删除 `domainBlueprints.ts`（744 行 12 类正则劫持与地球/老虎机/咖啡/音乐节跨品类污染）、`apps/web/public/sandbox/textures/`（3.41MB 内置地球/月球贴图）及前后端/导出 3 处 `BUNDLED_SANDBOX_TEXTURES_RE` 与 `materializeBundledTextures`。
+  - 移除 `generationService.ts` 中的强制自动挂载地球技能、三处重复预生图抢跑、隐藏预写 `src/index.css` 补丁；清理 `skills/interactive-3d-and-canvas/SKILL.md` 的 156 行地球硬编码、`renderCriticService.ts` 的地球第 7 条红线与盲点前 2 按钮测试、`verifyBuild.ts` 误杀正常应用的静态审美正则（SVG 架构图、待办清单、新粗野主义等均不再误报），并将 `prompts.ts` 大幅瘦身为通用工程原则（同时移除禁止 Context7 MCP 与反模式黑名单）。
+  - 重写 `skills/vue3-composition/SKILL.md`（原生 `.vue` SFC + `@vitejs/plugin-vue`）与 `skills/fullstack-api-contract/SKILL.md`（真实 `/api` 代理联调，消除 `IS_OFFLINE_SANDBOX` 假数据层），并为遗留 `POST /api/public/pkg/resolve` 增加单 IP 限流保护。
+- **Phase 1：上线统一真实磁盘工作区与可插拔 `SandboxProvider` 运行底座**：
+  - 新增 `services/sandbox/`（`types.ts`、`commandGuard.ts`、`workspaceTemplates.ts`、`workspaceSandboxManager.ts`）与 `/api/sandbox/*`、`/preview/:sessionId/:token/*` 路由（含 Node `http.Server` 原生 WebSocket Upgrade 管道转发 Vite HMR 与后端 WS）。
+  - 每个会话持久化独立标准工程 `data/workspaces/<sessionId>/`（真实 `package.json`、`vite.config.ts`、`tsconfig.json`、`public/` 与可选 `backend/`），通过 `data/sandbox-cache/base-*` 预热依赖缓存秒级初始化，支持 `DockerSandboxProvider`（容器隔离）与 `LocalProcessSandboxProvider`（本机进程降级，支持 `SNAPBUILD_SANDBOX_PROVIDER=auto|docker|local` 与 `SNAPBUILD_SANDBOX_ENGINE=workspace|legacy` 回滚开关）。
+  - 放开文件系统人为瓶颈（`pathSanitizer.ts` 升级至 200 文件 / 1MB 单文件，全面支持 `.vue`、`.glsl`、`.wgsl`、`.sql`、`.prisma`、`.svg`、`.scss`、`.csv`、`.sh`、`Dockerfile` 等真实项目文件）。
+  - 升级前端预览与控制台：默认直连真实 Vite 实时沙箱（顶栏提供「Vite 实时 / 离线快照」一键切换与新标签页打开），底部控制台抽屉升级为 **浏览器 Console / 服务日志 / 交互式 Terminal** 三栏工作台。
+- **Phase 2：5 大通用 Agent 原语与真实工具链/浏览器验收闭环**：
+  - 新增 `run_command`（沙箱受控 Shell，自动剥离宿主机密钥与 API Key 环境变量，执行后自动回读变更源码与 `public/` 新增静态资产并纳入 ZIP/GitHub 导出）与 `web_search`（支持 Tavily / Serper / DuckDuckGo 公开检索，同步开放给 Plan Mode）。
+  - `verify_build` 在真实工作区模式下直接执行真实 `npm install` + `tsc --noEmit` + `vite build` + Node/Python/Go 后端检查。
+  - 新增 `liveBrowserInspector.ts` 并升级 `inspect_preview` 与收尾自检：直接访问当前会话真实 Vite 预览 URL，捕获真实 CDP `console.error` 与网络 404/500 报错，输出紧凑 `@e1/@e2` 可交互元素树，支持 `goto`/`click`/`fill`/`select`/`press`/`set_slider`/`drag`/`wait` 通用交互操作及领域无关的多视口视觉评审；`generate_image` / `search_stock_image` / `fetch_media_asset` 同步将真实资产写入工作区 `public/assets/`。
+
 ## v0.25.0
 
 - **对标 v0.dev 浏览器真机自检闭环：新增 `inspect_preview` 与 `fetch_media_asset` 内置 Agent 工具**：

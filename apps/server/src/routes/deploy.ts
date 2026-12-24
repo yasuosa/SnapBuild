@@ -4,6 +4,7 @@ import { getDb } from '../db/index.js';
 import { getSession, getVersion, getVersionFiles } from '../db/repositories.js';
 import { getEffectiveOwnerId, requireAuthenticatedUser } from '../security/userAuth.js';
 import { exportVersionToGitHub } from '../services/githubExportService.js';
+import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
 import { siteConfigService } from '../services/siteConfigService.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -46,10 +47,20 @@ export function createDeployRoutes(): Hono {
       throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
     }
     const input = exportGitHubSchema.parse(raw);
-    const files = getVersionFiles(db, version.id).map((f) => ({
+    const files: Array<{ path: string; content: string | Buffer }> = getVersionFiles(
+      db,
+      version.id,
+    ).map((f) => ({
       path: f.path,
       content: f.content,
     }));
+    const existingSet = new Set(files.map((f) => f.path.toLowerCase()));
+    for (const pubFile of workspaceSandboxManager.collectWorkspacePublicFiles(session.id)) {
+      if (!existingSet.has(pubFile.path.toLowerCase())) {
+        files.push(pubFile);
+        existingSet.add(pubFile.path.toLowerCase());
+      }
+    }
 
     const result = await exportVersionToGitHub({
       token: input.token,

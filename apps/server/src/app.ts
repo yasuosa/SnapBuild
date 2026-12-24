@@ -15,6 +15,7 @@ import { createMediaRoutes } from './routes/media.js';
 import { createPackageRoutes } from './routes/packages.js';
 import { createProfileRoutes } from './routes/profile.js';
 import { createRuntimeRoutes } from './routes/runtime.js';
+import { createPreviewProxyRoutes, createWorkspaceSandboxRoutes } from './routes/workspaceSandbox.js';
 import { createSessionRoutes } from './routes/sessions.js';
 import { createSettingsRoutes } from './routes/settings.js';
 import { createShareRoutes } from './routes/shares.js';
@@ -216,6 +217,7 @@ export function createApp(): Hono {
   app.route('/api', createMediaRoutes());
   app.route('/api', createPackageRoutes());
   app.route('/api', createRuntimeRoutes());
+  app.route('/api', createWorkspaceSandboxRoutes());
   app.route('/api', createDeployRoutes());
   app.route('/api', createSettingsRoutes());
   app.route('/api', createSkillRoutes());
@@ -223,6 +225,8 @@ export function createApp(): Hono {
   app.route('/api', createMcpRoutes());
   app.route('/api', createMarketplaceRoutes());
   app.route('/api', createAdminRoutes());
+
+  app.route('/', createPreviewProxyRoutes());
 
   app.all('/api/*', (c) => {
     return c.json(formatErrorResponse('NOT_FOUND', `接口不存在：${c.req.method} ${c.req.path}`), 404);

@@ -1,0 +1,720 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  extractBareImportSpecifiers,
+  parseNpmPackageSpecifier,
+  resolveBuiltinUiKitImport,
+  type BackendStack,
+  type FrontendStack,
+} from '@snapbuild/shared';
+
+const BASE_PACKAGE_VERSIONS: Record<string, string> = {
+  react: '^19.1.0',
+  'react-dom': '^19.1.0',
+  vue: '^3.5.13',
+  vite: '^6.3.5',
+  '@vitejs/plugin-react': '^4.5.0',
+  '@vitejs/plugin-vue': '^5.2.4',
+  tailwindcss: '^4.1.7',
+  '@tailwindcss/vite': '^4.1.7',
+  typescript: '^5.8.3',
+  '@types/react': '^19.1.5',
+  '@types/react-dom': '^19.1.5',
+  'lucide-react': '^0.511.0',
+  clsx: '^2.1.1',
+  'tailwind-merge': '^3.3.0',
+  'class-variance-authority': '^0.7.1',
+  recharts: '^3.11.3',
+  echarts: '^6.1.0',
+  d3: '^7.9.2',
+  three: '^0.188.0',
+  '@types/three': '^0.188.0',
+  leaflet: '^1.9.4',
+  'framer-motion': '^12.6.0',
+  'date-fns': '^4.1.0',
+  zod: '^3.25.76',
+  '@tanstack/react-table': '^8.21.3',
+  'canvas-confetti': '^1.9.4',
+  'embla-carousel-react': '^8.6.0',
+  sonner: '^2.0.8',
+  cmdk: '^1.1.1',
+  vaul: '^1.1.2',
+  '@number-flow/react': '^0.6.2',
+  '@formkit/auto-animate': '^0.11.0',
+  '@radix-ui/react-accordion': '^1.3.6',
+  '@radix-ui/react-avatar': '^1.3.5',
+  '@radix-ui/react-checkbox': '^1.4.6',
+  '@radix-ui/react-dialog': '^1.3.6',
+  '@radix-ui/react-dropdown-menu': '^2.3.1',
+  '@radix-ui/react-label': '^2.1.21',
+  '@radix-ui/react-popover': '^1.4.1',
+  '@radix-ui/react-progress': '^1.2.5',
+  '@radix-ui/react-scroll-area': '^1.4.5',
+  '@radix-ui/react-select': '^2.5.1',
+  '@radix-ui/react-separator': '^1.2.4',
+  '@radix-ui/react-slider': '^1.7.1',
+  '@radix-ui/react-slot': '^1.5.4',
+  '@radix-ui/react-switch': '^1.4.6',
+  '@radix-ui/react-tabs': '^1.2.6',
+  '@radix-ui/react-tooltip': '^1.5.1',
+};
+
+const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #ffffff;
+  --foreground: #09090b;
+  --card: #ffffff;
+  --card-foreground: #09090b;
+  --popover: #ffffff;
+  --popover-foreground: #09090b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #ef4444;
+  --destructive-foreground: #fafafa;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #18181b;
+  --radius: 0.625rem;
+}
+
+.dark {
+  --background: #09090b;
+  --foreground: #fafafa;
+  --card: #111113;
+  --card-foreground: #fafafa;
+  --popover: #111113;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #09090b;
+  --secondary: #27272a;
+  --secondary-foreground: #fafafa;
+  --muted: #1f1f23;
+  --muted-foreground: #a1a1aa;
+  --accent: #27272a;
+  --accent-foreground: #fafafa;
+  --destructive: #dc2626;
+  --destructive-foreground: #fafafa;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #d4d4d8;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --animate-marquee: marquee var(--duration, 40s) infinite linear;
+  --animate-marquee-vertical: marquee-vertical var(--duration, 40s) linear infinite;
+  --animate-shimmer-slide: shimmer-slide var(--speed, 3s) ease-in-out infinite alternate;
+  --animate-spin-around: spin-around calc(var(--speed, 3s) * 2) infinite linear;
+}
+
+@keyframes marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(-100% - var(--gap, 1rem))); }
+}
+
+@keyframes marquee-vertical {
+  from { transform: translateY(0); }
+  to { transform: translateY(calc(-100% - var(--gap, 1rem))); }
+}
+
+@keyframes shimmer-slide {
+  to { transform: translate(calc(100cqw - 100%), 0); }
+}
+
+@keyframes spin-around {
+  0% { transform: translateZ(0) rotate(0); }
+  15%, 35% { transform: translateZ(0) rotate(90deg); }
+  65%, 85% { transform: translateZ(0) rotate(270deg); }
+  100% { transform: translateZ(0) rotate(360deg); }
+}
+
+@layer base {
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+}
+`;
+
+const ALIAS_IMPORT_RE =
+  /(?:import\s+[\s\S]*?\s+from\s+|import\s+|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)['"](@\/(?:components\/(?:ui|motion)\/[a-z0-9-]+|lib\/utils)(?:\.(?:tsx|ts|jsx|js))?)['"]/gi;
+
+let cachedUiKitRoot: string | null | undefined;
+
+function findUiKitSourceRoot(): string | null {
+  if (cachedUiKitRoot !== undefined) {
+    return cachedUiKitRoot;
+  }
+  let cursor = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 8; depth++) {
+    const candidate = path.join(cursor, 'packages', 'sandbox-ui-kit', 'src');
+    if (fs.existsSync(path.join(candidate, 'lib', 'utils.ts'))) {
+      cachedUiKitRoot = candidate;
+      return candidate;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  cachedUiKitRoot = null;
+  return null;
+}
+
+function readUiKitFile(uiKitRoot: string, key: string): { relPath: string; content: string } | null {
+  if (key === 'lib/utils') {
+    const p = path.join(uiKitRoot, 'lib', 'utils.ts');
+    return fs.existsSync(p) ? { relPath: 'src/lib/utils.ts', content: fs.readFileSync(p, 'utf8') } : null;
+  }
+  if (key.startsWith('components/ui/')) {
+    const slug = key.slice('components/ui/'.length);
+    if (!/^[a-z0-9-]+$/.test(slug)) return null;
+    const p = path.join(uiKitRoot, 'components', 'ui', `${slug}.tsx`);
+    return fs.existsSync(p)
+      ? { relPath: `src/components/ui/${slug}.tsx`, content: fs.readFileSync(p, 'utf8') }
+      : null;
+  }
+  if (key.startsWith('components/motion/')) {
+    const slug = key.slice('components/motion/'.length);
+    if (!/^[a-z0-9-]+$/.test(slug)) return null;
+    const p = path.join(uiKitRoot, 'components', 'motion', `${slug}.tsx`);
+    return fs.existsSync(p)
+      ? { relPath: `src/components/motion/${slug}.tsx`, content: fs.readFileSync(p, 'utf8') }
+      : null;
+  }
+  return null;
+}
+
+/**
+ * 当工作区源码引用了 `@/components/ui/*`、`@/components/motion/*` 或 `@/lib/utils` 且尚未自定义时，
+ * 直接将标准组件源码物化到真实工作区目录，使 Vite 构建与导出零私有运行时依赖。
+ */
+export function materializeMissingUiKitSources(frontendDir: string, sourceFiles: Map<string, string>): string[] {
+  const uiKitRoot = findUiKitSourceRoot();
+  if (!uiKitRoot) return [];
+
+  const queue: string[] = [];
+  const seen = new Set<string>();
+  const collectKeys = (source: string) => {
+    ALIAS_IMPORT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ALIAS_IMPORT_RE.exec(source)) !== null) {
+      const key = m[1] ? resolveBuiltinUiKitImport(m[1]) : null;
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        queue.push(key);
+      }
+    }
+  };
+
+  for (const [rel, content] of sourceFiles.entries()) {
+    if (/\.(?:tsx|ts|jsx|js|mjs)$/i.test(rel)) {
+      collectKeys(content);
+    }
+  }
+
+  const created: string[] = [];
+  while (queue.length > 0) {
+    const key = queue.shift()!;
+    const loaded = readUiKitFile(uiKitRoot, key);
+    if (!loaded) continue;
+    const dest = path.join(frontendDir, loaded.relPath);
+    if (!fs.existsSync(dest)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, loaded.content, 'utf8');
+      created.push(loaded.relPath);
+      collectKeys(loaded.content);
+    }
+  }
+  return created;
+}
+
+function buildViteConfigSource(frontendStack: FrontendStack): string {
+  const isTs = frontendStack === 'react-ts' || frontendStack === 'vue-ts';
+  const apiProxyBlock = `    proxy: process.env.SNAPBUILD_API_TARGET
+      ? {
+          '/api': {
+            target: process.env.SNAPBUILD_API_TARGET,
+            changeOrigin: true,
+            ws: true,
+          },
+        }
+      : undefined,`;
+
+  if (frontendStack === 'vue-ts') {
+    return `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+import tailwindcss from '@tailwindcss/vite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig({
+  base: process.env.SNAPBUILD_BASE_PATH || '/',
+  plugins: [vue(), tailwindcss()],
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, 'src'),
+      vue: 'vue/dist/vue.esm-bundler.js',
+    },
+  },
+  server: {
+    host: '127.0.0.1',
+    allowedHosts: true,
+    cors: true,
+${apiProxyBlock}
+  },
+});
+`;
+  }
+
+  if (frontendStack === 'html') {
+    return `import { defineConfig } from 'vite';
+
+export default defineConfig({
+  base: process.env.SNAPBUILD_BASE_PATH || '/',
+  server: {
+    host: '127.0.0.1',
+    allowedHosts: true,
+    cors: true,
+${apiProxyBlock}
+  },
+});
+`;
+  }
+
+  return `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig({
+  base: process.env.SNAPBUILD_BASE_PATH || '/',
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, 'src'),
+    },
+  },
+  server: {
+    host: '127.0.0.1',
+    allowedHosts: true,
+    cors: true,
+${apiProxyBlock}
+  },
+});
+${isTs ? '' : ''}`;
+}
+
+export function getBaseTemplatePackageJson(
+  frontendStack: FrontendStack,
+  appName = 'snapbuild-workspace',
+): Record<string, unknown> {
+  const safeName =
+    appName
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'snapbuild-workspace';
+
+  if (frontendStack === 'vue-ts') {
+    return {
+      name: safeName,
+      private: true,
+      version: '0.1.0',
+      type: 'module',
+      scripts: {
+        dev: 'vite',
+        build: 'vite build',
+        typecheck: 'tsc --noEmit',
+        preview: 'vite preview',
+      },
+      dependencies: {
+        vue: BASE_PACKAGE_VERSIONS.vue,
+      },
+      devDependencies: {
+        '@tailwindcss/vite': BASE_PACKAGE_VERSIONS['@tailwindcss/vite'],
+        '@vitejs/plugin-vue': BASE_PACKAGE_VERSIONS['@vitejs/plugin-vue'],
+        tailwindcss: BASE_PACKAGE_VERSIONS.tailwindcss,
+        typescript: BASE_PACKAGE_VERSIONS.typescript,
+        vite: BASE_PACKAGE_VERSIONS.vite,
+      },
+    };
+  }
+
+  if (frontendStack === 'html') {
+    return {
+      name: safeName,
+      private: true,
+      version: '0.1.0',
+      type: 'module',
+      scripts: {
+        dev: 'vite',
+        build: 'vite build',
+        preview: 'vite preview',
+      },
+      dependencies: {},
+      devDependencies: {
+        vite: BASE_PACKAGE_VERSIONS.vite,
+      },
+    };
+  }
+
+  const isTs = frontendStack === 'react-ts';
+  return {
+    name: safeName,
+    private: true,
+    version: '0.1.0',
+    type: 'module',
+    scripts: {
+      dev: 'vite',
+      build: 'vite build',
+      ...(isTs ? { typecheck: 'tsc --noEmit' } : {}),
+      preview: 'vite preview',
+    },
+    dependencies: {
+      react: BASE_PACKAGE_VERSIONS.react,
+      'react-dom': BASE_PACKAGE_VERSIONS['react-dom'],
+      'lucide-react': BASE_PACKAGE_VERSIONS['lucide-react'],
+      clsx: BASE_PACKAGE_VERSIONS.clsx,
+      'tailwind-merge': BASE_PACKAGE_VERSIONS['tailwind-merge'],
+    },
+    devDependencies: {
+      '@tailwindcss/vite': BASE_PACKAGE_VERSIONS['@tailwindcss/vite'],
+      '@vitejs/plugin-react': BASE_PACKAGE_VERSIONS['@vitejs/plugin-react'],
+      tailwindcss: BASE_PACKAGE_VERSIONS.tailwindcss,
+      vite: BASE_PACKAGE_VERSIONS.vite,
+      ...(isTs
+        ? {
+            '@types/react': BASE_PACKAGE_VERSIONS['@types/react'],
+            '@types/react-dom': BASE_PACKAGE_VERSIONS['@types/react-dom'],
+            typescript: BASE_PACKAGE_VERSIONS.typescript,
+          }
+        : {}),
+    },
+  };
+}
+
+function resolveImportRelativeFromMain(entryRel: string): string {
+  const clean = entryRel.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
+  const noExt = clean.replace(/\.(?:tsx|ts|jsx|js)$/, '');
+  if (noExt.startsWith('src/')) {
+    return `./${noExt.slice(4)}`;
+  }
+  return `../${noExt}`;
+}
+
+function collectSourceTextMap(rootDir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '.git' || ent.name === '.vite') {
+        continue;
+      }
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile() && /\.(?:tsx|ts|jsx|js|mjs|vue|html|css)$/i.test(ent.name)) {
+        try {
+          out.set(rel, fs.readFileSync(full, 'utf8'));
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    }
+  };
+  walk(rootDir, '');
+  return out;
+}
+
+/**
+ * 为真实磁盘工作区补齐缺失的标准 Vite/TypeScript/Tailwind 工程骨架文件，
+ * 并自动合并源码实际 import 的第三方依赖到 package.json（绝不覆盖用户或 Agent 已有源码）。
+ */
+export function ensureWorkspaceScaffold(params: {
+  workDir: string;
+  frontendStack: FrontendStack;
+  backendStack: BackendStack;
+  entryFile?: string | null;
+  title?: string;
+}): { frontendDir: string; backendDir: string | null; frontendPrefix: string } {
+  const { workDir, frontendStack, backendStack, title = 'SnapBuild App' } = params;
+  const hasFrontendSubdir =
+    backendStack !== 'none' ||
+    (params.entryFile ?? '').replace(/\\/g, '/').startsWith('frontend/') ||
+    fs.existsSync(path.join(workDir, 'frontend'));
+  const frontendPrefix = hasFrontendSubdir ? 'frontend/' : '';
+  const frontendDir = hasFrontendSubdir ? path.join(workDir, 'frontend') : workDir;
+  const backendDir =
+    backendStack !== 'none' || fs.existsSync(path.join(workDir, 'backend'))
+      ? path.join(workDir, 'backend')
+      : null;
+
+  fs.mkdirSync(frontendDir, { recursive: true });
+  fs.mkdirSync(path.join(frontendDir, 'public'), { recursive: true });
+
+  const writeIfMissing = (relPath: string, content: string) => {
+    const dest = path.join(frontendDir, relPath);
+    if (!fs.existsSync(dest)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content, 'utf8');
+    }
+  };
+
+  // 先扫描工作区现有源码并物化缺失的内置 UI Kit 源码文件
+  const initialSources = collectSourceTextMap(frontendDir);
+  if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
+    materializeMissingUiKitSources(frontendDir, initialSources);
+  }
+
+  const allSources = collectSourceTextMap(frontendDir);
+  const safeTitle =
+    title.replace(/[\r\n]+/g, ' ').replace(/[<>&"]/g, '').trim() || 'SnapBuild App';
+
+  // 检测实际入口文件
+  const rawEntry = (params.entryFile ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const entryInFrontend =
+    frontendPrefix && rawEntry.startsWith(frontendPrefix)
+      ? rawEntry.slice(frontendPrefix.length)
+      : rawEntry;
+
+  if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
+    const isTs = frontendStack === 'react-ts';
+    const mainRel = isTs ? 'src/main.tsx' : 'src/main.jsx';
+    const viteCfgRel = isTs ? 'vite.config.ts' : 'vite.config.js';
+    const appRel =
+      entryInFrontend && fs.existsSync(path.join(frontendDir, entryInFrontend))
+        ? entryInFrontend
+        : isTs
+          ? 'src/App.tsx'
+          : 'src/App.jsx';
+
+    writeIfMissing('src/index.css', DEFAULT_TAILWIND_INDEX_CSS);
+    writeIfMissing(
+      appRel,
+      `export default function App() {\n  return (\n    <main className="min-h-screen flex items-center justify-center bg-background text-foreground p-6">\n      <div className="text-center space-y-2">\n        <h1 className="text-2xl font-semibold">${safeTitle}</h1>\n        <p className="text-sm text-muted-foreground">Workspace ready.</p>\n      </div>\n    </main>\n  );\n}\n`,
+    );
+
+    const hasMain =
+      fs.existsSync(path.join(frontendDir, 'src/main.tsx')) ||
+      fs.existsSync(path.join(frontendDir, 'src/main.jsx'));
+    if (!hasMain) {
+      const appImport = resolveImportRelativeFromMain(appRel);
+      const rootExpr = isTs
+        ? "document.getElementById('root')!"
+        : "document.getElementById('root')";
+      writeIfMissing(
+        mainRel,
+        `import { StrictMode } from 'react';\nimport { createRoot } from 'react-dom/client';\nimport './index.css';\nimport App from '${appImport}';\n\ncreateRoot(${rootExpr}).render(\n  <StrictMode>\n    <App />\n  </StrictMode>,\n);\n`,
+      );
+    }
+
+    writeIfMissing(
+      'index.html',
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <div id="root"></div>\n    <script type="module" src="/${mainRel}"></script>\n  </body>\n</html>\n`,
+    );
+
+    if (
+      !fs.existsSync(path.join(frontendDir, 'vite.config.ts')) &&
+      !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&
+      !fs.existsSync(path.join(frontendDir, 'vite.config.mjs'))
+    ) {
+      writeIfMissing(viteCfgRel, buildViteConfigSource(frontendStack));
+    }
+
+    if (isTs) {
+      writeIfMissing(
+        'tsconfig.json',
+        JSON.stringify(
+          {
+            compilerOptions: {
+              target: 'ES2022',
+              useDefineForClassFields: true,
+              lib: ['ES2022', 'DOM', 'DOM.Iterable'],
+              module: 'ESNext',
+              skipLibCheck: true,
+              moduleResolution: 'bundler',
+              allowImportingTsExtensions: true,
+              isolatedModules: true,
+              moduleDetection: 'force',
+              noEmit: true,
+              jsx: 'react-jsx',
+              strict: false,
+              baseUrl: '.',
+              paths: { '@/*': ['./src/*'] },
+            },
+            include: ['src'],
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    }
+  } else if (frontendStack === 'vue-ts') {
+    writeIfMissing('src/index.css', DEFAULT_TAILWIND_INDEX_CSS);
+    const hasVueApp = fs.existsSync(path.join(frontendDir, 'src/App.vue'));
+    const hasTsApp = fs.existsSync(path.join(frontendDir, 'src/App.ts'));
+    const appRel =
+      entryInFrontend && fs.existsSync(path.join(frontendDir, entryInFrontend))
+        ? entryInFrontend
+        : hasVueApp
+          ? 'src/App.vue'
+          : hasTsApp
+            ? 'src/App.ts'
+            : 'src/App.vue';
+    if (!hasVueApp && !hasTsApp) {
+      writeIfMissing(
+        'src/App.vue',
+        `<script setup lang="ts">\nconst title = ${JSON.stringify(safeTitle)};\n</script>\n\n<template>\n  <main class="min-h-screen flex items-center justify-center bg-background text-foreground p-6">\n    <h1 class="text-2xl font-semibold">{{ title }}</h1>\n  </main>\n</template>\n`,
+      );
+    }
+    if (!fs.existsSync(path.join(frontendDir, 'src/main.ts'))) {
+      const imp = appRel.endsWith('.vue')
+        ? `./${appRel.replace(/^src\//, '')}`
+        : resolveImportRelativeFromMain(appRel);
+      writeIfMissing(
+        'src/main.ts',
+        `import { createApp } from 'vue';\nimport './index.css';\nimport App from '${imp}';\n\ncreateApp(App).mount('#app');\n`,
+      );
+    }
+    writeIfMissing(
+      'index.html',
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <div id="app"></div>\n    <script type="module" src="/src/main.ts"></script>\n  </body>\n</html>\n`,
+    );
+    if (
+      !fs.existsSync(path.join(frontendDir, 'vite.config.ts')) &&
+      !fs.existsSync(path.join(frontendDir, 'vite.config.js'))
+    ) {
+      writeIfMissing('vite.config.ts', buildViteConfigSource('vue-ts'));
+    }
+    writeIfMissing(
+      'src/vite-env.d.ts',
+      `/// <reference types="vite/client" />\ndeclare module '*.vue' {\n  import type { DefineComponent } from 'vue';\n  const component: DefineComponent<Record<string, unknown>, Record<string, unknown>, unknown>;\n  export default component;\n}\n`,
+    );
+    writeIfMissing(
+      'tsconfig.json',
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: 'ES2022',
+            lib: ['ES2022', 'DOM', 'DOM.Iterable'],
+            module: 'ESNext',
+            skipLibCheck: true,
+            moduleResolution: 'bundler',
+            allowImportingTsExtensions: true,
+            noEmit: true,
+            strict: false,
+            baseUrl: '.',
+            paths: { '@/*': ['./src/*'] },
+          },
+          include: ['src'],
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+  } else {
+    writeIfMissing(
+      'index.html',
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
+    );
+    if (
+      !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&
+      !fs.existsSync(path.join(frontendDir, 'vite.config.ts'))
+    ) {
+      writeIfMissing('vite.config.js', buildViteConfigSource('html'));
+    }
+  }
+
+  // 自动创建或增量补齐 package.json（保留 Agent 手动添加的依赖，仅补足源码 import 但尚未写入 package.json 的包）
+  const pkgPath = path.join(frontendDir, 'package.json');
+  const basePkg = getBaseTemplatePackageJson(frontendStack, safeTitle) as {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+    [key: string]: unknown;
+  };
+
+  let pkgObj = basePkg;
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        pkgObj = {
+          ...basePkg,
+          ...parsed,
+          dependencies: {
+            ...basePkg.dependencies,
+            ...((parsed.dependencies as Record<string, string>) ?? {}),
+          },
+          devDependencies: {
+            ...basePkg.devDependencies,
+            ...((parsed.devDependencies as Record<string, string>) ?? {}),
+          },
+        };
+      }
+    } catch {
+      pkgObj = basePkg;
+    }
+  }
+
+  const refreshedSources = collectSourceTextMap(frontendDir);
+  const bareSpecs = extractBareImportSpecifiers(refreshedSources);
+  for (const spec of bareSpecs) {
+    const checked = parseNpmPackageSpecifier(spec);
+    if (!checked.ok) continue;
+    const pkgName = checked.parsed.packageName;
+    if (pkgObj.dependencies[pkgName] || pkgObj.devDependencies[pkgName]) continue;
+    pkgObj.dependencies[pkgName] = BASE_PACKAGE_VERSIONS[pkgName] ?? 'latest';
+    if (pkgName === 'three' && frontendStack === 'react-ts' && !pkgObj.devDependencies['@types/three']) {
+      pkgObj.devDependencies['@types/three'] = BASE_PACKAGE_VERSIONS['@types/three'];
+    }
+  }
+
+  const nextPkgStr = `${JSON.stringify(pkgObj, null, 2)}\n`;
+  if (!fs.existsSync(pkgPath) || fs.readFileSync(pkgPath, 'utf8') !== nextPkgStr) {
+    fs.writeFileSync(pkgPath, nextPkgStr, 'utf8');
+  }
+
+  return { frontendDir, backendDir, frontendPrefix };
+}

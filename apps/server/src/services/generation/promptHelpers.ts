@@ -119,6 +119,7 @@ export const READ_ONLY_TOOLS = new Set([
   'load_skill',
   'read_skill_resource',
   'read_attachment',
+  'web_search',
   'fetch_url',
 ]);
 

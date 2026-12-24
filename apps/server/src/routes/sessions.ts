@@ -68,6 +68,7 @@ import { siteConfigService } from '../services/siteConfigService.js';
 import { MAX_EXPLICIT_SKILLS } from '../services/skillService.js';
 import { verifyBuild } from '../services/verifyBuild.js';
 import { createZipArchive } from '../services/zipExport.js';
+import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
 import { augmentExportFilesWithScaffold } from '../services/zipScaffold.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -971,10 +972,24 @@ export function createSessionRoutes(): Hono {
       entryFile: version.entryFile,
       title: version.title || session.title,
     });
+    const existingZipPaths = new Set<string>();
     for (const item of scaffoldedEntries) {
       zipEntries.push(item);
+      existingZipPaths.add(item.path.toLowerCase());
     }
-    zipEntries.push(...binaryAssetEntries);
+    for (const bin of binaryAssetEntries) {
+      if (!existingZipPaths.has(bin.path.toLowerCase())) {
+        zipEntries.push(bin);
+        existingZipPaths.add(bin.path.toLowerCase());
+      }
+    }
+    // 自动附带真实工作区 public/ 目录下通过 run_command 或媒体工具落盘的静态/二进制素材
+    for (const pubFile of workspaceSandboxManager.collectWorkspacePublicFiles(session.id)) {
+      if (!existingZipPaths.has(pubFile.path.toLowerCase())) {
+        zipEntries.push(pubFile);
+        existingZipPaths.add(pubFile.path.toLowerCase());
+      }
+    }
 
     const zipBytes = createZipArchive(zipEntries);
     const safeFileName = `snapbuild-v${version.versionNumber}.zip`;

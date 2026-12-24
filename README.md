@@ -3,10 +3,10 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.25.0**
+- 🏷️ 当前版本：**v0.26.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
-SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
+SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每个会话拥有独立的真实磁盘工作区（标准 Vite + React/Vue/HTML + 可选 Node/FastAPI/Go 后端工程）与可插拔运行引擎（Docker 容器优先、本机受控进程降级、预留云沙箱扩展），Agent 通过 5 大通用原语（真实文件系统、受控 `run_command` 终端、`web_search` / `fetch_url`、直连实时预览 URL 的无头 Chrome `inspect_preview`、以及落盘 `public/assets/` 的通用媒体工具）完成端到端开发、真实 `tsc --noEmit` + `vite build` 校验与三视口实机自检；同时支持 Figma 级设计直调、Theme Studio 全局换肤、交互式 Terminal & 服务日志、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
 
 ![SnapBuild 首页](./docs/screenshots/home-landing.png)
 
@@ -37,12 +37,16 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 
 ![工作台：对话 + 实时预览](./docs/screenshots/workbench-chat-preview.png)
 
-### 2. 实时预览沙箱、设计直调与双层运行态
+### 2. 真实工作区沙箱、实时预览与交互终端
 
-- **L1 浏览器隔离沙箱、同源动态 NPM-to-ESM 按需装包与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中，内置内存级 `localStorage` / `sessionStorage` 安全垫片与浏览器风格导航栏（上一步 / 下一步 / 刷新 / 可编辑路径地址栏与历史步数指示）。除了零延迟内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效组件**（`@/components/motion/*`）以及 `three`、`echarts`、`d3`、`leaflet` 毫秒级预打包专业引擎外，全新支持**自托管同源动态 NPM-to-ESM 按需装包打包与磁盘持久化缓存（`/api/public/pkg/*`）**，可直接 `import` 任意浏览器兼容 npm 包、子路径、样式与 JSON 数据（如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react`、`@xyflow/react/dist/style.css`、`d3-geo`、`topojson-client`、`world-atlas/countries-110m.json`、`matter-js`、`tone`、`mermaid`、`katex`、`cobe`、`gsap` 等），自动共享唯一 React 19 / Three.js 单例、默认使用国内镜像并回退 npmjs、`--ignore-scripts` 隔离安装且严守同源 CSP 与 Node 服务端包安全拦截，并在 ZIP / GitHub 导出时自动写入准确 `package.json` 依赖版本。
-- **离线精选字体与 NASA 公共领域行星贴图底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC）；同时随包内置 6 张高分 NASA 公共领域离线贴图（`/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`、`earth-topology.png`、`moon.jpg`），预览与 Render Critic 同源免 CORS 秒级加载，ZIP / GitHub 导出时自动物化至 `public/textures/`；通用场景还可通过 `fetch_media_asset` 工具安全拉取任意公开 HTTPS 图片/PBR 贴图落盘为同源 `/__snap_asset__/...`。
-- **Figma 级设计直调、Theme Studio 与一键精修**：预览顶栏支持切换「精修」「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。点击「精修」可对当前版本发起一次商用成品级视觉与交互精修（自动补齐真实摄影图、修复排版对比度、丰富预置数据与克制动效）；设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
-- **L2 全栈后端实时运行态**：针对 Node TS（Hono）/ Python（FastAPI）/ Go（Gin）全栈项目，支持一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），通过 128 位临时能力令牌安全反代接入预览沙箱，并提供实时终端日志与 HTTP API 请求追踪抽屉。
+- **统一真实工作区与可插拔 `SandboxProvider` 底座**：每个会话持久化独立磁盘目录（`data/workspaces/<sessionId>/`），自动生成标准 `package.json`、`vite.config.ts`、`tsconfig.json`、`public/` 与可选 `backend/`，通过预热基础依赖缓存实现秒级初始化；支持 `DockerSandboxProvider`（Linux 生产容器隔离）与 `LocalProcessSandboxProvider`（本机开发零门槛降级）并预留云沙箱接口。预览直连真实 Vite Dev Server（独立回环端口/子域原生根路径 + 流式 HTTP 与 WebSocket HMR 反代），完整支持原生 `.vue` SFC（`@vitejs/plugin-vue`）、Tailwind CSS v4（`@tailwindcss/vite`）、任意 `npm install` 依赖包、真实 `public/` 静态与二进制资源以及 Vite `server.proxy['/api']` 全栈联调（完整透传 Cookie、Authorization、SSE 与 WebSocket）；保留离线快照模式一键切换以兼容视觉点选、设计直调与历史版本。
+- **5 大通用 Agent 原语与真实工具链校验**：
+  - 真实文件系统（200 文件 / 1MB 单文件，放开 `.vue`/`.glsl`/`.sql`/`.prisma`/`.svg`/`.csv`/`.scss` 等全部开发文件类型）；
+  - 受控工作区终端 `run_command`（命令安全守卫 + 宿主机密钥环境变量剥离，支持 `npm install`、`tsc`、单测与拉取公开开源素材至 `public/`，且工作台底部新增 **浏览器 Console / 服务日志 / 交互式 Terminal** 三栏抽屉）；
+  - 实时公网检索 `web_search` 与网页抓取 `fetch_url`；
+  - 真实工具链 `verify_build`（执行真实 `tsc --noEmit` + `vite build` + Node/Python/Go 后端检查）；
+  - 直连真实预览 URL 的无头 Chrome `inspect_preview`（返回紧凑 `@e1/@e2` 可交互元素树、真实 CDP Console 与网络 404/500 报错，支持 `goto`/`click`/`fill`/`select`/`press`/`set_slider`/`drag` 全套交互验收与领域无关视觉评审）。
+- **Figma 级设计直调、Theme Studio 与一键精修**：预览顶栏支持切换「精修」「AI 点选（`Alt+I`）」「设计直调」与「主题」面板，支持 60fps 实时调节样式、双击内联改文案并通过 AST 写回源码草稿。
 - **视觉健康巡检与首渲自愈**：沙箱内置 `visual_health` 巡检与底部 Console 抽屉，自动捕获白屏、破图、横向溢出与运行时异常并支持受控自愈。
 - **一键发布、GitHub 推送与 Docker 部署包**：支持导出完整 ZIP（自动递归物化工程引用到的内置 UI/动效组件源码，并补齐 Vite 脚手架、`.dockerignore`、多阶段 `Dockerfile` 与全栈 `docker-compose.yml`）；支持在「发布」弹窗中通过 GitHub Git Data API 一键建仓原子推送代码（Token 仅单次内存使用，绝不落库）。
 
