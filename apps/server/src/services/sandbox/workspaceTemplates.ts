@@ -60,6 +60,45 @@ const BASE_PACKAGE_VERSIONS: Record<string, string> = {
   '@radix-ui/react-tooltip': '^1.5.1',
 };
 
+// 通用主题自适应细滚动条底座（位于 @layer base，透明轨道 + currentColor 半透明滑块，
+// 无论应用是否给 <html> 挂 .dark 类，深浅色及定制色系卡片都能自动贴合主题，且允许用户自定义样式轻松覆盖）
+const ADAPTIVE_SCROLLBAR_BASE_RULES = `  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: color-mix(in srgb, currentColor 24%, transparent);
+    border-radius: 9999px;
+    border: 1px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in srgb, currentColor 42%, transparent);
+  }
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in srgb, currentColor 24%, transparent) transparent;
+    }
+  }`;
+
+export const DEFAULT_HTML_SCROLLBAR_STYLE_TAG = `    <style data-snapbuild-scrollbar-base="1">
+      @layer base {
+${ADAPTIVE_SCROLLBAR_BASE_RULES}
+      }
+    </style>`;
+
 const DEFAULT_FONT_LINK_TAGS = `    <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -67,12 +106,14 @@ const DEFAULT_FONT_LINK_TAGS = `    <link rel="preconnect" href="https://fonts.g
       rel="stylesheet"
       media="print"
       onload="this.media='all'"
-    />`;
+    />
+${DEFAULT_HTML_SCROLLBAR_STYLE_TAG}`;
 
 const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --background: #ffffff;
   --foreground: #09090b;
@@ -97,6 +138,7 @@ const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 }
 
 .dark {
+  color-scheme: dark;
   --background: #09090b;
   --foreground: #fafafa;
   --card: #111113;
@@ -175,6 +217,7 @@ const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
     background-color: var(--background);
     color: var(--foreground);
   }
+${ADAPTIVE_SCROLLBAR_BASE_RULES}
 }
 `;
 
@@ -725,7 +768,7 @@ export function ensureWorkspaceScaffold(params: {
   } else {
     writeIfMissing(
       'index.html',
-      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_HTML_SCROLLBAR_STYLE_TAG}\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
     );
     if (
       !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&

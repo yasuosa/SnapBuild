@@ -10,6 +10,7 @@ import type {
   AskUserQuestionItem,
   QuestionResolutionStatus,
   QuestionTimeoutAction,
+  StepMediaPreviewItem,
   StyleDirectionCardOption,
 } from './agent.js';
 import type { TokenUsage, Version, VersionFile } from './models.js';
@@ -79,6 +80,7 @@ export type GenerateSSEEvent =
         ok: boolean;
         summary: string;
         durationMs: number;
+        mediaPreviews?: StepMediaPreviewItem[];
       };
     }
   | {

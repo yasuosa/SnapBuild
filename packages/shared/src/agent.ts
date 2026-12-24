@@ -164,6 +164,17 @@ export interface PausedQuestionPayload {
   createdAt: number;
 }
 
+export interface StepMediaPreviewItem {
+  id: string;
+  name: string;
+  url: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  width?: number | null;
+  height?: number | null;
+  alt?: string;
+}
+
 export interface GenerationStep {
   id: string;
   runId: string;

@@ -350,7 +350,8 @@ export function createRunStreamProcessor(params: {
         break;
       }
       case 'tool_result': {
-        const { runId, stepIndex, callId, toolName, ok, summary, durationMs } = evt.data;
+        const { runId, stepIndex, callId, toolName, ok, summary, durationMs, mediaPreviews } =
+          evt.data;
         useStreamStore.setState((stream) => {
           const steps = [...stream.liveTraceSteps];
           let matchedIdx = -1;
@@ -373,6 +374,9 @@ export function createRunStreamProcessor(params: {
               target.kind === 'question' && Boolean(target.argsPreview?.questionStatus);
             steps[matchedIdx] = {
               ...target,
+              ...(mediaPreviews && mediaPreviews.length > 0
+                ? { argsPreview: { ...target.argsPreview, mediaPreviews } }
+                : {}),
               isError: preserveQuestionSummary ? target.isError : !ok,
               durationMs: Math.max(0, durationMs),
               resultSummary:
@@ -398,7 +402,8 @@ export function createRunStreamProcessor(params: {
               kind,
               toolName,
               toolSource: 'builtin',
-              argsPreview: {},
+              argsPreview:
+                mediaPreviews && mediaPreviews.length > 0 ? { mediaPreviews } : {},
               resultSummary: summary,
               isError: !ok,
               durationMs: Math.max(0, durationMs),

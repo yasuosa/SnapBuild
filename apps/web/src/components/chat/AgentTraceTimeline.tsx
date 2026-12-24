@@ -37,13 +37,16 @@ import type {
   AskUserQuestionItem,
   GenerationRunStatus,
   GenerationStep,
+  MessageAttachment,
   ModelExecutionPhase,
   QuestionResolutionStatus,
   SkillItem,
+  StepMediaPreviewItem,
 } from '@snapbuild/shared';
 import { cn } from '../../lib/cn';
 import { useStreamStore } from '../../stores/useStreamStore';
 import type { LiveContinuationInfo } from '../../stores/useWorkspaceStore';
+import { ImageLightboxModal } from './ImageLightboxModal';
 import { QuestionAnswerDetailList, type ArchivedQuestionAnswer } from './UserQuestionCard';
 
 interface AgentTraceTimelineProps {
@@ -367,12 +370,36 @@ function getQuestionStepBadge(
   }
 }
 
+function extractStepMediaPreviews(step: GenerationStep): StepMediaPreviewItem[] {
+  const raw = step.argsPreview?.mediaPreviews;
+  if (!Array.isArray(raw)) return [];
+  const out: StepMediaPreviewItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '';
+    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : '';
+    if (!id || !url) continue;
+    out.push({
+      id,
+      name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `${id}.png`,
+      url,
+      mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : 'image/png',
+      sizeBytes: typeof obj.sizeBytes === 'number' ? obj.sizeBytes : 0,
+      width: typeof obj.width === 'number' ? obj.width : null,
+      height: typeof obj.height === 'number' ? obj.height : null,
+      alt: typeof obj.alt === 'string' ? obj.alt : undefined,
+    });
+  }
+  return out;
+}
+
 function formatArgsPreview(args: Record<string, unknown>): string | null {
   if (!args) return null;
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
-    // 过滤服务端内部注入的 _model 元字段，避免污染工具入参展示
-    if (key === '_model') continue;
+    // 过滤服务端内部注入的 _model 与 mediaPreviews 元字段，避免污染工具入参 JSON 展示
+    if (key === '_model' || key === 'mediaPreviews') continue;
     cleaned[key] = value;
   }
   if (Object.keys(cleaned).length === 0) return null;
@@ -434,6 +461,38 @@ export function AgentTraceTimeline({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [archivedTasksOpen, setArchivedTasksOpen] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  const { allRunMediaPreviews, mediaIndexById, lightboxImages } = useMemo(() => {
+    const items: StepMediaPreviewItem[] = [];
+    const indexById = new Map<string, number>();
+    for (const s of steps) {
+      for (const m of extractStepMediaPreviews(s)) {
+        if (!indexById.has(m.id)) {
+          indexById.set(m.id, items.length);
+          items.push(m);
+        }
+      }
+    }
+    const attachments: MessageAttachment[] = items.map((m) => ({
+      id: m.id,
+      kind: 'image',
+      name: m.name,
+      relativePath: m.name,
+      mimeType: m.mimeType || 'image/png',
+      sizeBytes: m.sizeBytes ?? 0,
+      width: m.width ?? null,
+      height: m.height ?? null,
+      contentUrl: m.url,
+      assetUrl: m.url,
+      createdAt: 0,
+    }));
+    return {
+      allRunMediaPreviews: items,
+      mediaIndexById: indexById,
+      lightboxImages: attachments,
+    };
+  }, [steps]);
 
   // 仅在当前消息流式生成时订阅阶段接力状态，历史消息返回 null 避免无关重渲染
   const liveCurrentPhase = useStreamStore((s) => (isStreaming ? s.liveCurrentPhase : null));
@@ -968,7 +1027,10 @@ export function AgentTraceTimeline({
           questionMeta.freeformReply ||
           step.resultSummary),
     );
-    const hasDetails = isQuestion ? hasQuestionDetails : Boolean(argsJson || step.resultSummary);
+    const stepMediaPreviews = extractStepMediaPreviews(step);
+    const hasDetails = isQuestion
+      ? hasQuestionDetails
+      : Boolean(argsJson || step.resultSummary || stepMediaPreviews.length > 0);
     const durationLabel = !running ? formatDuration(step.durationMs) : '';
 
     // 工具参数实时流式传输状态（如模型正在逐行输出 write_file 代码内容）
@@ -1411,6 +1473,41 @@ export function AgentTraceTimeline({
           </div>
         </div>
 
+        {/* 生图/图库/素材工具返回的图片缩略图直展，无需展开详情即可看到成图并点击放大 */}
+        {stepMediaPreviews.length > 0 && (
+          <div className="ml-6 mt-1.5 mb-1 flex flex-wrap items-center gap-2">
+            {stepMediaPreviews.map((media) => {
+              const globalIdx = mediaIndexById.get(media.id) ?? 0;
+              const dimsText =
+                media.width && media.height ? `${media.width}×${media.height}` : null;
+              return (
+                <button
+                  key={media.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLightboxIndex(globalIdx);
+                  }}
+                  title={`点击查看大图：${media.name}${dimsText ? ` (${dimsText})` : ''}`}
+                  className="group/thumb relative h-16 w-24 shrink-0 overflow-hidden rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-xs hover:border-[var(--accent-focus)]/60 transition-all cursor-pointer"
+                >
+                  <img
+                    src={media.url}
+                    alt={media.alt || media.name}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-105"
+                  />
+                  {dimsText && (
+                    <span className="pointer-events-none absolute right-1 bottom-1 rounded bg-black/65 px-1 py-0.5 font-mono tabular-nums text-[9px] leading-none text-white/95 backdrop-blur-[2px]">
+                      {dimsText}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* 单步入参 / 出参详情面板（提问步骤展示结构化问答明细） */}
         {expanded && hasDetails && (
           isQuestion && questionMeta ? (
@@ -1560,6 +1657,48 @@ export function AgentTraceTimeline({
             <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           </div>
         </button>
+
+        {allRunMediaPreviews.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/55 px-3 py-2">
+            {allRunMediaPreviews.slice(0, 4).map((media) => {
+              const globalIdx = mediaIndexById.get(media.id) ?? 0;
+              const dimsText =
+                media.width && media.height ? `${media.width}×${media.height}` : null;
+              return (
+                <button
+                  key={media.id}
+                  type="button"
+                  onClick={() => setLightboxIndex(globalIdx)}
+                  title={`点击查看大图：${media.name}${dimsText ? ` (${dimsText})` : ''}`}
+                  className="group/thumb relative h-12 w-18 shrink-0 overflow-hidden rounded border border-[var(--border-default)] bg-[var(--bg-canvas)] hover:border-[var(--accent-focus)]/60 transition-all cursor-pointer"
+                >
+                  <img
+                    src={media.url}
+                    alt={media.alt || media.name}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-105"
+                  />
+                </button>
+              );
+            })}
+            {allRunMediaPreviews.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setLightboxIndex(4)}
+                className="flex h-12 min-w-10 items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 font-mono tabular-nums text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                +{allRunMediaPreviews.length - 4}
+              </button>
+            )}
+          </div>
+        )}
+
+        <ImageLightboxModal
+          images={lightboxImages}
+          activeIndex={lightboxIndex}
+          onChangeIndex={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+        />
       </div>
     );
   }
@@ -1923,6 +2062,13 @@ export function AgentTraceTimeline({
           )}
         </div>
       </div>
+
+      <ImageLightboxModal
+        images={lightboxImages}
+        activeIndex={lightboxIndex}
+        onChangeIndex={setLightboxIndex}
+        onClose={() => setLightboxIndex(null)}
+      />
     </div>
   );
 }
