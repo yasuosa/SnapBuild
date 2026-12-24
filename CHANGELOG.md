@@ -2,6 +2,14 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.2
+
+- **Agent 轨迹支持图片素材缩略图直展与大图灯箱预览**：
+  - 扩展 `StepMediaPreviewItem` 与 `tool_result` SSE 事件并在步骤元数据中零迁移持久化 `/api/public/assets/...` 预览地址，覆盖 `generate_image`、`search_stock_image` 与 `fetch_media_asset` 三类媒体工具。
+  - `AgentTraceTimeline.tsx` 在对应工具步骤下方直接渲染带尺寸角标的图片缩略图卡片，并在轨迹折叠后的摘要胶囊下方保留缩略图预览条，点击任意图片可呼出 `ImageLightboxModal` 放大查看原图与键盘翻页。
+- **修复预览画布内 Windows Chrome 白色默认粗滚动条不随主题适配的缺陷**：
+  - 在工作区模板 `workspaceTemplates.ts`（`DEFAULT_TAILWIND_INDEX_CSS` 与 `index.html` `@layer base`）、离线沙箱 `sandboxFonts.ts`、Render Critic `renderCriticCompiler.ts` 以及 `/preview/:sessionId/:token/*` 反向代理兜底层统一注入主题自适应细滚动条规则（`:root` / `.dark` 声明 `color-scheme`，透明轨道 + 基于 `color-mix(in srgb, currentColor 24%, transparent)` 的 6px 圆角滑块并隐藏 Win32 上下箭头），无论应用是亮色、暗色或定制色系（即使未在 `<html>` 挂载 `.dark` 类或重写了 `src/index.css`）均可自动贴合页面主题，且位于 `@layer base` 不干扰自定义滚动条覆写。
+
 ## v0.27.1
 
 - **修复真实工作区 `list_files` / `read_file` 与 `run_command` 磁盘文件视图不同步**：

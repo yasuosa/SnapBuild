@@ -16,6 +16,7 @@ import {
   type PausedQuestionPayload,
   type RunModelRoutingSummary,
   type Session,
+  type StepMediaPreviewItem,
   type TokenUsage,
   type Version,
   type VersionFile,
@@ -194,6 +195,31 @@ import {
 } from './generation/promptHelpers.js';
 
 export { mergeAgentTurnTools };
+
+function toStepMediaPreviews(
+  assets?: LLMSessionImageAsset[] | null,
+): StepMediaPreviewItem[] {
+  if (!assets || assets.length === 0) return [];
+  const previews: StepMediaPreviewItem[] = [];
+  for (const asset of assets.slice(0, 6)) {
+    const raw = (asset.assetUrl || '').trim();
+    const publicUrl = raw.startsWith('/__snap_asset__/')
+      ? `/api/public/assets/${raw.slice('/__snap_asset__/'.length)}`
+      : raw.startsWith('/api/')
+        ? raw
+        : `/api/attachments/${encodeURIComponent(asset.id)}/content`;
+    previews.push({
+      id: asset.id,
+      name: asset.name,
+      url: publicUrl,
+      mimeType: asset.mimeType,
+      sizeBytes: asset.sizeBytes,
+      width: asset.width ?? null,
+      height: asset.height ?? null,
+    });
+  }
+  return previews;
+}
 
 export interface PreparedGenerationContext {
   runId: string;
@@ -3659,6 +3685,10 @@ export async function executeGenerationStream(
                 );
               }
 
+              const mediaPreviews = toStepMediaPreviews(toolRes.generatedImageAssets);
+              const persistedArgsPreview =
+                mediaPreviews.length > 0 ? { ...argsPreview, mediaPreviews } : argsPreview;
+
               await emit({
                 event: 'tool_result',
                 data: {
@@ -3669,6 +3699,7 @@ export async function executeGenerationStream(
                   ok: toolRes.ok,
                   summary: toolRes.summary,
                   durationMs: toolRes.durationMs,
+                  ...(mediaPreviews.length > 0 ? { mediaPreviews } : {}),
                 },
               });
 
@@ -3679,7 +3710,7 @@ export async function executeGenerationStream(
                 kind: 'tool_call',
                 toolName: call.name,
                 toolSource,
-                argsPreview,
+                argsPreview: persistedArgsPreview,
                 resultSummary: toolRes.summary,
                 isError: !toolRes.ok,
                 durationMs: toolRes.durationMs,
@@ -4130,6 +4161,12 @@ export async function executeGenerationStream(
               });
             }
 
+            const serialMediaPreviews = toStepMediaPreviews(toolRes.generatedImageAssets);
+            const persistedSerialArgsPreview =
+              serialMediaPreviews.length > 0
+                ? { ...argsPreview, mediaPreviews: serialMediaPreviews }
+                : argsPreview;
+
             await emit({
               event: 'tool_result',
               data: {
@@ -4140,6 +4177,7 @@ export async function executeGenerationStream(
                 ok: toolRes.ok,
                 summary: toolRes.summary,
                 durationMs: toolRes.durationMs,
+                ...(serialMediaPreviews.length > 0 ? { mediaPreviews: serialMediaPreviews } : {}),
               },
             });
 
@@ -4150,7 +4188,7 @@ export async function executeGenerationStream(
               kind: call.name === 'verify_build' ? 'verify' : 'tool_call',
               toolName: call.name,
               toolSource,
-              argsPreview,
+              argsPreview: persistedSerialArgsPreview,
               resultSummary: toolRes.summary,
               isError: !toolRes.ok,
               durationMs: toolRes.durationMs,

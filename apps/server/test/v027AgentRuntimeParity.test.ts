@@ -241,6 +241,14 @@ export default function App() {
         }}
         style={{ width: 320, height: 180, borderRadius: 12 }}
       />
+      <div
+        id="scroll-box"
+        className="h-24 w-48 overflow-y-scroll rounded border border-slate-700 bg-slate-900 p-2 text-xs text-slate-200"
+      >
+        {Array.from({ length: 20 }, (_, i) => (
+          <div key={i}>Row {i + 1}</div>
+        ))}
+      </div>
     </main>
   );
 }
@@ -263,6 +271,10 @@ export default function App() {
       assert.equal(tsconfig.compilerOptions.strict, true);
       const indexHtml = fs.readFileSync(path.join(workDir, 'index.html'), 'utf8');
       assert.ok(indexHtml.includes('Noto+Sans+SC'));
+      assert.ok(indexHtml.includes('data-snapbuild-scrollbar-base'));
+      const indexCss = fs.readFileSync(path.join(workDir, 'src/index.css'), 'utf8');
+      assert.ok(indexCss.includes('color-scheme: dark'));
+      assert.ok(indexCss.includes('::-webkit-scrollbar-thumb'));
 
       // 2. 验证 VirtualWorkspace Disk-First Write-Through 直写落盘与删除
       const ws = new VirtualWorkspace(initialFiles, {
@@ -347,7 +359,7 @@ export default function App() {
             {
               type: 'eval',
               expression:
-                '({ cnt: Number(document.getElementById("cnt")?.textContent), dragMoves: Number(document.getElementById("drag-cnt")?.textContent) })',
+                '(() => { const sb = document.getElementById("scroll-box"); const sbW = sb ? sb.offsetWidth - sb.clientWidth : -1; return { cnt: Number(document.getElementById("cnt")?.textContent), dragMoves: Number(document.getElementById("drag-cnt")?.textContent), scrollbarWidthPx: sbW }; })()',
             },
             { type: 'screenshot', label: 'after-click-and-drag' },
           ],
@@ -356,9 +368,17 @@ export default function App() {
         assert.equal(stepRes.passed, true, `step 调试应通过: ${JSON.stringify(stepRes.p0Issues)}`);
         assert.equal(stepRes.evalResults.length, 1);
         assert.equal(stepRes.evalResults[0].ok, true);
-        const evalObj = stepRes.evalResults[0].value as { cnt: number; dragMoves: number };
+        const evalObj = stepRes.evalResults[0].value as {
+          cnt: number;
+          dragMoves: number;
+          scrollbarWidthPx: number;
+        };
         assert.equal(evalObj.cnt, 2, '两次点击后计数应保持为 2');
         assert.ok(evalObj.dragMoves >= 1, '真实 CDP 鼠标拖拽应触发 canvas mousemove');
+        assert.ok(
+          evalObj.scrollbarWidthPx >= 0 && evalObj.scrollbarWidthPx <= 8,
+          `应渲染主题自适应细滚动条 (<=8px)，实际宽度为 ${evalObj.scrollbarWidthPx}px`,
+        );
         assert.ok(
           stepRes.screenshots.some((s) => s.label === 'after-click-and-drag' && s.base64.length > 200),
         );

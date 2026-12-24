@@ -40,6 +40,7 @@ import type {
 } from './types.js';
 import {
   buildPreviewBasePathShimScript,
+  DEFAULT_HTML_SCROLLBAR_STYLE_TAG,
   ensureWorkspaceScaffold,
   getBaseTemplatePackageJson,
 } from './workspaceTemplates.js';
@@ -2079,19 +2080,25 @@ export class WorkspaceSandboxManager {
     outHeaders.delete('content-length');
     outHeaders.delete('x-frame-options');
 
-    // 兜底：若目标工作区使用历史 vite.config.ts 未自动注入 base-path shim，则在反代返回 HTML 时补注一次
+    // 兜底：若目标工作区使用历史 vite.config.ts 或未包含主题自适应滚动条底座，则在反代返回 HTML 时补注一次
     const contentType = (outHeaders.get('content-type') ?? '').toLowerCase();
-    if (inst.basePath !== '/' && contentType.includes('text/html') && params.method === 'GET') {
-      const html = await upstream.text();
-      if (!html.includes('data-snapbuild-base-shim')) {
+    if (contentType.includes('text/html') && params.method === 'GET') {
+      let html = await upstream.text();
+      const injectTags: string[] = [];
+      if (inst.basePath !== '/' && !html.includes('data-snapbuild-base-shim')) {
         const shim = buildPreviewBasePathShimScript(inst.basePath);
         if (shim) {
-          const tag = `<script data-snapbuild-base-shim="1">${shim}</script>`;
-          const patched = /<head[^>]*>/i.test(html)
-            ? html.replace(/<head[^>]*>/i, (m) => `${m}\n${tag}`)
-            : `${tag}\n${html}`;
-          return new Response(patched, { status: upstream.status, headers: outHeaders });
+          injectTags.push(`<script data-snapbuild-base-shim="1">${shim}</script>`);
         }
+      }
+      if (!html.includes('data-snapbuild-scrollbar-base')) {
+        injectTags.push(DEFAULT_HTML_SCROLLBAR_STYLE_TAG.trim());
+      }
+      if (injectTags.length > 0) {
+        const block = injectTags.join('\n');
+        html = /<head[^>]*>/i.test(html)
+          ? html.replace(/<head[^>]*>/i, (m) => `${m}\n${block}`)
+          : `${block}\n${html}`;
       }
       return new Response(html, { status: upstream.status, headers: outHeaders });
     }
