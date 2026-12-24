@@ -2,6 +2,19 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.28.1
+
+- **服务启动僵尸状态自动自愈（Startup Reconciliation）**：
+  - 在 `runsRepo.ts` 新增 `reconcileInterruptedRunsOnStartup(db)` 并接入 `index.ts` 启动流程（单 SQLite 事务）：将因服务重启、OOM 或崩溃残留的 `generation_runs.status = 'running'` 自动流转为 `status = 'aborted'`、`stop_reason = 'server_restarted'` 并补齐 `finished_at` 与 `duration_ms`，同步将关联及残留的 `messages.status = 'streaming'` 置为 `aborted` 并打印清晰自愈日志，彻底杜绝刷新页面永久卡死。
+  - 在 `index.ts` 优雅关闭阶段补充 `runBrowserSessionManager.closeAll()`，确保正常重启不遗留无头 Chrome 进程。
+- **磁盘工作区快照恢复与运行中定期检查点**：
+  - 新增 `workspaceRecoveryService.ts` 与 `POST /api/sessions/:id/recover-workspace`（同步扩展 `GET /api/sessions/:id` 返回 `recoverableWorkspace` 摘要）：安全采集磁盘未入库文本源码与配置，严格排除 `node_modules/`、`.vite/`、`dist/`、`.snapbuild/`、lockfile、`.env*` 与二进制文件（完整保留磁盘 `public/assets/` 媒体资源），并精准识别空脚手架避免误报；在单个 SQLite 事务内按 `file_blobs`（SHA-256 去重）+ `version_files` 规范写入新版本、更新会话 `active_version_id` / `latest_version_number`，并自动回填最近中断 run 与消息的 `result_version_id` 和续跑断点。
+  - 在 `generationService.ts` Agent 主循环中新增周期性轻量检查点落库（每累计 2 次文件写入步骤或每次 `verify_build` 通过即刷新 `generation_runs.checkpoint_json`），进程突发中断后仍保留阶段文件清单与续跑上下文。
+  - 前端 `useWorkspaceStore.ts` 与 `ChatMessageItem.tsx` 精准区分 `server_restarted` 服务重启中断与手动中止，并在最近中断消息卡片中提供 **「从工作区恢复当前代码为版本」** 与 **「基于当前代码继续生成」** 一键操作。
+- **`inspect_preview` / Render Critic 全配置化无头浏览器资源防护与进程树回收**：
+  - 新增共享资源守卫 `browserResourceGuard.ts` 并统一接入 `liveBrowserInspector.ts` 与 `renderCriticService.ts`：支持 `SNAPBUILD_VISUAL_INSPECT_ENABLED`（默认 `true`）、`SNAPBUILD_INSPECT_MAX_CONCURRENCY`（默认 `1`，共享全局并发信号量并动态收紧常驻浏览器池上限）、`SNAPBUILD_INSPECT_MIN_FREE_MB`（默认 `0`，Linux 优先读 `/proc/meminfo` `MemAvailable` 并回退 `os.freemem()`）与 `SNAPBUILD_INSPECT_TIMEOUT_MS`（默认 `90000`）。
+  - 开关关闭或低内存触发降级时优雅返回 `skipped_disabled` / `skipped_low_memory`，`tools.ts` 与 `generationService.ts` 均不视为渲染错误且绝不触发 Render Critic 自修循环；统一启用 `--disable-dev-shm-usage` 与减内存启动项，并在 Linux/macOS 以独立进程组（`detached: true` + `process.kill(-pid, 'SIGKILL')`）彻底回收 Chrome 及其 SwiftShader 子进程树。
+
 ## v0.28.0
 
 - **第一批（P0）：双轨底座统一、公开分享真实 Vite 静态托管与专用依赖工具**：

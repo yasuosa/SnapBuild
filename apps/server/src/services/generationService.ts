@@ -132,6 +132,7 @@ import {
   inspectLivePreviewUrl,
   runBrowserSessionManager,
 } from './sandbox/liveBrowserInspector.js';
+import { formatBrowserSkipHumanReason } from './sandbox/browserResourceGuard.js';
 import { workspaceSandboxManager } from './sandbox/workspaceSandboxManager.js';
 import {
   buildStyleDirectionQuestionItem,
@@ -2174,6 +2175,7 @@ export async function executeGenerationStream(
     let consecutiveVerifyFailures = 0;
 
     const progress = new ProgressTracker(workspace.getFileMap());
+    let writeStepsSinceLastCheckpoint = 0;
     let stageEndStep = isPlanMode
       ? Math.min(maxAgentSteps, 6)
       : Math.min(maxAgentSteps, maxTotalAgentSteps);
@@ -3330,17 +3332,18 @@ export async function executeGenerationStream(
                 (criticRes.desktop?.brokenImages.length ?? 0) +
                 (criticRes.mobile?.brokenImages.length ?? 0);
 
-              if (criticRes.skipped && criticRes.skipReason === 'NO_BROWSER_AVAILABLE' && criticRoundIndex === 1) {
+              if (criticRes.skipped && criticRoundIndex === 1) {
+                const skipReason = criticRes.skipReason ?? 'skipped';
+                const humanSummary = formatBrowserSkipHumanReason(skipReason);
                 createGenerationStep(db, {
                   runId,
                   stepIndex,
-                  callId: 'render_critic_skipped_no_browser',
+                  callId: `render_critic_skipped_${skipReason.toLowerCase().replace(/[^a-z0-9_]/g, '_')}`,
                   kind: 'verify',
                   toolName: 'render_critic',
                   toolSource: 'builtin',
-                  argsPreview: { skipped: true, skipReason: criticRes.skipReason },
-                  resultSummary:
-                    '当前宿主机未检测到无头 Chrome/Chromium，已跳过真机截图视觉验收（可在服务器安装 chromium 或配置 SNAPBUILD_CHROME_PATH 开启）',
+                  argsPreview: { skipped: true, skipReason },
+                  resultSummary: `${humanSummary}（${skipReason}），不视为页面渲染错误`,
                   isError: false,
                   durationMs: criticRes.durationMs,
                 });
@@ -4741,6 +4744,42 @@ export async function executeGenerationStream(
             progress.hasUnfinishedTasks() ||
             progress.lastVerifyOk === false ||
             (workspace.hasChanges() && !hasRunVerifySinceLastEdit));
+
+        // 运行中定期持久化轻量检查点：每累计 2 次含文件写操作的步骤或通过一次 verify_build 即刷新 checkpoint_json，
+        // 避免进程因 OOM / 重启异常中断后丢失阶段变更摘要与续跑断点
+        const stepMutatedWorkspace = executedCalls.some(
+          (call) =>
+            call.name === 'write_file' ||
+            call.name === 'patch_file' ||
+            call.name === 'multi_patch_file' ||
+            call.name === 'replace_lines' ||
+            call.name === 'delete_file' ||
+            call.name === 'install_packages',
+        );
+        if (stepMutatedWorkspace) {
+          writeStepsSinceLastCheckpoint += 1;
+        }
+        if (
+          workspace.hasChanges() &&
+          (stepRanVerifyOk || writeStepsSinceLastCheckpoint >= 2)
+        ) {
+          try {
+            const { checkpointJson } = buildRunCheckpointPayload(
+              'aborted',
+              baseVersion?.id ?? null,
+            );
+            if (checkpointJson) {
+              updateGenerationRun(db, runId, {
+                stepCount: totalSteps,
+                toolCallCount: totalToolCalls,
+                checkpointJson,
+              });
+              writeStepsSinceLastCheckpoint = 0;
+            }
+          } catch {
+            // 周期检查点写入失败不中断主生成流程
+          }
+        }
 
         if (getEffectiveElapsedMs() >= maxAgentDurationMs) {
           forcedStopReason = 'max_duration';

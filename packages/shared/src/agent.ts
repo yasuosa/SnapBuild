@@ -9,6 +9,7 @@ export type AgentStopReason =
   | 'stuck_loop'
   | 'verify_failed'
   | 'quota_exhausted'
+  | 'server_restarted'
   | 'aborted'
   | 'error';
 export type GenerationStepKind = 'tool_call' | 'verify' | 'fallback' | 'approval' | 'question';

@@ -22,6 +22,7 @@ import type {
   ProviderSettingsItem,
   PublicSiteConfigResponse,
   QuestionAnswerItem,
+  RecoverableWorkspaceSummary,
   RewindSessionMode,
   Session,
   SessionModelRoutingOverride,
@@ -644,6 +645,8 @@ export interface WorkspaceState {
   activeRunId: string | null;
   lastRunDurationMs: number | null;
   lastRunIsByok: boolean;
+  recoverableWorkspace: RecoverableWorkspaceSummary | null;
+  recoveringWorkspace: boolean;
 
   // M2.1: 当前会话分享状态
   sessionShares: SharedArtifact[];
@@ -758,6 +761,7 @@ export interface WorkspaceState {
   setSkillPinScope: (scope: SkillPinScope) => void;
   ensureRunSteps: (messageId: string, runId: string) => Promise<void>;
   reattachActiveRun: (sessionId: string, snapshot: ActiveRunSnapshot) => Promise<void>;
+  recoverWorkspaceSnapshot: () => Promise<Version | null>;
 
   refreshCurrentSessionShares: (sessionId?: string) => Promise<void>;
   setSharePopoverOpen: (open: boolean) => void;
@@ -946,6 +950,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   activeRunId: null,
   lastRunDurationMs: null,
   lastRunIsByok: false,
+  recoverableWorkspace: null,
+  recoveringWorkspace: false,
 
   sessionShares: [],
   sessionSharesLoading: false,
@@ -1065,6 +1071,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeRunId: null,
       lastRunDurationMs: null,
       lastRunIsByok: false,
+      recoverableWorkspace: null,
+      recoveringWorkspace: false,
       pendingApproval: null,
       submittingApprovalId: null,
       pendingQuestion: null,
@@ -1994,6 +2002,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       runsByMessageId: {},
       runOutcomeByRunId: {},
       activeRunId: null,
+      recoverableWorkspace: null,
       pendingApproval: null,
       submittingApprovalId: null,
       pendingQuestion: null,
@@ -2049,6 +2058,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       consoleLogs: [],
       freshAiVersionAtById: {},
       activeRunId: null,
+      recoverableWorkspace: null,
       pendingApproval: null,
       submittingApprovalId: null,
       pendingQuestion: null,
@@ -2084,6 +2094,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         runOutcomeByRunId: runOutcomesMap,
         planByMessageId: plansMap,
         contextStatus: detail.contextStatus ?? null,
+        recoverableWorkspace: detail.recoverableWorkspace ?? null,
         selectedFilePath: pickInitialFilePath(
           detail.activeVersionFiles ?? [],
           activeVersion?.entryFile,
@@ -2119,6 +2130,76 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (seq === sessionLoadSeq) {
         set({ sessionLoading: false });
       }
+    }
+  },
+
+  recoverWorkspaceSnapshot: async () => {
+    const { currentSession, isGenerating, recoveringWorkspace } = get();
+    if (!currentSession || isGenerating || recoveringWorkspace) {
+      return null;
+    }
+    set({ recoveringWorkspace: true });
+    try {
+      const res = await api.recoverWorkspace(currentSession.id);
+      const nextCache = {
+        ...get().versionFilesCache,
+        [res.version.id]: res.files,
+      };
+      const nextVersions = sortVersionsAsc([
+        ...get().versions.filter((v) => v.id !== res.version.id),
+        res.version,
+      ]);
+      set((state) => ({
+        currentSession: res.session,
+        sessions: state.sessions.map((s) =>
+          s.id === res.session.id
+            ? {
+                ...s,
+                activeVersionId: res.session.activeVersionId,
+                latestVersionNumber: res.session.latestVersionNumber,
+                activeVersionNumber: res.version.versionNumber,
+                updatedAt: res.session.updatedAt,
+              }
+            : s,
+        ),
+        versions: nextVersions,
+        activeVersionId: res.version.id,
+        viewingVersionId: res.version.id,
+        versionFilesCache: nextCache,
+        recoverableWorkspace: res.recoverableWorkspace,
+        selectedFilePath: pickInitialFilePath(res.files, res.version.entryFile),
+        rightTab: 'preview',
+        previewStatus: 'compiling',
+        previewError: null,
+        sandboxRestartKey: state.sandboxRestartKey + 1,
+      }));
+
+      // 同步拉取最新 messages / runs（回填中断消息的 resultVersionId 与断点）
+      try {
+        const refreshed = await api.getSessionDetail(currentSession.id);
+        if (get().currentSession?.id === currentSession.id) {
+          set({
+            messages: refreshed.messages,
+            runsByMessageId: indexRunsByMessage(refreshed.runs, refreshed.messages),
+            runOutcomeByRunId: extractRunOutcomes(refreshed.runs),
+            recoverableWorkspace: refreshed.recoverableWorkspace ?? res.recoverableWorkspace,
+          });
+        }
+      } catch {
+        // 已拿到版本文件，静默忽略二次刷新异常
+      }
+
+      toast.success(
+        `已从工作区恢复代码为 v${res.version.versionNumber}`,
+        `共恢复 ${res.files.length} 个源码文件，可直接预览或继续修改`,
+      );
+      return res.version;
+    } catch (err) {
+      if (useAuthStore.getState().handleAuthError(err)) return null;
+      toast.error('从工作区恢复代码失败', err instanceof Error ? err.message : undefined);
+      return null;
+    } finally {
+      set({ recoveringWorkspace: false });
     }
   },
 
@@ -2929,6 +3010,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       isGenerating: true,
       abortController,
       activeRunId: null,
+      recoverableWorkspace: null,
       pendingApproval: null,
       submittingApprovalId: null,
       pendingQuestion: null,
@@ -3408,6 +3490,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       isGenerating: true,
       abortController,
       activeRunId: null,
+      recoverableWorkspace: null,
       pendingApproval: null,
       submittingApprovalId: null,
       pendingQuestion: null,

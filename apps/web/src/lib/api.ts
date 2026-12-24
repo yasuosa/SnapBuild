@@ -62,6 +62,7 @@ import type {
   PublicShareDetail,
   PublicShowcaseResponse,
   PublicSiteConfigResponse,
+  RecoverWorkspaceResponse,
   RegistrySyncResponse,
   ReportShareRequest,
   RestoreVersionResponse,
@@ -339,6 +340,15 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+      },
+    );
+  },
+
+  recoverWorkspace(sessionId: string): Promise<RecoverWorkspaceResponse> {
+    return requestJson<RecoverWorkspaceResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recover-workspace`,
+      {
+        method: 'POST',
       },
     );
   },

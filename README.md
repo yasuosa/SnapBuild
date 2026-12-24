@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.28.0**
+- 🏷️ 当前版本：**v0.28.1**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每个会话拥有独立的真实磁盘工作区（标准 Vite + React/Vue/HTML + 可选 Node/FastAPI/Go 后端工程）与可插拔运行引擎（Docker 容器优先、本机受控进程降级、预留云沙箱扩展），Agent 通过 5 大通用原语（真实文件系统、受控 `run_command` 终端、`web_search` / `fetch_url`、直连实时预览 URL 的无头 Chrome `inspect_preview`、以及落盘 `public/assets/` 的通用媒体工具）完成端到端开发、真实 `tsc --noEmit` + `vite build` 校验与三视口实机自检；同时支持 Figma 级设计直调、Theme Studio 全局换肤、交互式 Terminal & 服务日志、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -90,7 +90,8 @@ SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每�
 - **抗误杀进度追踪与充裕调试预算**：将递进式浏览器排查、命令行验证与公网查证纳入有效推进信号，仅拦截原地重复打转，默认放宽单次构建步数与 Token 预算；新建工程默认开启 TypeScript `strict: true` 与非阻塞中英文字体栈，交付完成后支持在对话流中直接展示可点击的后续追问建议芯片。
 - **实时轨迹**：对话中展示 Agent 的思考过程、工具调用步骤、校验结果、耗时与 Token 用量，并可展开查看。
 - **人工审批**：Skill 脚本与 MCP 工具的执行可按策略弹出内联审批卡片，由用户确认后执行。
-- **断线续传与后台续跑**：生成过程通过 SSE 推送；网络波动或刷新页面后会自动从断点续传进度。
+- **断线续传、后台续跑与异常中断工作区自愈**：生成过程通过 SSE 推送，网络波动或刷新页面后自动断点续传；服务端意外重启或 OOM 退出后，启动时自动将残留 `running`/`streaming` 状态清理为 `server_restarted` 并避免页面永久转圈；Agent 运行期间定期将阶段检查点写入 `checkpoint_json`，中断后若磁盘工作区留有未入库源码，可在对话消息卡片中一键「从工作区恢复当前代码为版本」（单事务 `file_blobs` 去重入库并回填中断记录）并「基于当前代码继续生成」。
+- **无头浏览器全配置化资源防护**：`inspect_preview` 与收尾视觉检查共用全局并发信号量与宿主机可用内存门禁，可通过 `SNAPBUILD_VISUAL_INSPECT_ENABLED`（总开关，默认 `true`）、`SNAPBUILD_INSPECT_MAX_CONCURRENCY`（默认 `1`）、`SNAPBUILD_INSPECT_MIN_FREE_MB`（默认 `0`，Linux 优先读 `/proc/meminfo` `MemAvailable`，小内存机器可设为 `384`/`512`）与 `SNAPBUILD_INSPECT_TIMEOUT_MS`（默认 `90000`）按服务器规格灵活调优，触发降级时返回 `skipped_disabled` / `skipped_low_memory` 且绝不触发自修死循环，同时以独立进程组彻底回收 Chrome 进程树。
 - **自动续跑与断点续做**：长任务达到单步上限但仍有未完成内容时，会在步数与耗时硬帽内自动接力续跑；遇到反复出现的同类错误会先换策略，再次出现则自动止损。任务中断时会保存结构化断点，可一键从断点继续。
 
 ### 7. Skill 技能包、MCP 与插件市场

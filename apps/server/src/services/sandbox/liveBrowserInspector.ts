@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -10,11 +10,18 @@ import {
   type CriticVisionAssessment,
   type RenderCriticVisionTarget,
 } from '../renderCriticService.js';
+import {
+  acquireBrowserInspectSlot,
+  buildHeadlessChromeArgs,
+  checkBrowserInspectPreconditions,
+  getBrowserInspectGuardConfig,
+  killManagedChromeProcessTree,
+  spawnManagedHeadlessChrome,
+} from './browserResourceGuard.js';
 
 const require = createRequire(import.meta.url);
 let cachedAxeSource: string | null | undefined;
 
-const MAX_CONCURRENT_RUN_BROWSERS = 4;
 const RUN_BROWSER_IDLE_TTL_MS = 8 * 60 * 1000;
 const MAX_SCREENSHOTS_PER_CALL = 4;
 
@@ -149,35 +156,7 @@ function isOptionalExternalFontUrl(url: string): boolean {
 }
 
 function killBrowserProcessTree(proc: ChildProcess | null | undefined): void {
-  if (!proc) return;
-  try {
-    if (!proc.killed) {
-      if (process.platform === 'win32' && proc.pid) {
-        execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          timeout: 4000,
-          windowsHide: true,
-        });
-      } else {
-        proc.kill('SIGKILL');
-      }
-    }
-  } catch {
-    try {
-      proc.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-  } finally {
-    try {
-      proc.stdout?.destroy();
-      proc.stderr?.destroy();
-      proc.stdin?.destroy();
-      proc.unref();
-    } catch {
-      // ignore
-    }
-  }
+  killManagedChromeProcessTree(proc);
 }
 
 class LiveCdpSession {
@@ -326,25 +305,9 @@ async function launchChromeForLiveUrl(chromePath: string): Promise<{
   userDataDir: string;
 }> {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'snapbuild-live-browser-'));
-  const proc = spawn(
+  const proc = spawnManagedHeadlessChrome(
     chromePath,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--use-gl=angle',
-      '--use-angle=swiftshader-webgl',
-      '--enable-webgl',
-      '--enable-unsafe-swiftshader',
-      '--ignore-gpu-blocklist',
-      '--hide-scrollbars',
-      '--mute-audio',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    buildHeadlessChromeArgs(userDataDir, { angleBackend: 'swiftshader-webgl' }),
   );
 
   const wsUrl = await new Promise<string>((resolve, reject) => {
@@ -559,7 +522,8 @@ class RunBrowserSessionManager {
       this.closeSessionSync(runId);
     }
 
-    if (this.sessions.size >= MAX_CONCURRENT_RUN_BROWSERS) {
+    const maxSessions = getBrowserInspectGuardConfig().maxConcurrency;
+    while (this.sessions.size >= maxSessions) {
       let oldestId: string | null = null;
       let oldestAt = Infinity;
       for (const [id, s] of this.sessions.entries()) {
@@ -568,7 +532,8 @@ class RunBrowserSessionManager {
           oldestId = id;
         }
       }
-      if (oldestId) this.closeSessionSync(oldestId);
+      if (!oldestId) break;
+      this.closeSessionSync(oldestId);
     }
 
     const session = await this.createSession(runId, chromePath);
@@ -599,6 +564,17 @@ class RunBrowserSessionManager {
 
   async closeSession(runId: string): Promise<void> {
     this.closeSessionSync(runId);
+  }
+
+  closeAll(): void {
+    for (const runId of Array.from(this.sessions.keys())) {
+      this.closeSessionSync(runId);
+    }
+  }
+
+  hasHealthySession(runId: string): boolean {
+    const existing = this.sessions.get(runId);
+    return Boolean(existing && this.isSessionHealthy(existing));
   }
 
   getActiveSessionCount(): number {
@@ -1355,35 +1331,93 @@ export async function inspectLivePreviewUrl(params: {
   userPrompt?: string;
   chromePath?: string;
   signal?: AbortSignal;
+  /** 仅用于测试注入宿主机可用内存读数（MB） */
+  getFreeMemoryMb?: () => number;
 }): Promise<LiveBrowserInspectResult> {
   const startedAt = Date.now();
   const mode: 'audit' | 'step' = params.mode === 'step' ? 'step' : 'audit';
-  const chromePath = findHeadlessChromePath(params.chromePath);
-  if (!chromePath) {
-    return {
-      passed: true,
-      skipped: true,
-      skipReason: 'NO_BROWSER_AVAILABLE',
-      mode,
-      reusedSession: false,
-      baseUrl: params.baseUrl,
-      desktop: null,
-      tablet: null,
-      mobile: null,
-      current: null,
-      actionLogs: [],
-      actionErrors: [],
-      evalResults: [],
-      screenshots: [],
-      p0Issues: [],
-      vision: null,
-      durationMs: Date.now() - startedAt,
-    };
+  const persistentRunId = params.runId?.trim() || null;
+
+  const makeSkippedResult = (skipReason: string): LiveBrowserInspectResult => ({
+    passed: true,
+    skipped: true,
+    skipReason,
+    mode,
+    reusedSession: false,
+    baseUrl: params.baseUrl,
+    desktop: null,
+    tablet: null,
+    mobile: null,
+    current: null,
+    actionLogs: [],
+    actionErrors: [],
+    evalResults: [],
+    screenshots: [],
+    p0Issues: [],
+    vision: null,
+    durationMs: Date.now() - startedAt,
+  });
+
+  // 1. 统一检查视觉检查总开关与低内存门禁（启动 Chrome 前先判定，避免触发 OOM / Swap 抖动）
+  const precheck = checkBrowserInspectPreconditions({
+    getFreeMb: params.getFreeMemoryMb,
+  });
+  if (!precheck.ok) {
+    console.warn(`[liveBrowserInspector] ${precheck.message}`);
+    return makeSkippedResult(precheck.skipReason);
   }
 
-  const persistentRunId = params.runId?.trim() || null;
+  const chromePath = findHeadlessChromePath(params.chromePath);
+  if (!chromePath) {
+    return makeSkippedResult('NO_BROWSER_AVAILABLE');
+  }
+
+  // 2. 申请全局共享并发信号量（遵守 SNAPBUILD_INSPECT_MAX_CONCURRENCY）
+  let releaseSlot: (() => void) | null = null;
+  try {
+    releaseSlot = await acquireBrowserInspectSlot(params.signal);
+  } catch (err) {
+    return makeSkippedResult(err instanceof Error ? err.message : 'ABORTED_WAITING_BROWSER_SLOT');
+  }
+
+  // 排队拿到槽位后若将启动新 Chrome，再次复核可用内存（防止等待期间内存下降）
+  const willReuseExisting = Boolean(
+    persistentRunId && runBrowserSessionManager.hasHealthySession(persistentRunId),
+  );
+  if (!willReuseExisting) {
+    const postWaitCheck = checkBrowserInspectPreconditions({
+      getFreeMb: params.getFreeMemoryMb,
+    });
+    if (!postWaitCheck.ok) {
+      releaseSlot();
+      console.warn(`[liveBrowserInspector] ${postWaitCheck.message}`);
+      return makeSkippedResult(postWaitCheck.skipReason);
+    }
+  }
+
   let sess: ManagedRunBrowserSession | null = null;
   let reusedSession = false;
+  let timedOut = false;
+  const totalTimeoutMs = precheck.config.inspectTimeoutMs;
+
+  const killActiveChromeOnInterrupt = () => {
+    if (persistentRunId) {
+      runBrowserSessionManager.closeSessionSync(persistentRunId);
+    } else if (sess) {
+      runBrowserSessionManager.closeDirectSession(sess);
+      sess = null;
+    }
+  };
+
+  const totalTimer = setTimeout(() => {
+    timedOut = true;
+    killActiveChromeOnInterrupt();
+  }, totalTimeoutMs);
+
+  const onAbort = () => {
+    killActiveChromeOnInterrupt();
+  };
+  params.signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
     if (persistentRunId) {
@@ -1607,14 +1641,19 @@ export async function inspectLivePreviewUrl(params: {
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
-    // 若持久化浏览器出现断连/崩溃，立刻清理重建，避免下一次调用踩到僵尸会话
+    // 若持久化浏览器出现断连/崩溃/超时，立刻清理进程树，避免僵尸会话或孤儿进程残留
     if (persistentRunId) {
       runBrowserSessionManager.closeSessionSync(persistentRunId);
     }
+    const errText = timedOut
+      ? `浏览器实机检查超过 ${Math.round(totalTimeoutMs / 1000)}s 总超时限制，已强制回收 Chrome 进程树`
+      : err instanceof Error
+        ? err.message.slice(0, 180)
+        : String(err);
     return {
       passed: false,
       skipped: false,
-      skipReason: err instanceof Error ? err.message.slice(0, 180) : 'LIVE_BROWSER_ERROR',
+      skipReason: timedOut ? 'INSPECT_TIMEOUT' : errText,
       mode,
       reusedSession,
       baseUrl: params.baseUrl,
@@ -1623,16 +1662,19 @@ export async function inspectLivePreviewUrl(params: {
       mobile: null,
       current: null,
       actionLogs: [],
-      actionErrors: [err instanceof Error ? err.message.slice(0, 180) : String(err)],
+      actionErrors: [errText],
       evalResults: [],
       screenshots: [],
-      p0Issues: [`浏览器实机检查异常：${err instanceof Error ? err.message.slice(0, 180) : String(err)}`],
+      p0Issues: [`浏览器实机检查异常：${errText}`],
       vision: null,
       durationMs: Date.now() - startedAt,
     };
   } finally {
+    clearTimeout(totalTimer);
+    params.signal?.removeEventListener('abort', onAbort);
     if (!persistentRunId && sess) {
       runBrowserSessionManager.closeDirectSession(sess);
     }
+    releaseSlot?.();
   }
 }

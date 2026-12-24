@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -11,12 +11,18 @@ import type { ResolvedProviderRuntime } from '../llm/registry.js';
 import { readSignedPublicImageAsset } from './attachmentService.js';
 import { readDynamicPackageBundle } from './dynamicPackageService.js';
 import { compileCriticSrcdoc, resolveSandboxStaticDir } from './renderCriticCompiler.js';
+import {
+  acquireBrowserInspectSlot,
+  buildHeadlessChromeArgs,
+  checkBrowserInspectPreconditions,
+  killManagedChromeProcessTree,
+  spawnManagedHeadlessChrome,
+} from './sandbox/browserResourceGuard.js';
 
 const require = createRequire(import.meta.url);
 
 export const RENDER_CRITIC_TIMEOUT_MS = 20_000;
 export const RENDER_CRITIC_VISION_PASS_THRESHOLD = 4.2;
-const MAX_CONCURRENT_CRITIC_RUNS = 2;
 
 const STATIC_MIME: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
@@ -143,6 +149,8 @@ export interface RunRenderCriticInput {
   actions?: CriticInteractionAction[];
   signal?: AbortSignal;
   chromePath?: string;
+  /** 仅用于测试注入宿主机可用内存读数（MB） */
+  getFreeMemoryMb?: () => number;
 }
 
 let cachedChromePath: string | null | undefined;
@@ -212,41 +220,9 @@ function loadAxeCoreSource(): string | null {
   }
 }
 
-// 全局并发信号量：限制最多同时运行 2 个无头 Chrome 评审实例，防止内存峰值抖动
-let activeCriticCount = 0;
-const criticWaitQueue: Array<() => void> = [];
-
+// 全局并发控制已统一交由 browserResourceGuard.ts（遵守 SNAPBUILD_INSPECT_MAX_CONCURRENCY）
 async function acquireCriticSlot(signal?: AbortSignal): Promise<() => void> {
-  if (signal?.aborted) {
-    throw new Error('Render Critic 已取消');
-  }
-  if (activeCriticCount < MAX_CONCURRENT_CRITIC_RUNS) {
-    activeCriticCount += 1;
-    return () => {
-      activeCriticCount = Math.max(0, activeCriticCount - 1);
-      const next = criticWaitQueue.shift();
-      if (next) next();
-    };
-  }
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      const idx = criticWaitQueue.indexOf(wake);
-      if (idx !== -1) criticWaitQueue.splice(idx, 1);
-      reject(new Error('Render Critic 等待槽位时已取消'));
-    };
-    const wake = () => {
-      signal?.removeEventListener('abort', onAbort);
-      activeCriticCount += 1;
-      resolve();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    criticWaitQueue.push(wake);
-  });
-  return () => {
-    activeCriticCount = Math.max(0, activeCriticCount - 1);
-    const next = criticWaitQueue.shift();
-    if (next) next();
-  };
+  return acquireBrowserInspectSlot(signal);
 }
 
 class SimpleCdpClient {
@@ -396,32 +372,9 @@ async function launchHeadlessChrome(chromePath: string): Promise<{
   userDataDir: string;
 }> {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'snapbuild-critic-chrome-'));
-  const proc = spawn(
+  const proc = spawnManagedHeadlessChrome(
     chromePath,
-    [
-      '--headless=new',
-      // 启用 ANGLE + SwiftShader 软渲染 WebGL，确保无物理 GPU 的服务端也能真实渲染 Three.js / WebGL 3D 画面
-      '--use-gl=angle',
-      '--use-angle=swiftshader',
-      '--enable-unsafe-swiftshader',
-      '--ignore-gpu-blocklist',
-      '--enable-webgl',
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-extensions',
-      '--disable-background-networking',
-      '--disable-sync',
-      '--metrics-recording-only',
-      '--mute-audio',
-      '--hide-scrollbars',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    },
+    buildHeadlessChromeArgs(userDataDir, { angleBackend: 'swiftshader' }),
   );
 
   const wsUrl = await new Promise<string>((resolve, reject) => {
@@ -1220,41 +1173,48 @@ async function runVisionMllmCritique(params: {
  */
 export async function runRenderCritic(input: RunRenderCriticInput): Promise<RenderCriticResult> {
   const startedAt = Date.now();
+  const makeSkipped = (skipReason: string): RenderCriticResult => ({
+    passed: true,
+    skipped: true,
+    skipReason,
+    entryFile: input.entryFile ?? '',
+    detectedTheme: input.theme ?? 'dark',
+    desktop: null,
+    mobile: null,
+    p0Issues: [],
+    axeViolationCount: 0,
+    vision: null,
+    durationMs: Date.now() - startedAt,
+  });
+
+  const precheck = checkBrowserInspectPreconditions({
+    getFreeMb: input.getFreeMemoryMb,
+  });
+  if (!precheck.ok) {
+    console.warn(`[renderCritic] ${precheck.message}`);
+    return makeSkipped(precheck.skipReason);
+  }
+
   const chromePath = findHeadlessChromePath(input.chromePath);
   if (!chromePath) {
-    return {
-      passed: true,
-      skipped: true,
-      skipReason: 'NO_BROWSER_AVAILABLE',
-      entryFile: input.entryFile ?? '',
-      detectedTheme: input.theme ?? 'dark',
-      desktop: null,
-      mobile: null,
-      p0Issues: [],
-      axeViolationCount: 0,
-      vision: null,
-      durationMs: Date.now() - startedAt,
-    };
+    return makeSkipped('NO_BROWSER_AVAILABLE');
   }
 
   const sandboxDir = resolveSandboxStaticDir();
   if (!sandboxDir) {
-    return {
-      passed: true,
-      skipped: true,
-      skipReason: 'SANDBOX_RUNTIME_MISSING',
-      entryFile: input.entryFile ?? '',
-      detectedTheme: input.theme ?? 'dark',
-      desktop: null,
-      mobile: null,
-      p0Issues: [],
-      axeViolationCount: 0,
-      vision: null,
-      durationMs: Date.now() - startedAt,
-    };
+    return makeSkipped('SANDBOX_RUNTIME_MISSING');
   }
 
   const releaseSlot = await acquireCriticSlot(input.signal);
+  // 排队拿到并发槽位后再次校验低内存保护，避免启动瞬间触发 OOM
+  const postWaitCheck = checkBrowserInspectPreconditions({
+    getFreeMb: input.getFreeMemoryMb,
+  });
+  if (!postWaitCheck.ok) {
+    releaseSlot();
+    console.warn(`[renderCritic] ${postWaitCheck.message}`);
+    return makeSkipped(postWaitCheck.skipReason);
+  }
   let server: http.Server | null = null;
   let chromeProc: ChildProcess | null = null;
   let userDataDir: string | null = null;
@@ -1395,13 +1355,7 @@ export async function runRenderCritic(input: RunRenderCriticInput): Promise<Rend
     };
   } finally {
     cdp?.close();
-    if (chromeProc && !chromeProc.killed) {
-      try {
-        chromeProc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }
+    killManagedChromeProcessTree(chromeProc);
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }

@@ -137,6 +137,11 @@ function RunStopReasonBadge({
       title: '站点每日 Token 额度不足，已保存阶段进度',
       cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
     },
+    server_restarted: {
+      label: '服务重启中断',
+      title: '服务端意外重启或 OOM 中断，启动时已自动清理残留运行态',
+      cls: 'border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning)]',
+    },
     aborted: {
       label: '已中止',
       title: '任务已被手动中止',

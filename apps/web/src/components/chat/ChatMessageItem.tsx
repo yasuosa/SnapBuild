@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Circle,
   ClipboardList,
+  HardDriveDownload,
   History,
   KeyRound,
   ListChecks,
@@ -333,8 +334,10 @@ function StageHandoffCard({
           ? '检测到重复编译报错，已自动止损'
           : '连续多步未产生新进展，已自动止损'
         : `任务已暂停：编译存在 ${verifyErrors.length || 1} 处错误（已保存阶段快照）`
-      : stopReason === 'aborted'
-        ? '已暂停自动续跑并保存当前阶段进度，可随时一键继续'
+      : stopReason === 'server_restarted'
+        ? '服务端重启导致本次生成中断，可从工作区恢复代码或继续完成'
+        : stopReason === 'aborted'
+          ? '已暂停自动续跑并保存当前阶段进度，可随时一键继续'
         : stopReason === 'error'
           ? '生成中途异常中断，已自动保存中断前的阶段版本，可随时一键继续'
           : remainingCount > 0
@@ -694,6 +697,10 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const rollbackToPreviousVersion = useWorkspaceStore((s) => s.rollbackToPreviousVersion);
   const openRewindModal = useWorkspaceStore((s) => s.openRewindModal);
   const openByokSettings = useWorkspaceStore((s) => s.openByokSettings);
+  const recoverableWorkspace = useWorkspaceStore((s) => s.recoverableWorkspace);
+  const recoveringWorkspace = useWorkspaceStore((s) => s.recoveringWorkspace);
+  const recoverWorkspaceSnapshot = useWorkspaceStore((s) => s.recoverWorkspaceSnapshot);
+  const activeVersionId = useWorkspaceStore((s) => s.activeVersionId);
 
   const isCurrentStreaming = isGenerating && isStreamingTarget;
   const reasoningText = isCurrentStreaming
@@ -723,7 +730,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       runOutcome &&
         runOutcome.stopReason !== 'awaiting_question' &&
         (STAGE_HANDOFF_STOP_REASONS.has(runOutcome.stopReason) ||
-          ((runOutcome.stopReason === 'aborted' || runOutcome.stopReason === 'error') &&
+          ((runOutcome.stopReason === 'aborted' ||
+            runOutcome.stopReason === 'error' ||
+            runOutcome.stopReason === 'server_restarted') &&
             runOutcome.canContinue)),
     );
 
@@ -1362,8 +1371,17 @@ export const ChatMessageItem = memo(function ChatMessageItem({
 
         {message.status === 'aborted' && (
           <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)]">
-            <Square className="h-3 w-3" />
-            <span>已手动中止本次生成</span>
+            {runOutcome?.stopReason === 'server_restarted' ? (
+              <>
+                <AlertTriangle className="h-3 w-3 text-[var(--status-warning)]" />
+                <span>{message.errorMessage || '服务端重启导致本次生成中断'}</span>
+              </>
+            ) : (
+              <>
+                <Square className="h-3 w-3" />
+                <span>已手动中止本次生成</span>
+              </>
+            )}
           </div>
         )}
 
@@ -1373,6 +1391,77 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             <span className="break-words">{message.errorMessage || '本次生成未完成'}</span>
           </div>
         )}
+
+        {isLatestMessage &&
+          !isCurrentStreaming &&
+          !isGenerating &&
+          (message.status === 'aborted' || message.status === 'error') &&
+          (Boolean(recoverableWorkspace?.hasRecoverableWorkspace) ||
+            (runOutcome?.stopReason === 'server_restarted' &&
+              Boolean(resultVersion || activeVersionId) &&
+              !isStageHandoff)) && (
+            <div className="mt-2.5 space-y-2 rounded-lg border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)]/35 p-3">
+              <div className="flex items-start gap-2 text-[12px] text-[var(--text-primary)]">
+                <HardDriveDownload className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="font-medium">
+                    {recoverableWorkspace?.hasRecoverableWorkspace
+                      ? `检测到磁盘工作区有 ${recoverableWorkspace.changedFileCount} 个未入库源码文件（共 ${recoverableWorkspace.fileCount} 个文件）`
+                      : '已从工作区恢复当前版本，可基于现有代码继续完成'}
+                  </div>
+                  {recoverableWorkspace?.hasRecoverableWorkspace &&
+                    recoverableWorkspace.sampleFiles.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {recoverableWorkspace.sampleFiles.slice(0, 5).map((f) => (
+                          <span
+                            key={f}
+                            className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+                          >
+                            {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {recoverableWorkspace?.hasRecoverableWorkspace && (
+                  <button
+                    type="button"
+                    disabled={recoveringWorkspace || isGenerating}
+                    onClick={() => void recoverWorkspaceSnapshot()}
+                    className="inline-flex h-7.5 items-center gap-1.5 rounded-md bg-[var(--action-primary-bg)] px-3 text-[11.5px] font-medium text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {recoveringWorkspace ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <HardDriveDownload className="h-3.5 w-3.5" />
+                    )}
+                    <span>从工作区恢复当前代码为版本</span>
+                  </button>
+                )}
+
+                {Boolean(resultVersion || activeVersionId) && (
+                  <button
+                    type="button"
+                    disabled={recoveringWorkspace || isGenerating}
+                    onClick={() => {
+                      if (resolvedRunId && runOutcome?.canContinue) {
+                        void continueFromRun(resolvedRunId);
+                      } else {
+                        void sendPrompt('请基于当前已恢复的代码继续完成未完成的功能并通过构建验证');
+                      }
+                    }}
+                    className="inline-flex h-7.5 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3 w-3" />
+                    <span>基于当前代码继续生成</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
         {resultVersion && (
           <VersionSnapshotCard version={resultVersion} stageBadge={stageSnapshotBadge} />
