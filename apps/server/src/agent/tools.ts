@@ -39,7 +39,10 @@ import {
   inspectLivePreviewUrl,
   type BrowserInspectAction,
 } from '../services/sandbox/liveBrowserInspector.js';
-import { formatBrowserSkipHumanReason } from '../services/sandbox/browserResourceGuard.js';
+import {
+  formatBrowserSkipHumanReason,
+  getBrowserInspectGuardConfig,
+} from '../services/sandbox/browserResourceGuard.js';
 import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
 import {
   verifyBuild,
@@ -1561,7 +1564,7 @@ export async function executeAgentTool(
       }
 
       case 'inspect_preview': {
-        const maxInspectCalls = 16;
+        const maxInspectCalls = getBrowserInspectGuardConfig().maxInspectCalls;
         if (ctx.inspectPreviewState && ctx.inspectPreviewState.calls >= maxInspectCalls) {
           return {
             ok: true,

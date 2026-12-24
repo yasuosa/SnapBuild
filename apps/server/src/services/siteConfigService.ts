@@ -12,7 +12,7 @@ import { AppError } from '../utils/httpError.js';
 
 export const SITE_OPS_CONFIG_KEY = 'site_ops_config';
 export const MIN_AGENT_STEPS = 4;
-export const MAX_AGENT_STEPS_LIMIT = 30;
+export const MAX_AGENT_STEPS_LIMIT = 35;
 export const MIN_AUTO_CONTINUATIONS = 0;
 export const MAX_AUTO_CONTINUATIONS = 3;
 export const MAX_TOTAL_AGENT_STEPS_LIMIT = 60;
@@ -39,10 +39,10 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   },
   allowPublicShares: true,
   allowStdioMcp: true,
-  maxAgentSteps: 18,
-  maxAutoContinuations: 2,
+  maxAgentSteps: 20,
+  maxAutoContinuations: 1,
   maxTotalAgentSteps: 40,
-  maxAgentDurationSec: 480,
+  maxAgentDurationSec: 540,
   generateRateLimitPerMin: 0,
   requireLogin: true,
   allowUserRegistration: true,
