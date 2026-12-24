@@ -14,24 +14,33 @@ const tempDataDir = fs.realpathSync.native(
 process.env.SNAPBUILD_DATA_DIR = tempDataDir;
 process.env.SNAPBUILD_SANDBOX_PROVIDER = 'local';
 
-const { initDatabase } = await import('../src/db/index.ts');
-const { createApp } = await import('../src/app.ts');
+const { initDatabase } = await import('../src/db/index.js');
+const {
+  createGenerationMessagesAtomic,
+  createSession,
+  listAttachmentsByMessageIds,
+} = await import('../src/db/repositories.js');
+const { createApp } = await import('../src/app.js');
+const { executeAgentTool } = await import('../src/agent/tools.js');
+const { VirtualWorkspace } = await import('../src/agent/virtualWorkspace.js');
 const {
   buildAttachmentVirtualAssetUrl,
+  collectSessionAttachmentContext,
   uploadAttachmentsBatch,
-} = await import('../src/services/attachmentService.ts');
+} = await import('../src/services/attachmentService.js');
 const {
   buildPreviewBasePathShimScript,
-} = await import('../src/services/sandbox/workspaceTemplates.ts');
+} = await import('../src/services/sandbox/workspaceTemplates.js');
 const {
   workspaceSandboxManager,
-} = await import('../src/services/sandbox/workspaceSandboxManager.ts');
+} = await import('../src/services/sandbox/workspaceSandboxManager.js');
 const {
   inspectLivePreviewUrl,
-} = await import('../src/services/sandbox/liveBrowserInspector.ts');
+  runBrowserSessionManager,
+} = await import('../src/services/sandbox/liveBrowserInspector.js');
 const {
   findHeadlessChromePath,
-} = await import('../src/services/renderCriticService.ts');
+} = await import('../src/services/renderCriticService.js');
 
 // 合法 1x1 红色 PNG 二进制（用于真机 Chrome naturalWidth > 0 校验）
 const VALID_1X1_PNG = Buffer.from(
@@ -46,6 +55,7 @@ before(() => {
 });
 
 after(async () => {
+  await runBrowserSessionManager.closeSession('run-inspect-media-preview').catch(() => {});
   await workspaceSandboxManager.stopAll().catch(() => {});
   try {
     db?.close();
@@ -293,12 +303,104 @@ test('Vite 实时模式全链路：/__snap_asset__/ 在反代、根路径、旧�
         0,
         `直连 Vite 预览（inspect_preview）仍存在 __snap_asset__ 破图: ${JSON.stringify(viaDirectVite.desktop?.brokenImages)}`,
       );
+
+      // 4. 验证 inspect_preview 工具将实拍截图持久化为 stepMediaPreviews（供对话轨迹直展），
+      //    且同时隔离于用户素材池与消息附件托盘，不会误注入模型素材列表
+      const inspectSession = createSession(db, {
+        title: 'Inspect 截图直展测试',
+        frontendStack: 'react-ts',
+        backendStack: 'none',
+        ownerId: 'slot-owner',
+      });
+      const { assistantMessage } = createGenerationMessagesAtomic(db, {
+        sessionId: inspectSession.id,
+        userPrompt: '检查预览画面',
+        baseVersionId: null,
+        frontendStack: 'react-ts',
+        backendStack: 'none',
+        providerId: 'openai-compatible',
+        modelName: 'test-model',
+        runId: 'run-inspect-media-preview',
+        mode: 'agent',
+        activeSkills: [],
+        attachmentIds: [],
+        ownerId: 'slot-owner',
+      });
+      const ws = new VirtualWorkspace(
+        Array.from(files.entries()).map(([p, content]) => ({ path: p, content })),
+      );
+      const inspectRes = await executeAgentTool(
+        {
+          id: 'call_inspect_audit_1',
+          name: 'inspect_preview',
+          arguments: { mode: 'audit', include_tablet: true, include_mobile: true },
+        },
+        {
+          db,
+          workspace: ws,
+          frontendStack: 'react-ts',
+          backendStack: 'none',
+          runId: 'run-inspect-media-preview',
+          sessionId: inspectSession.id,
+          messageId: assistantMessage.id,
+          ownerId: 'slot-owner',
+          executionSupportsVision: true,
+        },
+      );
+      assert.equal(inspectRes.ok, true);
+      assert.equal(
+        inspectRes.stepMediaPreviews?.length,
+        3,
+        `inspect_preview 应持久化 3 张多视口实拍截图到 stepMediaPreviews（实际：${inspectRes.stepMediaPreviews?.length}）`,
+      );
+      assert.deepEqual(
+        [...(inspectRes.stepMediaPreviews?.map((m) => m.alt) ?? [])].sort(),
+        ['平板端', '桌面端', '移动端'],
+      );
+      for (const shot of inspectRes.stepMediaPreviews ?? []) {
+        assert.match(shot.url, /^\/api\/public\/assets\/[^/]+\/[0-9a-f]{32}\.jpg$/);
+        const shotHttpRes = await fetch(`${hostOrigin}${shot.url}`);
+        assert.equal(shotHttpRes.status, 200, `截图 URL ${shot.url} 应返回 200`);
+        assert.equal(shotHttpRes.headers.get('content-type'), 'image/jpeg');
+        const bytes = Buffer.from(await shotHttpRes.arrayBuffer());
+        assert.ok(bytes.byteLength > 500, '截图二进制应为真实 JPEG');
+      }
+
+      const attachedByMsg = listAttachmentsByMessageIds(db, [assistantMessage.id]);
+      assert.equal(
+        attachedByMsg.get(assistantMessage.id)?.length ?? 0,
+        0,
+        'inspect_preview 调试截图不得重复出现在消息附件托盘中',
+      );
+      const sessionCtx = collectSessionAttachmentContext(db, inspectSession.id, {
+        attachmentIds: [],
+        records: [],
+        images: [],
+        textFiles: [],
+      });
+      assert.equal(
+        sessionCtx.imageAssets.length,
+        0,
+        'inspect_preview 调试截图不得混入会话业务图片素材池',
+      );
+      await runBrowserSessionManager.closeSession('run-inspect-media-preview').catch(() => {});
+      await workspaceSandboxManager.stopSession(inspectSession.id);
+      fs.rmSync(workspaceSandboxManager.getSessionWorkDir(inspectSession.id), {
+        recursive: true,
+        force: true,
+      });
     }
   } finally {
+    await runBrowserSessionManager.closeSession('run-inspect-media-preview').catch(() => {});
     if (hostServer) {
+      hostServer.closeAllConnections?.();
       await new Promise<void>((resolve) => hostServer!.close(() => resolve()));
     }
-    await workspaceSandboxManager.stopSession(sessionId);
-    fs.rmSync(workspaceSandboxManager.getSessionWorkDir(sessionId), { recursive: true, force: true });
+    await workspaceSandboxManager.stopAll().catch(() => {});
+    try {
+      fs.rmSync(workspaceSandboxManager.getSessionWorkDir(sessionId), { recursive: true, force: true });
+    } catch {
+      // ignore Windows transient handle
+    }
   }
 });

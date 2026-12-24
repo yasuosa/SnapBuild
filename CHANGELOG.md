@@ -2,6 +2,15 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.7
+
+- **对话轨迹直展 `inspect_preview` 浏览器实拍截图与灯箱放大（对标 v0.dev）**：
+  - `tools.ts` 在执行 `inspect_preview`（多视口 `audit` 与有状态 `step` 调试）后，将实拍截图统一经 `persistSessionImageBuffer` 落盘至独立目录 `inspect-screenshots/` 并返回 `stepMediaPreviews`（带「桌面端 / 平板端 / 移动端」或步骤标题、尺寸角标与 `/api/public/assets/...` 签名地址），经 `generationService.ts` 随 `tool_result` 实时推送并持久化到步骤记录。
+  - `AgentTraceTimeline.tsx` 直接在 `inspect_preview` 步骤下方与折叠态摘要条中展示可点击放大的实拍缩略图（带左上角视口/步骤标签与右下角分辨率角标，支持 `ImageLightboxModal` 翻页查看）；同时在 `collectSessionAttachmentContext` 与 `listAttachmentsByMessageIds` 中自动隔离 `inspect-screenshots/`，确保调试截图绝不混入业务素材池或消息附件托盘。
+- **加固 `multi_patch_file` 匹配容错、纠错提示与入参展示**：
+  - `VirtualWorkspace.patchFileMulti` 新增严格唯一的去水平空白行匹配兜底（兼容长数组/表达式因空格或末尾换行差异导致的误判），并在真实未命中（`命中 0 次`）时自动附带目标 `search` 首行与文件中相近行号及源码上下文（与 `patch_file` 保持一致），让模型可一步精准自纠。
+  - `tools.ts` 兼容上游网关将 `multi_patch_file.edits` 双重序列化为 JSON 字符串的场景，并将 `sanitizeArgsPreview` 优化为结构化编辑清单预览；`AgentTraceTimeline.tsx` 将 `multi_patch_file` 与 `replace_lines` 纳入写文件工具集合。
+
 ## v0.27.6
 
 - **彻底修复「Vite 实时」预览下 `/__snap_asset__/` 虚拟签名图片与 `/placeholder.svg` 破图问题（四层兜底闭环）**：

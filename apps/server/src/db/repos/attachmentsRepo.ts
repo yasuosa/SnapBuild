@@ -179,7 +179,7 @@ export function listAttachmentsByMessageIds(
 
   for (const row of rows) {
     const rec = mapAttachmentRecordRow(row);
-    if (!rec.messageId) {
+    if (!rec.messageId || rec.relativePath.startsWith('inspect-screenshots/')) {
       continue;
     }
     const list = result.get(rec.messageId);

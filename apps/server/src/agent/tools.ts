@@ -9,6 +9,7 @@ import type {
   AskUserQuestionOption,
   BackendStack,
   FrontendStack,
+  StepMediaPreviewItem,
 } from '@snapbuild/shared';
 import type {
   LLMAttachmentImage,
@@ -19,7 +20,10 @@ import type {
 } from '../llm/plugin.js';
 import { sanitizeFilePath } from '../security/pathSanitizer.js';
 import { cleanParsedFileContent } from '../services/protocolParser.js';
-import { readSignedPublicImageAsset } from '../services/attachmentService.js';
+import {
+  persistSessionImageBuffer,
+  readSignedPublicImageAsset,
+} from '../services/attachmentService.js';
 import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
 import {
   MediaRunBudget,
@@ -1048,6 +1052,31 @@ export function sanitizeArgsPreview(
       };
     }
   }
+  if (toolName === 'multi_patch_file') {
+    const rawEdits = Array.isArray(args?.edits)
+      ? args.edits
+      : typeof args?.edits === 'string'
+        ? (() => {
+            try {
+              const parsed = JSON.parse(args.edits) as unknown;
+              return Array.isArray(parsed) ? parsed : [];
+            } catch {
+              return [];
+            }
+          })()
+        : [];
+    return {
+      path: typeof args?.path === 'string' ? args.path : '',
+      editsCount: rawEdits.length,
+      edits: rawEdits.slice(0, 6).map((item) => {
+        const rec = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        return {
+          search: typeof rec.search === 'string' ? truncatePreview(rec.search, 120) : '',
+          replace: typeof rec.replace === 'string' ? truncatePreview(rec.replace, 120) : '',
+        };
+      }),
+    };
+  }
   const preview: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args ?? {})) {
     if (key === 'content' && typeof value === 'string') {
@@ -1127,6 +1156,7 @@ export interface AgentToolExecutionResult {
   loadedSkillSlug?: string;
   loadedSkillResourcePath?: string;
   generatedImageAssets?: LLMSessionImageAsset[];
+  stepMediaPreviews?: StepMediaPreviewItem[];
   tasksUpdate?: AgentTaskItem[];
   submittedPlan?: AgentPlanSummary;
 }
@@ -1343,7 +1373,19 @@ export async function executeAgentTool(
         if (!targetPath.trim()) {
           throw new Error('缺少必填参数 path');
         }
-        const rawEdits = Array.isArray(args.edits) ? args.edits : [];
+        let rawEdits: unknown[] = [];
+        if (Array.isArray(args.edits)) {
+          rawEdits = args.edits;
+        } else if (typeof args.edits === 'string' && args.edits.trim()) {
+          try {
+            const parsedEdits = JSON.parse(args.edits) as unknown;
+            if (Array.isArray(parsedEdits)) {
+              rawEdits = parsedEdits;
+            }
+          } catch {
+            throw new Error('edits 参数不是合法的 JSON 数组');
+          }
+        }
         const edits = rawEdits.map((item, idx) => {
           if (!item || typeof item !== 'object') {
             throw new Error(`edits[${idx}] 必须为包含 search 与 replace 的对象`);
@@ -2641,6 +2683,47 @@ export async function executeAgentTool(
                 }))
             : [];
 
+          // 将无头 Chrome 实拍截图持久化为受控公开图片，供对话轨迹缩略图直展与灯箱放大（不混入用户素材池）
+          const formatInspectShotCaption = (rawLabel: string): string => {
+            const lower = rawLabel.trim().toLowerCase();
+            if (lower === 'desktop' || lower.startsWith('desktop-')) return '桌面端';
+            if (lower === 'tablet' || lower.startsWith('tablet-')) return '平板端';
+            if (lower === 'mobile' || lower.startsWith('mobile-')) return '移动端';
+            if (lower === 'final' || lower === 'step-final') return '当前画面';
+            return rawLabel.trim().slice(0, 28) || '实拍截图';
+          };
+          const stepMediaPreviews: StepMediaPreviewItem[] = [];
+          for (const shot of live.screenshots.slice(0, 6)) {
+            if (!shot.base64) continue;
+            try {
+              const buf = Buffer.from(shot.base64, 'base64');
+              const persisted = persistSessionImageBuffer(ctx.db, {
+                buffer: buf,
+                ownerId: ctx.ownerId ?? null,
+                sessionId: ctx.sessionId ?? null,
+                messageId: ctx.messageId ?? null,
+                nameHint: `inspect-${shot.label}`,
+                relativeDir: 'inspect-screenshots',
+              });
+              const caption = formatInspectShotCaption(shot.label);
+              const publicUrl = persisted.virtualUrl.startsWith('/__snap_asset__/')
+                ? `/api/public/assets/${persisted.virtualUrl.slice('/__snap_asset__/'.length)}`
+                : persisted.virtualUrl;
+              stepMediaPreviews.push({
+                id: persisted.id,
+                name: caption,
+                url: publicUrl,
+                mimeType: persisted.mimeType,
+                sizeBytes: persisted.sizeBytes,
+                width: persisted.width ?? null,
+                height: persisted.height ?? null,
+                alt: caption,
+              });
+            } catch {
+              // 截图持久化失败不阻断浏览器自检结果返回
+            }
+          }
+
           const devLogTail =
             !live.passed || live.actionErrors.length > 0
               ? workspaceSandboxManager.readDevLogTail(ctx.sessionId, 25)
@@ -2714,8 +2797,9 @@ export async function executeAgentTool(
             ...(devLogTail ? { devLogTail } : {}),
           };
 
+          const shotCountForNote = Math.max(attachedImages.length, stepMediaPreviews.length);
           const shotNote =
-            attachedImages.length > 0 ? `，已附 ${attachedImages.length} 张实拍截图` : '';
+            shotCountForNote > 0 ? `，已附 ${shotCountForNote} 张实拍截图` : '';
           const modeLabel = live.mode === 'step' ? '有状态浏览器调试' : '实时浏览器多视口自检';
 
           return {
@@ -2728,6 +2812,7 @@ export async function executeAgentTool(
             llmOutput: JSON.stringify(payload, null, 2),
             durationMs: live.durationMs,
             ...(attachedImages.length > 0 ? { attachedImages } : {}),
+            ...(stepMediaPreviews.length > 0 ? { stepMediaPreviews } : {}),
           };
         }
 
