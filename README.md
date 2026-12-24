@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.27.3**
+- 🏷️ 当前版本：**v0.27.4**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每个会话拥有独立的真实磁盘工作区（标准 Vite + React/Vue/HTML + 可选 Node/FastAPI/Go 后端工程）与可插拔运行引擎（Docker 容器优先、本机受控进程降级、预留云沙箱扩展），Agent 通过 5 大通用原语（真实文件系统、受控 `run_command` 终端、`web_search` / `fetch_url`、直连实时预览 URL 的无头 Chrome `inspect_preview`、以及落盘 `public/assets/` 的通用媒体工具）完成端到端开发、真实 `tsc --noEmit` + `vite build` 校验与三视口实机自检；同时支持 Figma 级设计直调、Theme Studio 全局换肤、交互式 Terminal & 服务日志、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。

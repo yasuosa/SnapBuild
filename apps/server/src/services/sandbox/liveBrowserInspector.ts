@@ -1407,7 +1407,7 @@ export async function inspectLivePreviewUrl(params: {
         sess.consoleWarnings.length = 0;
         sess.networkErrors.length = 0;
         await setSessionViewport(sess, sess.viewport.width, sess.viewport.height, sess.viewport.mobile);
-        await sess.cdp.send('Page.navigate', { url: resolvedUrl }, sess.pageSessionId);
+        await sess.cdp.send('Page.navigate', { url: resolvedUrl }, sess.pageSessionId, 20_000);
         sess.hasNavigated = true;
         await waitForPageReady(sess.cdp, sess.pageSessionId, isColdFirstLoad ? 22_000 : 10_000);
         await sess.cdp.evaluate(COLLECT_DOM_AND_REFS_EXPR, sess.pageSessionId, 8000);
@@ -1472,7 +1472,7 @@ export async function inspectLivePreviewUrl(params: {
       sess!.consoleWarnings.length = 0;
       sess!.networkErrors.length = 0;
       await setSessionViewport(sess!, width, height, viewport === 'mobile');
-      await sess!.cdp.send('Page.navigate', { url: resolvedUrl }, sess!.pageSessionId);
+      await sess!.cdp.send('Page.navigate', { url: resolvedUrl }, sess!.pageSessionId, 20_000);
       sess!.hasNavigated = true;
       // 首次冷启访问 Vite Dev Server 时需预留 optimizeDeps + Tailwind JIT 首次编译窗口（热服务 200ms 内即返回）
       await waitForPageReady(sess!.cdp, sess!.pageSessionId, isColdFirstLoad ? 22_000 : 10_000);
