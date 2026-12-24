@@ -88,8 +88,85 @@ export function extractPlanFromMessageContent(content: string): AgentPlanSummary
 }
 
 export function stripPlanCommentFromContent(content: string): string {
-  if (!content || !content.includes('SNAPBUILD_PLAN_JSON:')) return content;
-  return content.replace(/<!--\s*SNAPBUILD_PLAN_JSON:[\s\S]*?-->/g, '').trim();
+  if (!content) return content;
+  let cleaned = content;
+  if (cleaned.includes('SNAPBUILD_PLAN_JSON:')) {
+    cleaned = cleaned.replace(/<!--\s*SNAPBUILD_PLAN_JSON:[\s\S]*?-->/g, '');
+  }
+  if (cleaned.includes('snap_suggestions')) {
+    cleaned = cleaned
+      .replace(/<!--\s*snap_suggestions:[\s\S]*?-->/g, '')
+      .replace(/<snap_suggestions>[\s\S]*?<\/snap_suggestions>/gi, '')
+      .replace(/<snap_suggestions>[\s\S]*$/gi, '');
+  }
+  return cleaned.trim();
+}
+
+export function extractSuggestionsFromMessageContent(content: string): string[] {
+  if (!content || !content.includes('snap_suggestions')) return [];
+
+  const decodeBase64Utf8 = (b64: string): string => {
+    const binary = window.atob(b64);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes);
+  };
+
+  const commentRe = /<!--\s*snap_suggestions:([A-Za-z0-9+/=]+)\s*-->/g;
+  let match: RegExpExecArray | null;
+  let lastB64: string | null = null;
+  while ((match = commentRe.exec(content)) !== null) {
+    if (match[1]) lastB64 = match[1];
+  }
+  if (lastB64) {
+    try {
+      const parsed = JSON.parse(decodeBase64Utf8(lastB64)) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((x): x is string => typeof x === 'string' && x.trim().length >= 2)
+          .map((s) => s.trim().slice(0, 64))
+          .slice(0, 3);
+      }
+    } catch {
+      // ignore malformed suggestion comment
+    }
+  }
+
+  const tagRe = /<snap_suggestions>\s*([\s\S]*?)\s*<\/snap_suggestions>/gi;
+  let tagMatch: RegExpExecArray | null;
+  let lastInner: string | null = null;
+  while ((tagMatch = tagRe.exec(content)) !== null) {
+    if (tagMatch[1]) lastInner = tagMatch[1].trim();
+  }
+  if (lastInner) {
+    try {
+      const parsed = JSON.parse(lastInner) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((x): x is string => typeof x === 'string' && x.trim().length >= 2)
+          .map((s) => s.trim().slice(0, 64))
+          .slice(0, 3);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return [];
+}
+
+export function encodeSuggestionsCommentForClient(suggestions: string[]): string {
+  const clean = suggestions
+    .map((s) => s.trim().slice(0, 64))
+    .filter((s) => s.length >= 2)
+    .slice(0, 3);
+  if (clean.length === 0) return '';
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(clean));
+    let binary = '';
+    for (const b of bytes) binary += String.fromCharCode(b);
+    return `<!-- snap_suggestions:${window.btoa(binary)} -->`;
+  } catch {
+    return '';
+  }
 }
 
 export function extractPlansByMessage(messages: Message[]): Record<string, AgentPlanSummary> {

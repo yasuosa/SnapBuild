@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { VirtualWorkspace } from '../src/agent/virtualWorkspace.js';
+import type { LLMAgentMessage } from '../src/llm/plugin.js';
+import { ProgressTracker } from '../src/services/generation/progressTracker.js';
+import {
+  extractAndStripInlineSuggestions,
+  pruneOldToolImagesInPlace,
+  serializeSuggestionsComment,
+} from '../src/services/generation/promptHelpers.js';
+import {
+  inspectLivePreviewUrl,
+  runBrowserSessionManager,
+} from '../src/services/sandbox/liveBrowserInspector.js';
+import { workspaceSandboxManager } from '../src/services/sandbox/workspaceSandboxManager.js';
+
+test('ProgressTracker 允许连续多步递进浏览器/命令行排查不误杀，同时拦截原地重复打转', () => {
+  const files = new Map<string, string>([['src/App.tsx', 'export default function App() { return null; }']]);
+  const tracker = new ProgressTracker(files);
+
+  // 模拟 v0.dev 第 11~18 步连续 8 步只做不同排查动作、不修改文件
+  for (let step = 1; step <= 8; step++) {
+    const res = tracker.recordStepEnd(files, {
+      ranDiagnosticTool: true,
+      diagnosticActionSignature: `inspect_preview:step-${step}:unique-output-${step}`,
+    });
+    assert.equal(res.madeProgress, true, `第 ${step} 步递进排查应计为有效推进`);
+    assert.equal(tracker.noProgressSteps, 0);
+  }
+  assert.equal(tracker.hasPositiveProgressInStage(files), true);
+
+  // 模拟原地重复完全相同的排查命令 3 次，第 3 次必须停止计为推进以便触发防打转保护
+  const r1 = tracker.recordStepEnd(files, {
+    ranDiagnosticTool: true,
+    diagnosticActionSignature: 'run_command:same-cmd:same-error',
+  });
+  assert.equal(r1.madeProgress, true);
+  const r2 = tracker.recordStepEnd(files, {
+    ranDiagnosticTool: true,
+    diagnosticActionSignature: 'run_command:same-cmd:same-error',
+  });
+  assert.equal(r2.madeProgress, true);
+  const r3 = tracker.recordStepEnd(files, {
+    ranDiagnosticTool: true,
+    diagnosticActionSignature: 'run_command:same-cmd:same-error',
+  });
+  assert.equal(r3.madeProgress, false, '连续 3 次完全相同排查动作必须被判定为停滞');
+  assert.equal(tracker.noProgressSteps, 1);
+});
+
+test('pruneOldToolImagesInPlace 仅保留最近 2 轮工具截图，且 inline suggestions 解析与序列化完整', () => {
+  const mkImg = (id: string) => ({
+    id,
+    name: `${id}.jpg`,
+    mimeType: 'image/jpeg',
+    base64: 'AAAA',
+  });
+  const messages: LLMAgentMessage[] = [
+    { role: 'user', content: 'start' },
+    { role: 'tool', toolCallId: 'c1', toolName: 'inspect_preview', content: 'shot1', images: [mkImg('s1')] },
+    { role: 'tool', toolCallId: 'c2', toolName: 'inspect_preview', content: 'shot2', images: [mkImg('s2')] },
+    { role: 'tool', toolCallId: 'c3', toolName: 'inspect_preview', content: 'shot3', images: [mkImg('s3')] },
+    { role: 'tool', toolCallId: 'c4', toolName: 'inspect_preview', content: 'shot4', images: [mkImg('s4')] },
+  ];
+
+  const changed = pruneOldToolImagesInPlace(messages, 2);
+  assert.equal(changed, true);
+  assert.equal((messages[1] as Extract<LLMAgentMessage, { role: 'tool' }>).images, undefined);
+  assert.equal((messages[2] as Extract<LLMAgentMessage, { role: 'tool' }>).images, undefined);
+  assert.equal((messages[3] as Extract<LLMAgentMessage, { role: 'tool' }>).images?.length, 1);
+  assert.equal((messages[4] as Extract<LLMAgentMessage, { role: 'tool' }>).images?.length, 1);
+
+  const raw =
+    '已完成 3D 地球仪实现并通过实机验证。\n\n<snap_suggestions>["增加国际空间站实时轨道","添加全球城市点击弹窗","支持切换地形高度图"]</snap_suggestions>';
+  const extracted = extractAndStripInlineSuggestions(raw);
+  assert.equal(extracted.cleanedText, '已完成 3D 地球仪实现并通过实机验证。');
+  assert.deepEqual(extracted.suggestions, [
+    '增加国际空间站实时轨道',
+    '添加全球城市点击弹窗',
+    '支持切换地形高度图',
+  ]);
+  const comment = serializeSuggestionsComment(extracted.suggestions);
+  assert.ok(comment.startsWith('<!-- snap_suggestions:'));
+});
+
+test(
+  'Disk-First 实时落盘 + strict tsconfig + dev.log + 有状态持久化浏览器（audit -> step eval/click/drag/screenshot）全链路验证',
+  { timeout: 120_000 },
+  async () => {
+    const sessionId = `test-v027-parity-${Date.now()}`;
+    const runId = `run-v027-${Date.now()}`;
+    const workDir = workspaceSandboxManager.getSessionWorkDir(sessionId);
+
+    try {
+      const initialFiles = [
+        {
+          path: 'src/App.tsx',
+          content: `import { useEffect, useRef, useState } from 'react';
+
+export default function App() {
+  const [count, setCount] = useState(0);
+  const [dragMoves, setDragMoves] = useState(0);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    c.width = 320;
+    c.height = 180;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, 320, 180);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(160, 90, 52, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }, []);
+
+  return (
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-6 flex flex-col items-center gap-4">
+      <h1 className="text-2xl font-semibold">v0.27 Parity Probe</h1>
+      <div id="cnt" data-testid="cnt">{count}</div>
+      <div id="drag-cnt">{dragMoves}</div>
+      <button
+        type="button"
+        onClick={() => setCount((c) => c + 1)}
+        className="rounded-lg bg-sky-500 px-4 py-2 text-slate-950 font-medium"
+      >
+        增加计数
+      </button>
+      <canvas
+        ref={canvasRef}
+        onMouseMove={(e) => {
+          if (e.buttons === 1) setDragMoves((n) => n + 1);
+        }}
+        style={{ width: 320, height: 180, borderRadius: 12 }}
+      />
+    </main>
+  );
+}
+`,
+        },
+      ];
+
+      workspaceSandboxManager.syncWorkspaceFromFiles({
+        sessionId,
+        files: initialFiles,
+        frontendStack: 'react-ts',
+        backendStack: 'none',
+        title: 'v0.27 Parity Probe',
+      });
+
+      // 1. 验证生成模板已启用 strict: true 与中英文字体配置
+      const tsconfig = JSON.parse(fs.readFileSync(path.join(workDir, 'tsconfig.json'), 'utf8')) as {
+        compilerOptions: { strict?: boolean };
+      };
+      assert.equal(tsconfig.compilerOptions.strict, true);
+      const indexHtml = fs.readFileSync(path.join(workDir, 'index.html'), 'utf8');
+      assert.ok(indexHtml.includes('Noto+Sans+SC'));
+
+      // 2. 验证 VirtualWorkspace Disk-First Write-Through 直写落盘与删除
+      const ws = new VirtualWorkspace(initialFiles, {
+        onWriteFile: (relPath, content) =>
+          workspaceSandboxManager.writeWorkspaceFileDirect(sessionId, relPath, content),
+        onDeleteFile: (relPath) => workspaceSandboxManager.deleteWorkspaceFileDirect(sessionId, relPath),
+      });
+      ws.writeFile('src/probeNote.ts', 'export const PROBE_VERSION = "v0.27.0";\n');
+      assert.equal(
+        fs.readFileSync(path.join(workDir, 'src/probeNote.ts'), 'utf8'),
+        'export const PROBE_VERSION = "v0.27.0";\n',
+      );
+      ws.patchFile('src/probeNote.ts', '"v0.27.0"', '"v0.27.0-patched"');
+      assert.ok(fs.readFileSync(path.join(workDir, 'src/probeNote.ts'), 'utf8').includes('v0.27.0-patched'));
+      ws.deleteFile('src/probeNote.ts');
+      assert.equal(fs.existsSync(path.join(workDir, 'src/probeNote.ts')), false);
+
+      // 3. 启动真实 Vite Dev Server 并检查 .snapbuild/dev.log 落盘与快照隔离
+      const liveSb = await workspaceSandboxManager.ensureLivePreview({
+        sessionId,
+        ownerId: 'test-user',
+        filesOverride: ws.getFileMap(),
+        frontendStack: 'react-ts',
+        backendStack: 'none',
+        title: 'v0.27 Parity Probe',
+      });
+      assert.equal(liveSb.status, 'running');
+      assert.ok(liveSb.previewUrl);
+
+      const devLogTail = workspaceSandboxManager.readDevLogTail(sessionId, 30);
+      assert.ok(devLogTail.length > 0, '.snapbuild/dev.log 应记录真实 Vite 启动日志');
+      const snapshotFiles = workspaceSandboxManager.readWorkspaceTextFiles(sessionId);
+      assert.equal(snapshotFiles.has('.snapbuild/dev.log'), false, '.snapbuild 不得泄漏到版本快照');
+
+      const runningInfo = workspaceSandboxManager.getRunningPreviewInfo(sessionId);
+      assert.equal(runningInfo?.previewUrl, liveSb.previewUrl);
+      assert.equal(runningInfo?.devLogPath, '.snapbuild/dev.log');
+
+      // 4. 持久化有状态浏览器：第 1 次 audit 冷启 + 截图 + canvases 明细
+      const auditRes = await inspectLivePreviewUrl({
+        baseUrl: liveSb.previewUrl!,
+        runId,
+        mode: 'audit',
+        includeTablet: false,
+        includeMobile: true,
+        skipExternalVisionWhenDirect: true,
+      });
+      if (!auditRes.skipped) {
+        assert.equal(auditRes.passed, true, `audit 应通过: ${JSON.stringify(auditRes.p0Issues)}`);
+        assert.equal(auditRes.reusedSession, false);
+        assert.ok(auditRes.screenshots.length >= 1, '应直接返回实拍截图供主模型看图');
+        assert.equal(auditRes.screenshots[0].mimeType, 'image/jpeg');
+        assert.ok(auditRes.desktop && auditRes.desktop.canvases.length === 1);
+        assert.equal(auditRes.desktop!.canvases[0].width, 320);
+        assert.equal(auditRes.desktop!.canvases[0].height, 180);
+        assert.ok(runBrowserSessionManager.getActiveSessionCount() >= 1);
+
+        // 5. 第 2 次 step 模式复用同一 Chrome 会话，连续执行 click + drag + eval + screenshot
+        const stepRes = await inspectLivePreviewUrl({
+          baseUrl: liveSb.previewUrl!,
+          runId,
+          mode: 'step',
+          actions: [
+            { type: 'click', text: '增加计数' },
+            { type: 'click', text: '增加计数' },
+            { type: 'drag', dx: 120, dy: 20, steps: 6 },
+            {
+              type: 'eval',
+              expression:
+                '({ cnt: Number(document.getElementById("cnt")?.textContent), dragMoves: Number(document.getElementById("drag-cnt")?.textContent) })',
+            },
+            { type: 'screenshot', label: 'after-click-and-drag' },
+          ],
+        });
+        assert.equal(stepRes.reusedSession, true, '同一 runId 第二次调试必须复用持久化浏览器');
+        assert.equal(stepRes.passed, true, `step 调试应通过: ${JSON.stringify(stepRes.p0Issues)}`);
+        assert.equal(stepRes.evalResults.length, 1);
+        assert.equal(stepRes.evalResults[0].ok, true);
+        const evalObj = stepRes.evalResults[0].value as { cnt: number; dragMoves: number };
+        assert.equal(evalObj.cnt, 2, '两次点击后计数应保持为 2');
+        assert.ok(evalObj.dragMoves >= 1, '真实 CDP 鼠标拖拽应触发 canvas mousemove');
+        assert.ok(
+          stepRes.screenshots.some((s) => s.label === 'after-click-and-drag' && s.base64.length > 200),
+        );
+
+        await runBrowserSessionManager.closeSession(runId);
+        assert.equal(runBrowserSessionManager.getActiveSessionCount(), 0);
+      }
+    } finally {
+      await runBrowserSessionManager.closeSession(runId);
+      await workspaceSandboxManager.stopAll();
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup lock
+      }
+    }
+  },
+);

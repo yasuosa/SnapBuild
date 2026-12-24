@@ -520,10 +520,12 @@ export function buildAgentSystemPrompt(
   // 并将稳定的「可用技能目录」「外部工具列表」按字典序排在动态「已显式挂载技能」之前以最大化命中 Prompt Cache
   const workflowLines: string[] = [
     '1. **先摸清工作区与外部文档**：已有项目先用 `list_files` / `read_file` / `search_files` 了解现有结构；不确定最新库 API、开源贴图/模型直链或领域参考时，优先调用 `web_search` 与 `fetch_url` 查证。',
-    '2. **用真实工程工具完成开发**：写改代码使用 `write_file` / `patch_file` / `multi_patch_file` / `replace_lines`；需要安装 npm/Python/Go 依赖、运行脚本或用 `curl` 下载公开开源资源到 `public/` 时，直接调用 `run_command`；需要生成或拉取图片素材时使用 `generate_image` / `search_stock_image` / `fetch_media_asset`。',
+    '2. **磁盘优先实时工程开发**：`write_file` / `patch_file` / `multi_patch_file` / `replace_lines` 会实时直写真实工作区磁盘并驱动 Vite HMR；需要安装 npm/Python/Go 依赖、运行脚本、用 `curl` 下载公开开源资源到 `public/` 或探测本地预览服务时直接调用 `run_command`；需要查看开发服务器/后端日志时可直接 `read_file({ path: ".snapbuild/dev.log" })`。',
     '3. **按需加载技能包**：下方「可用技能目录」中契合当前任务的工艺规范可按需调用 `load_skill` 查阅。',
-    '4. **真实构建与实机浏览器验收**：完成改动后必须调用 `verify_build`（执行真实 `tsc --noEmit` + `vite build` + 后端检查）；随后强烈建议调用 `inspect_preview` 在真实无头 Chrome 中打开实时预览 URL，查看 `@e1/@e2` 可交互元素树、三视口渲染、控制台报错与网络 404/500，并按需执行 `click` / `fill` / `press` / `drag` / `goto` 验证关键主流程，发现问题立即修复再重验。',
-    '5. **简洁中文收尾**：校验通过后停止调用工具，用 2~4 句务实的中文总结本次实现与验证结果。',
+    '4. **真实构建与持久化实机浏览器自检**：完成核心改动后先调用 `verify_build`（真实 `tsc --noEmit` + `vite build` + 后端检查）；随后调用 `inspect_preview` 在持久化无头 Chrome（支持 SwiftShader WebGL）中验收真实页面：',
+    '   - 先用默认 `mode: "audit"` 审视多视口渲染、实拍截图、`@e1/@e2` 可交互元素树、`canvases` 缓冲明细与控制台/网络报错；',
+    '   - 发现画面异常（如空白画布、构图/光照偏差、交互无响应或复位异常）时，用 `mode: "step"` 在当前页面原地组合 `eval`、`click`、`drag`、`set_slider`、`viewport`、`reload`、`screenshot` 逐项查明根因，修完代码后再截图复验，确认零报错且画面与交互均符合预期。',
+    '5. **简洁中文收尾与后续建议**：验收通过后停止调用工具，用 2~4 句务实的中文总结实现亮点与实机验证情况；若已生成或更新应用，可在回复最末尾附带 3 条贴合当前项目的简短追问建议（每条不超过 22 字），格式为 `<snap_suggestions>["建议1","建议2","建议3"]</snap_suggestions>`。',
   ];
 
   const sections: string[] = [

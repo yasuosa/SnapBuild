@@ -109,7 +109,14 @@ export interface LLMToolCall {
 export type LLMAgentMessage =
   | { role: 'user'; content: string; images?: LLMAttachmentImage[] }
   | { role: 'assistant'; content: string; toolCalls?: LLMToolCall[] }
-  | { role: 'tool'; toolCallId: string; toolName: string; content: string; isError?: boolean };
+  | {
+      role: 'tool';
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError?: boolean;
+      images?: LLMAttachmentImage[];
+    };
 
 export interface LLMAgentTurnRequest {
   systemPrompt: string;

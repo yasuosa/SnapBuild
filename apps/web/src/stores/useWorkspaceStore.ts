@@ -67,9 +67,11 @@ import {
   buildQuestionAnswersPreview,
   collectEffectiveDraftPaths,
   confirmDiscardUnsavedDrafts,
+  encodeSuggestionsCommentForClient,
   extractPlanFromMessageContent,
   extractPlansByMessage,
   extractRunOutcomes,
+  extractSuggestionsFromMessageContent,
   findPathPrefixConflict,
   formatApprovalDecisionSummary,
   formatApprovedPlanText,
@@ -107,7 +109,9 @@ import {
 } from './workspaceHelpers';
 
 export {
+  encodeSuggestionsCommentForClient,
   extractPlanFromMessageContent,
+  extractSuggestionsFromMessageContent,
   stripPlanCommentFromContent,
   type LiveBuildOverlayMode,
   type LiveContinuationInfo,

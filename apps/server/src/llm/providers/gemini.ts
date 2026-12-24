@@ -127,19 +127,30 @@ function convertAgentMessagesToGemini(
         raw.push({ role: 'model', parts });
       }
     } else {
-      raw.push({
-        role: 'user',
-        parts: [
-          {
-            functionResponse: {
-              name: msg.toolName,
-              response: {
-                ok: !msg.isError,
-                output: msg.content,
-              },
+      const parts: GeminiPart[] = [
+        {
+          functionResponse: {
+            name: msg.toolName,
+            response: {
+              ok: !msg.isError,
+              output: msg.content,
             },
           },
-        ],
+        },
+      ];
+      if (msg.images && msg.images.length > 0 && !stripImages) {
+        for (const img of msg.images) {
+          parts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.base64,
+            },
+          });
+        }
+      }
+      raw.push({
+        role: 'user',
+        parts,
       });
     }
   }

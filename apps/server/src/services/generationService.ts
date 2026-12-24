@@ -127,7 +127,10 @@ import {
   type RenderCriticResult,
   type RenderCriticVisionTarget,
 } from './renderCriticService.js';
-import { inspectLivePreviewUrl } from './sandbox/liveBrowserInspector.js';
+import {
+  inspectLivePreviewUrl,
+  runBrowserSessionManager,
+} from './sandbox/liveBrowserInspector.js';
 import { workspaceSandboxManager } from './sandbox/workspaceSandboxManager.js';
 import {
   buildStyleDirectionQuestionItem,
@@ -169,6 +172,7 @@ import {
   buildThinkerBriefRequest,
   buildVisionBridgeRequest,
   estimateAgentContextTokens,
+  extractAndStripInlineSuggestions,
   extractRelevantFilesForConsult,
   foldMiddleToolOutputsInPlace,
   formatConsultGuidanceMessage,
@@ -180,11 +184,13 @@ import {
   isToolCallingUnsupportedError,
   mergeAgentTurnTools,
   mergeInheritedPlanSkills,
+  pruneOldToolImagesInPlace,
   resolveEntryFile,
   sanitizeInspectAnchors,
   sanitizeMentionedFiles,
   sanitizePlainTextPhaseOutput,
   serializePlanComment,
+  serializeSuggestionsComment,
 } from './generation/promptHelpers.js';
 
 export { mergeAgentTurnTools };
@@ -1521,6 +1527,43 @@ export async function executeGenerationStream(
       ? []
       : baseFiles.map((f) => ({ path: f.path, content: f.content, language: f.language }));
     const workspace = new VirtualWorkspace(workspaceSeedFiles);
+    let devServerWarmupTriggered = false;
+
+    // 磁盘优先实时直写（Disk-First Write-Through）：非规划模式下把工作区文件直接落盘并绑定直写钩子，
+    // 让每次 write/patch/delete 实时触发 Vite HMR；已有工程会话同时后台预热 Dev Server。
+    if (!isPlanMode && workspaceSandboxManager.getEngineMode() === 'workspace') {
+      try {
+        workspaceSandboxManager.syncWorkspaceFromFiles({
+          sessionId: session.id,
+          files: workspaceSeedFiles,
+          frontendStack,
+          backendStack,
+          entryFile: baseVersion?.entryFile ?? null,
+          title: session.title,
+          pruneRemovedSources: stackChanged,
+        });
+        workspace.setDiskMirror({
+          onWriteFile: (relPath, content) =>
+            workspaceSandboxManager.writeWorkspaceFileDirect(session.id, relPath, content),
+          onDeleteFile: (relPath) =>
+            workspaceSandboxManager.deleteWorkspaceFileDirect(session.id, relPath),
+        });
+        if (workspaceSeedFiles.length > 0 && !isPureConversationalTurn) {
+          devServerWarmupTriggered = true;
+          workspaceSandboxManager.warmupLivePreviewBackground({
+            sessionId: session.id,
+            ownerId,
+            filesOverride: workspace.getFileMap(),
+            frontendStack,
+            backendStack,
+            entryFile: baseVersion?.entryFile ?? null,
+            title: session.title,
+          });
+        }
+      } catch {
+        // 初始化磁盘工作区失败不阻断生成，后续工具调用会兜底同步
+      }
+    }
 
     const mcpResolved = isPlanMode
       ? { toolDefinitions: [] as LLMToolDefinition[], routeMap: new Map() }
@@ -2431,17 +2474,17 @@ export async function executeGenerationStream(
       if (overSoftBudget && !budgetReminderInjected && stepIndex > 1) {
         budgetReminderInjected = true;
         pushAgentGuidance(
-          '【预算收敛提醒】当前累计 Token 已触及 120k 软上限，请停止进一步探索，立刻完成必要代码修改、执行 verify_build 预检并直接输出简明总结结束。',
+          `【预算收敛提醒】当前累计 Token 已触及 ${Math.round(AGENT_SOFT_TOKEN_BUDGET / 1000)}k 软上限，请停止进一步发散探索，立刻完成必要代码修补、执行 verify_build 预检并直接输出简明总结结束。`,
         );
       }
 
       // 事中节奏纠偏（仅非 Plan 模式）
       if (!isPlanMode) {
-        // 1. 防前期过度探索：第 4 步仍未写入任何代码时强纠偏
-        if (stepIndex === 4 && !workspace.hasChanges() && !earlyExploreNudgeInjected) {
+        // 1. 防前期过度空转：放宽至第 6 步仍未写入任何代码时提醒（给前 5 步留足查文档、装包、拉素材空间）
+        if (stepIndex === 6 && !workspace.hasChanges() && !earlyExploreNudgeInjected) {
           earlyExploreNudgeInjected = true;
           pushAgentGuidance(
-            '【节奏纠偏提醒】前 4 轮尚未写入任何代码，请停止继续探索，立刻开始编写核心页面与组件代码。',
+            '【节奏纠偏提醒】前 6 轮尚未写入源码文件，请在完成必要的环境/素材准备后立即编写核心页面与组件代码。',
           );
         }
 
@@ -2470,7 +2513,10 @@ export async function executeGenerationStream(
         }
       }
 
-      // 保全 Prompt Cache：常规步骤严禁原地改写早期消息；仅在上下文超过 80k Token 阈值时安全折叠中间旧工具输出一次
+      // 始终保留最近 2 轮浏览器自检截图的原始像素，自动清理更早期调试截图以免撑爆多模态上下文
+      pruneOldToolImagesInPlace(agentMessages, 2);
+
+      // 保全 Prompt Cache：常规步骤严禁原地改写早期消息；仅在上下文超过阈值时安全折叠中间旧工具输出一次
       const estimatedContextTokens = estimateAgentContextTokens(
         agentSystemPrompt,
         agentMessages,
@@ -2950,6 +2996,7 @@ export async function executeGenerationStream(
                 });
               }
 
+              let liveCriticImages: LLMAttachmentImage[] = [];
               let criticRes: RenderCriticResult;
               if (workspaceSandboxManager.getEngineMode() === 'workspace') {
                 const liveSb = await workspaceSandboxManager.ensureLivePreview({
@@ -2965,16 +3012,32 @@ export async function executeGenerationStream(
                 if (liveSb.status === 'running' && liveSb.previewUrl) {
                   const live = await inspectLivePreviewUrl({
                     baseUrl: liveSb.previewUrl,
+                    runId,
+                    mode: 'audit',
                     includeTablet: true,
                     includeMobile: true,
                     visionTarget: latestSiteOps.enableRenderCriticVision ? criticVisionTarget : null,
                     userPrompt: request.prompt,
                     signal: abortController.signal,
                   });
-                  const toVp = (vp: typeof live.desktop) =>
+                  if (mainLoopSupportsVision && live.screenshots.length > 0) {
+                    liveCriticImages = live.screenshots
+                      .filter((s) => Boolean(s.base64))
+                      .slice(0, 3)
+                      .map((s, idx) => ({
+                        id: `critic-r${criticRoundIndex}-${idx}`,
+                        name: `${s.label}.jpg`,
+                        mimeType: s.mimeType || 'image/jpeg',
+                        base64: s.base64,
+                      }));
+                  }
+                  const toVp = (
+                    vp: typeof live.desktop,
+                    vpName: 'desktop' | 'tablet' | 'mobile',
+                  ) =>
                     vp
                       ? {
-                          viewport: vp.viewport,
+                          viewport: vpName,
                           width: vp.width,
                           height: vp.height,
                           rootHeight: vp.rootHeight,
@@ -3003,9 +3066,9 @@ export async function executeGenerationStream(
                     skipReason: live.skipReason,
                     entryFile: lastVerifyEntryFile ?? '',
                     detectedTheme: 'dark',
-                    desktop: toVp(live.desktop),
-                    tablet: toVp(live.tablet),
-                    mobile: toVp(live.mobile),
+                    desktop: toVp(live.desktop, 'desktop'),
+                    tablet: toVp(live.tablet, 'tablet'),
+                    mobile: toVp(live.mobile, 'mobile'),
                     p0Issues: live.p0Issues,
                     axeViolationCount: axeCount,
                     vision: live.vision,
@@ -3147,6 +3210,7 @@ export async function executeGenerationStream(
                 agentMessages.push({
                   role: 'user',
                   content: formatRenderCriticFeedbackMessage(criticRes),
+                  ...(liveCriticImages.length > 0 ? { images: liveCriticImages } : {}),
                 });
                 hasRunVerifySinceLastEdit = false;
                 lastStepStillWorking = true;
@@ -3173,6 +3237,8 @@ export async function executeGenerationStream(
       let stepExecutedQuestion = false;
       let stepLoadedNewSkill = false;
       let stepGeneratedMedia = false;
+      let stepRanDiagnosticTool = false;
+      const stepDiagnosticParts: string[] = [];
       let pausedForQuestion = false;
       const stepProse = (
         step1Parser ? step1Parser.getExplanationText() : activeState.currentStepProse
@@ -3239,9 +3305,11 @@ export async function executeGenerationStream(
                 workspace,
                 frontendStack,
                 backendStack,
+                runId,
                 sessionId: session.id,
                 messageId: assistantMessage.id,
                 ownerId,
+                executionSupportsVision: mainLoopSupportsVision,
                 allowUserSkillScripts,
                 availableSkillSlugs: catalogSlugs,
                 loadedStyleSkills,
@@ -3541,9 +3609,11 @@ export async function executeGenerationStream(
                   workspace,
                   frontendStack,
                   backendStack,
+                  runId,
                   sessionId: session.id,
                   messageId: assistantMessage.id,
                   ownerId,
+                  executionSupportsVision: mainLoopSupportsVision,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
                   loadedStyleSkills,
@@ -3576,6 +3646,12 @@ export async function executeGenerationStream(
               }
               if (registerGeneratedImageAssets(toolRes.generatedImageAssets)) {
                 stepGeneratedMedia = true;
+              }
+              if (call.name === 'web_search' || call.name === 'fetch_url') {
+                stepRanDiagnosticTool = true;
+                stepDiagnosticParts.push(
+                  `${call.name}:${JSON.stringify(argsPreview).slice(0, 120)}:${toolRes.ok}`,
+                );
               }
 
               await emit({
@@ -3895,9 +3971,11 @@ export async function executeGenerationStream(
                   workspace,
                   frontendStack,
                   backendStack,
+                  runId,
                   sessionId: session.id,
                   messageId: assistantMessage.id,
                   ownerId,
+                  executionSupportsVision: mainLoopSupportsVision,
                   allowUserSkillScripts,
                   availableSkillSlugs: catalogSlugs,
                   loadedStyleSkills,
@@ -3962,6 +4040,26 @@ export async function executeGenerationStream(
               hasRunVerifySinceLastEdit = false;
               inspectPreviewState.passedSinceLastEdit = false;
               stepRanVerifyOk = false;
+              // 新建项目首次写出可执行前端入口文件时后台预热 Vite Dev Server，后续自检与 curl 免等待冷启
+              if (
+                !isPlanMode &&
+                !devServerWarmupTriggered &&
+                toolRes.fileEvent.action === 'upsert' &&
+                workspaceSandboxManager.getEngineMode() === 'workspace' &&
+                /\.(?:tsx|ts|jsx|js|vue|html)$/i.test(toolRes.fileEvent.path) &&
+                !toolRes.fileEvent.path.toLowerCase().startsWith('backend/')
+              ) {
+                devServerWarmupTriggered = true;
+                workspaceSandboxManager.warmupLivePreviewBackground({
+                  sessionId: session.id,
+                  ownerId,
+                  filesOverride: workspace.getFileMap(),
+                  frontendStack,
+                  backendStack,
+                  entryFile: lastVerifyEntryFile,
+                  title: session.title,
+                });
+              }
               const streamed = stepStreamedFiles.get(call.id);
               const alreadyStreamedExact =
                 toolRes.fileEvent.action === 'upsert' &&
@@ -4053,12 +4151,27 @@ export async function executeGenerationStream(
               durationMs: toolRes.durationMs,
             });
 
+            if (
+              call.name === 'inspect_preview' ||
+              call.name === 'run_command' ||
+              call.name === 'web_search' ||
+              call.name === 'fetch_url'
+            ) {
+              stepRanDiagnosticTool = true;
+              stepDiagnosticParts.push(
+                `${call.name}:${JSON.stringify(argsPreview).slice(0, 140)}:${toolRes.summary.slice(0, 80)}`,
+              );
+            }
+
             agentMessages.push({
               role: 'tool',
               toolCallId: call.id,
               toolName: call.name,
               content: toolRes.llmOutput,
               isError: !toolRes.ok,
+              ...(toolRes.attachedImages && toolRes.attachedImages.length > 0
+                ? { images: toolRes.attachedImages }
+                : {}),
             });
           }
         }
@@ -4081,6 +4194,9 @@ export async function executeGenerationStream(
           verifyPassed: stepRanVerifyOk,
           executedQuestion: stepExecutedQuestion,
           generatedMedia: stepGeneratedMedia,
+          ranDiagnosticTool: stepRanDiagnosticTool,
+          diagnosticActionSignature:
+            stepDiagnosticParts.length > 0 ? stepDiagnosticParts.join('|') : null,
         });
 
         // 一旦恢复有效推进，立刻彻底清除历史停滞提醒标记，避免前几步埋下的提醒在后续只读校验通过时误爆止损
@@ -4929,7 +5045,11 @@ export async function executeGenerationStream(
     );
 
     const changeSummary = workspace.getChangedSummary();
-    const accumulatedExplanation = getAccumulatedExplanation();
+    const rawAccumulatedExplanation = getAccumulatedExplanation();
+    const {
+      cleanedText: accumulatedExplanation,
+      suggestions: followUpSuggestions,
+    } = extractAndStripInlineSuggestions(rawAccumulatedExplanation);
     const versionTitle =
       artifactTitleHint ||
       (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
@@ -4939,9 +5059,13 @@ export async function executeGenerationStream(
         ? accumulatedExplanation.split('\n')[0].slice(0, 80)
         : `Agent 共变更 ${changeSummary.totalChanged} 个文件`);
 
-    const assistantContent =
+    const baseAssistantContent =
       accumulatedExplanation ||
       `已通过多步 Agent 工具链完成代码构建与编译预检，共变更 ${changeSummary.totalChanged} 个文件（新增 ${changeSummary.created.length}、修改 ${changeSummary.modified.length}、删除 ${changeSummary.deleted.length}）。`;
+    const suggestionsComment = serializeSuggestionsComment(followUpSuggestions);
+    const assistantContent = suggestionsComment
+      ? `${baseAssistantContent}\n\n${suggestionsComment}`
+      : baseAssistantContent;
 
     const created = createAiVersionAtomic(db, {
       sessionId: session.id,
@@ -5009,6 +5133,7 @@ export async function executeGenerationStream(
         continuationCount,
         canContinue,
         checkpointSummary,
+        ...(followUpSuggestions.length > 0 ? { followUpSuggestions } : {}),
       },
     });
   } catch (err) {
@@ -5105,6 +5230,7 @@ export async function executeGenerationStream(
       );
     }
 
+    runBrowserSessionManager.closeSessionSync(runId);
     sessionLock.release(session.id, abortController);
     activeRunRegistry.markFinished(runId, finalStatus);
   }

@@ -41,6 +41,10 @@ type AnthropicSystemBlock = {
   cache_control?: AnthropicCacheControl;
 };
 
+type AnthropicToolResultInnerBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } };
+
 type AnthropicContentBlock =
   | { type: 'text'; text: string; cache_control?: AnthropicCacheControl }
   | {
@@ -58,7 +62,7 @@ type AnthropicContentBlock =
   | {
       type: 'tool_result';
       tool_use_id: string;
-      content: string;
+      content: string | AnthropicToolResultInnerBlock[];
       is_error?: boolean;
       cache_control?: AnthropicCacheControl;
     };
@@ -152,8 +156,13 @@ function attachCacheControlToMessage(msg: AnthropicMessage): boolean {
     if (block.type === 'text' && block.text.trim().length === 0) {
       continue;
     }
-    if (block.type === 'tool_result' && !String(block.content ?? '').trim()) {
-      continue;
+    if (block.type === 'tool_result') {
+      if (typeof block.content === 'string' && !block.content.trim()) {
+        continue;
+      }
+      if (Array.isArray(block.content) && block.content.length === 0) {
+        continue;
+      }
     }
     msg.content[i] = {
       ...block,
@@ -281,13 +290,27 @@ function convertAgentMessagesToAnthropic(
         raw.push({ role: 'assistant', content: blocks });
       }
     } else {
+      const hasImages = Boolean(msg.images && msg.images.length > 0 && !stripImages);
+      const toolResultContent: string | AnthropicToolResultInnerBlock[] = hasImages
+        ? [
+            { type: 'text', text: msg.content || '(tool screenshot attached)' },
+            ...msg.images!.map((img) => ({
+              type: 'image' as const,
+              source: {
+                type: 'base64' as const,
+                media_type: img.mimeType,
+                data: img.base64,
+              },
+            })),
+          ]
+        : msg.content;
       raw.push({
         role: 'user',
         content: [
           {
             type: 'tool_result',
             tool_use_id: msg.toolCallId,
-            content: msg.content,
+            content: toolResultContent,
             ...(msg.isError ? { is_error: true } : {}),
           },
         ],

@@ -52,7 +52,17 @@ const NPM_INSTALL_TIMEOUT_MS = 90_000;
 const DEFAULT_PRIMARY_REGISTRY = 'https://registry.npmmirror.com';
 const FALLBACK_PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 const DEPS_HASH_FILENAME = '.snapbuild-deps-hash';
-const SKIP_SYNC_DIRS = new Set(['node_modules', 'dist', '.git', '.vite', '__pycache__', '.venv']);
+const SKIP_SYNC_DIRS = new Set([
+  'node_modules',
+  'dist',
+  '.git',
+  '.vite',
+  '.snapbuild',
+  '__pycache__',
+  '.venv',
+]);
+const DEV_LOG_REL_PATH = '.snapbuild/dev.log';
+const MAX_DEV_LOG_BYTES = 256 * 1024;
 const TEXT_SOURCE_EXTS = new Set([
   '.tsx',
   '.ts',
@@ -171,20 +181,31 @@ async function waitForPortOpen(port: number, timeoutMs: number): Promise<boolean
 }
 
 function killProcessTree(proc: ChildProcess | null | undefined): void {
-  if (!proc || proc.killed) return;
+  if (!proc) return;
   try {
-    if (process.platform === 'win32' && proc.pid) {
-      execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
-        stdio: 'ignore',
-        timeout: 4000,
-        windowsHide: true,
-      });
-    } else {
-      proc.kill('SIGKILL');
+    if (!proc.killed) {
+      if (process.platform === 'win32' && proc.pid) {
+        execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          timeout: 4000,
+          windowsHide: true,
+        });
+      } else {
+        proc.kill('SIGKILL');
+      }
     }
   } catch {
     try {
       proc.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  } finally {
+    try {
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
+      proc.stdin?.destroy();
+      proc.unref();
     } catch {
       // ignore
     }
@@ -1100,6 +1121,135 @@ export class WorkspaceSandboxManager {
     if (inst.logs.length > MAX_LOG_ENTRIES) {
       inst.logs.splice(0, inst.logs.length - MAX_LOG_ENTRIES);
     }
+    try {
+      const logPath = path.join(inst.workDir, DEV_LOG_REL_PATH);
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      const ts = new Date(entry.ts).toISOString();
+      const line = `[${ts}] [${entry.source}/${entry.stream}] ${entry.text}\n`;
+      if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_DEV_LOG_BYTES) {
+        const tail = fs.readFileSync(logPath, 'utf8').slice(-Math.floor(MAX_DEV_LOG_BYTES / 2));
+        fs.writeFileSync(logPath, tail + line, 'utf8');
+      } else {
+        fs.appendFileSync(logPath, line, 'utf8');
+      }
+    } catch {
+      // 日志落盘失败不影响主流程
+    }
+  }
+
+  /**
+   * 实时单文件磁盘直写（供 VirtualWorkspace Disk-First Write-Through 调用，立刻触发 Vite HMR）。
+   */
+  writeWorkspaceFileDirect(sessionId: string, relPath: string, content: string): void {
+    const workDir = this.getSessionWorkDir(sessionId);
+    let cleanRel: string;
+    try {
+      cleanRel = sanitizeFilePath(relPath);
+    } catch {
+      return;
+    }
+    const dest = path.resolve(workDir, cleanRel);
+    if (!isPathInsideDir(dest, workDir)) return;
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content, 'utf8');
+  }
+
+  /**
+   * 实时单文件磁盘删除（供 VirtualWorkspace Disk-First Write-Through 调用）。
+   */
+  deleteWorkspaceFileDirect(sessionId: string, relPath: string): void {
+    const workDir = this.getSessionWorkDir(sessionId);
+    let cleanRel: string;
+    try {
+      cleanRel = sanitizeFilePath(relPath);
+    } catch {
+      return;
+    }
+    const dest = path.resolve(workDir, cleanRel);
+    if (!isPathInsideDir(dest, workDir)) return;
+    try {
+      if (fs.existsSync(dest)) fs.unlinkSync(dest);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * 读取工作区持久化开发服务日志（.snapbuild/dev.log）尾部，便于 Agent 排查 Vite / 后端异常。
+   */
+  readDevLogTail(sessionId: string, maxLines = 120): string {
+    const workDir = this.getSessionWorkDir(sessionId);
+    const logPath = path.join(workDir, DEV_LOG_REL_PATH);
+    if (!fs.existsSync(logPath)) return '';
+    try {
+      const content = fs.readFileSync(logPath, 'utf8');
+      const lines = content.split(/\r?\n/).filter(Boolean);
+      return lines.slice(-Math.max(1, Math.min(300, maxLines))).join('\n');
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 查询指定会话当前是否已有热运行的开发服务器（不触发启动），用于告知 run_command 可直连地址。
+   */
+  getRunningPreviewInfo(sessionId: string): {
+    status: WorkspaceSandboxStatus;
+    previewUrl: string | null;
+    vitePort: number | null;
+    backendPort: number | null;
+    devLogPath: string;
+  } | null {
+    const inst = this.instances.get(sessionId);
+    if (!inst || inst.status !== 'running' || !inst.vitePort) return null;
+    const urls = this.buildPreviewUrls(inst);
+    return {
+      status: inst.status,
+      previewUrl: urls.previewUrl,
+      vitePort: inst.vitePort,
+      backendPort: inst.backendPort,
+      devLogPath: DEV_LOG_REL_PATH,
+    };
+  }
+
+  private readonly warmupInFlight = new Set<string>();
+
+  /**
+   * 后台静默预热 Vite Dev Server（不阻塞主循环，去重防并发重复拉起），让 Agent 写码期间即享热服务与 HMR。
+   */
+  warmupLivePreviewBackground(params: {
+    sessionId: string;
+    ownerId: string;
+    filesOverride: Map<string, string>;
+    frontendStack: FrontendStack;
+    backendStack: BackendStack;
+    entryFile?: string | null;
+    title?: string;
+  }): void {
+    if (this.getEngineMode() !== 'workspace') return;
+    const existing = this.instances.get(params.sessionId);
+    if (existing && existing.status === 'running' && existing.isViteAlive?.()) {
+      return;
+    }
+    if (this.warmupInFlight.has(params.sessionId)) {
+      return;
+    }
+    this.warmupInFlight.add(params.sessionId);
+    void this.ensureLivePreview({
+      sessionId: params.sessionId,
+      ownerId: params.ownerId,
+      filesOverride: params.filesOverride,
+      frontendStack: params.frontendStack,
+      backendStack: params.backendStack,
+      entryFile: params.entryFile,
+      title: params.title,
+    })
+      .catch(() => {
+        // 后台预热失败不抛出未捕获异常，后续 inspect_preview 会显式返回错误详情
+      })
+      .finally(() => {
+        this.warmupInFlight.delete(params.sessionId);
+      });
   }
 
   private buildPreviewUrls(inst: ManagedWorkspaceSandbox): {

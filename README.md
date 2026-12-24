@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.26.0**
+- 🏷️ 当前版本：**v0.27.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每个会话拥有独立的真实磁盘工作区（标准 Vite + React/Vue/HTML + 可选 Node/FastAPI/Go 后端工程）与可插拔运行引擎（Docker 容器优先、本机受控进程降级、预留云沙箱扩展），Agent 通过 5 大通用原语（真实文件系统、受控 `run_command` 终端、`web_search` / `fetch_url`、直连实时预览 URL 的无头 Chrome `inspect_preview`、以及落盘 `public/assets/` 的通用媒体工具）完成端到端开发、真实 `tsc --noEmit` + `vite build` 校验与三视口实机自检；同时支持 Figma 级设计直调、Theme Studio 全局换肤、交互式 Terminal & 服务日志、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -82,11 +82,11 @@ SnapBuild 全面对标 v0.dev 的真实沙箱底座与 Agent 工程范式。每�
 - **AI 视觉媒体素材引擎**：后台可独立配置 AI 生图（OpenAI Images 兼容接口）与真实图库检索（Unsplash / Pexels）；Agent 可调用 `generate_image` 与 `search_stock_image` 工具自动获取、校验并持久化真实图片为 `/__snap_asset__/...`，未配置时平滑回退离线占位图 `/placeholder.svg`，杜绝外链破图与裸 Emoji 充当大图。
 - **视觉组合桥接**：可为不支持看图的纯文本模型组合一个「视觉 / 多模态理解模型」。上传图片时先由视觉模型解析布局、配色与组件，再把解析结果交给下游模型构建。
 
-### 6. Agent 工具调用、视觉自审（Render Critic）与 Fast Apply
+### 6. Agent 工具调用、有状态实机调试与多模态闭环
 
-- **多步工具调用、实时浏览器自检（`inspect_preview`）与 Fast Apply**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改（`patch_file`、`multi_patch_file`、`replace_lines`）、删除文件、构建校验、加载 Skill、生图/搜图/下载公开贴图（`fetch_media_asset`）以及**主动真机浏览器三视口交互自检（`inspect_preview`）**等内置工具，可在交付前直接驱动无头 Chrome（SwiftShader WebGL）验证桌面/平板/手机渲染、点击按钮、拖动滑块与拖拽 3D 画布并获取像素级视觉修补反馈。
-- **品类成品蓝图、通用专业引擎路由与自动技能挂载**：无论单模型、双模型还是报错自动修复（Auto-Heal），均自动回溯会话核心意图并匹配 **12 大领域蓝图**（含 6 大专业引擎蓝图：3D WebGL 空间与数字地球、交互地理地图、K 线金融可视化终端、节点编排与知识图谱、2D 物理粒子画布、Web Audio 音频合成器，以及 6 大商业站点/工具蓝图）；专业引擎场景首轮自动挂载 `interactive-3d-and-canvas` 技能并切换全视口沉浸主舞台与悬浮 HUD 构图，消费/内容视觉场景自动并行预生成 2~3 张高清真实摄影图（强制 45 秒预拉图硬超时保护，且杜绝仅落盘样式壳触发异常）。
-- **编译预检与服务端三视口真机视觉交互自审（Render Critic · 支持 SwiftShader WebGL）**：服务端原生 `esbuild` 在 `verify_build` 阶段同步预热动态 npm 依赖缓存并执行 **10 项静态成品与技术真实性门禁**；通过后在启用 SwiftShader 软渲染 WebGL 的无头 Chrome 中执行桌面（1440×900）、平板（768×1024）与移动（390×844）三视口渲染 + 控制台错误/WebGL 警告/原生滚动条检测 + 自动交互冒烟测试（点击按钮、调节滑块、拖拽画布）+ `axe-core` WCAG 审计，多模态视觉模型按 v0.dev 7 条铁律一票否决红线打分（严拒 3D 简陋色块、背光黑球、生硬蓝环与移动端遮挡），发现硬伤自动触发最多 2 轮静默定向修补。
+- **持久化有状态浏览器（`inspect_preview`）与主模型直接看图**：同一任务内复用单个无头 Chrome（SwiftShader WebGL）会话，支持 `mode="audit"`（三视口完整体检 + `@e1/@e2` 元素树 + `canvases` 缓冲明细）与 `mode="step"`（保留当前页面现场原地执行 `eval`、`click`、`fill`、`drag` 真实 CDP 拖拽、`viewport`、`reload`、`screenshot`、`console`）；执行模型支持视觉时实拍截图直接以多模态方式回传给主编码模型自主定位画面与交互问题（纯文本模型自动降级走旁路视觉评审），同时自动裁剪过旧调试截图仅保留最近 2 轮以控制上下文开销。
+- **磁盘优先实时直写与热开发服务**：工作区文件改动（`write_file`/`patch_file`/`multi_patch_file`/`replace_lines`/`delete_file`）实时直写磁盘驱动 Vite HMR，支持后台预热 Dev Server 与持久化日志 `.snapbuild/dev.log`（Agent 可直接 `read_file({ path: ".snapbuild/dev.log" })` 排查构建与服务异常）。
+- **抗误杀进度追踪与充裕调试预算**：将递进式浏览器排查、命令行验证与公网查证纳入有效推进信号，仅拦截原地重复打转，默认放宽单次构建步数与 Token 预算；新建工程默认开启 TypeScript `strict: true` 与非阻塞中英文字体栈，交付完成后支持在对话流中直接展示可点击的后续追问建议芯片。
 - **实时轨迹**：对话中展示 Agent 的思考过程、工具调用步骤、校验结果、耗时与 Token 用量，并可展开查看。
 - **人工审批**：Skill 脚本与 MCP 工具的执行可按策略弹出内联审批卡片，由用户确认后执行。
 - **断线续传与后台续跑**：生成过程通过 SSE 推送；网络波动或刷新页面后会自动从断点续传进度。

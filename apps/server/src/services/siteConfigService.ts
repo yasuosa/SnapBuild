@@ -12,12 +12,12 @@ import { AppError } from '../utils/httpError.js';
 
 export const SITE_OPS_CONFIG_KEY = 'site_ops_config';
 export const MIN_AGENT_STEPS = 4;
-export const MAX_AGENT_STEPS_LIMIT = 20;
+export const MAX_AGENT_STEPS_LIMIT = 30;
 export const MIN_AUTO_CONTINUATIONS = 0;
 export const MAX_AUTO_CONTINUATIONS = 3;
-export const MAX_TOTAL_AGENT_STEPS_LIMIT = 40;
+export const MAX_TOTAL_AGENT_STEPS_LIMIT = 60;
 export const MIN_AGENT_DURATION_SEC = 120;
-export const MAX_AGENT_DURATION_SEC = 600;
+export const MAX_AGENT_DURATION_SEC = 900;
 export const MAX_GENERATE_RATE_LIMIT_PER_MIN = 120;
 export const MAX_ANNOUNCEMENT_TEXT_LEN = 300;
 export const MAX_DAILY_RUN_LIMIT = 10_000;
@@ -39,10 +39,10 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   },
   allowPublicShares: true,
   allowStdioMcp: true,
-  maxAgentSteps: 12,
-  maxAutoContinuations: 1,
-  maxTotalAgentSteps: 24,
-  maxAgentDurationSec: 420,
+  maxAgentSteps: 18,
+  maxAutoContinuations: 2,
+  maxTotalAgentSteps: 40,
+  maxAgentDurationSec: 480,
   generateRateLimitPerMin: 0,
   requireLogin: true,
   allowUserRegistration: true,

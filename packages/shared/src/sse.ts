@@ -226,6 +226,7 @@ export type GenerateSSEEvent =
         continuationCount?: number;
         canContinue?: boolean;
         checkpointSummary?: AgentRunCheckpointSummary | null;
+        followUpSuggestions?: string[];
       };
     }
   | {

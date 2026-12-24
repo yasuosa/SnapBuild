@@ -157,15 +157,25 @@ export interface ReplaceLinesResult {
   newContent: string;
 }
 
+export interface WorkspaceDiskMirror {
+  onWriteFile?: (relPath: string, content: string) => void;
+  onDeleteFile?: (relPath: string) => void;
+}
+
 /**
- * 内存虚拟工作区：从基准版本拷贝文件集，支持 Agent 多步读/搜/写/局部修补/删除，
- * 所有写操作均经过安全路径清洗与单文件 200KB / 40 文件上限校验，全程零宿主落盘。
+ * 工作区文件管理层：从基准版本初始化并维护变更追踪，支持绑定磁盘直写镜像（Disk-First Write-Through），
+ * 让每次 write/patch/delete 实时落盘驱动 Vite HMR，同时保留版本快照与回滚兼容。
  */
 export class VirtualWorkspace {
   private readonly initialFiles = new Map<string, string>();
   private readonly files = new Map<string, string>();
+  private diskMirror: WorkspaceDiskMirror | null = null;
 
-  constructor(baseFiles: Array<{ path: string; content: string }> = []) {
+  constructor(
+    baseFiles: Array<{ path: string; content: string }> = [],
+    diskMirror: WorkspaceDiskMirror | null = null,
+  ) {
+    this.diskMirror = diskMirror;
     for (const file of baseFiles) {
       try {
         const cleanPath = sanitizeFilePath(file.path);
@@ -175,6 +185,28 @@ export class VirtualWorkspace {
       } catch {
         // 忽略基准数据中可能存在的异常路径
       }
+    }
+  }
+
+  setDiskMirror(mirror: WorkspaceDiskMirror | null): void {
+    this.diskMirror = mirror;
+  }
+
+  private mirrorWrite(cleanPath: string, content: string): void {
+    if (!this.diskMirror?.onWriteFile) return;
+    try {
+      this.diskMirror.onWriteFile(cleanPath, content);
+    } catch {
+      // 磁盘镜像异常不阻断主工作区逻辑，后续 sync 会兜底对齐
+    }
+  }
+
+  private mirrorDelete(cleanPath: string): void {
+    if (!this.diskMirror?.onDeleteFile) return;
+    try {
+      this.diskMirror.onDeleteFile(cleanPath);
+    } catch {
+      // ignore
     }
   }
 
@@ -317,7 +349,7 @@ export class VirtualWorkspace {
     const sizeBytes = Buffer.byteLength(text, 'utf8');
     if (sizeBytes > MAX_FILE_BYTES) {
       throw new Error(
-        `文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+        `文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 ${Math.round(MAX_FILE_BYTES / 1024)}KB 上限`,
       );
     }
 
@@ -327,6 +359,7 @@ export class VirtualWorkspace {
     }
 
     this.files.set(cleanPath, text);
+    this.mirrorWrite(cleanPath, text);
     return {
       path: cleanPath,
       action: existed ? 'updated' : 'created',
@@ -383,10 +416,11 @@ export class VirtualWorkspace {
         const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
         if (sizeBytes > MAX_FILE_BYTES) {
           throw new Error(
-            `patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+            `patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 ${Math.round(MAX_FILE_BYTES / 1024)}KB 上限`,
           );
         }
         this.files.set(cleanPath, updatedContent);
+        this.mirrorWrite(cleanPath, updatedContent);
         return {
           path: cleanPath,
           matchedLine: fuzzyHit.matchedLine,
@@ -440,11 +474,12 @@ export class VirtualWorkspace {
     const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
     if (sizeBytes > MAX_FILE_BYTES) {
       throw new Error(
-        `patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+        `patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 ${Math.round(MAX_FILE_BYTES / 1024)}KB 上限`,
       );
     }
 
     this.files.set(cleanPath, updatedContent);
+    this.mirrorWrite(cleanPath, updatedContent);
     return {
       path: cleanPath,
       matchedLine,
@@ -559,11 +594,12 @@ export class VirtualWorkspace {
     const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
     if (sizeBytes > MAX_FILE_BYTES) {
       throw new Error(
-        `multi_patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+        `multi_patch_file 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 ${Math.round(MAX_FILE_BYTES / 1024)}KB 上限`,
       );
     }
 
     this.files.set(cleanPath, updatedContent);
+    this.mirrorWrite(cleanPath, updatedContent);
     return {
       path: cleanPath,
       appliedCount: byStart.length,
@@ -622,11 +658,12 @@ export class VirtualWorkspace {
     const sizeBytes = Buffer.byteLength(updatedContent, 'utf8');
     if (sizeBytes > MAX_FILE_BYTES) {
       throw new Error(
-        `replace_lines 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 200KB 上限`,
+        `replace_lines 后文件 ${cleanPath} 大小为 ${Math.ceil(sizeBytes / 1024)}KB，超过单文件 ${Math.round(MAX_FILE_BYTES / 1024)}KB 上限`,
       );
     }
 
     this.files.set(cleanPath, updatedContent);
+    this.mirrorWrite(cleanPath, updatedContent);
     return {
       path: cleanPath,
       startLine: start,
@@ -641,6 +678,9 @@ export class VirtualWorkspace {
   deleteFile(rawPath: string): { path: string; deleted: boolean } {
     const cleanPath = sanitizeFilePath(rawPath);
     const deleted = this.files.delete(cleanPath);
+    if (deleted) {
+      this.mirrorDelete(cleanPath);
+    }
     return { path: cleanPath, deleted };
   }
 

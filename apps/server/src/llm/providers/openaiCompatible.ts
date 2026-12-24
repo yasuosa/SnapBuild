@@ -112,7 +112,29 @@ function convertAgentMessagesToOpenAI(
   stripImages = false,
 ): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
+  let pendingToolImages: LLMAttachmentImage[] = [];
+
+  // OpenAI Chat Completions 的 role=tool 仅接受纯文本，因此将同一批工具结果产出的截图紧跟在该批 tool 消息之后以 user 多模态消息注入
+  const flushPendingToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    if (!stripImages) {
+      const labels = pendingToolImages.map((img) => img.name).join('、');
+      out.push({
+        role: 'user',
+        content: formatOpenAiUserContent(
+          `[浏览器实时自检实拍截图：${labels}。请直接结合画面像素、布局、渲染效果与上述工具返回的 DOM/控制台数据判断是否需要继续排查或修补。]`,
+          pendingToolImages,
+          false,
+        ),
+      });
+    }
+    pendingToolImages = [];
+  };
+
   for (const msg of messages) {
+    if (msg.role !== 'tool') {
+      flushPendingToolImages();
+    }
     if (msg.role === 'user') {
       out.push({
         role: 'user',
@@ -141,8 +163,12 @@ function convertAgentMessagesToOpenAI(
         tool_call_id: msg.toolCallId,
         content: msg.content,
       });
+      if (msg.images && msg.images.length > 0 && !stripImages) {
+        pendingToolImages.push(...msg.images);
+      }
     }
   }
+  flushPendingToolImages();
   return out;
 }
 
@@ -589,7 +615,10 @@ export const openaiCompatiblePlugin: LLMProviderPlugin = {
       rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' ? rawEffort : null;
 
     const hasImages = req.messages.some(
-      (m) => m.role === 'user' && Array.isArray(m.images) && m.images.length > 0,
+      (m) =>
+        (m.role === 'user' || m.role === 'tool') &&
+        Array.isArray(m.images) &&
+        m.images.length > 0,
     );
     const openaiTools = req.tools.map((t) => ({
       type: 'function',
