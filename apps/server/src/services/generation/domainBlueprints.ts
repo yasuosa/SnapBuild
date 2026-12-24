@@ -43,7 +43,7 @@ const DOMAIN_RECIPES: Record<DomainBlueprintId, DomainExecutionRecipe> = {
     label: '3D WebGL 空间交互 / 数字地球 / 天体 / 3D 模型展台',
     isEngineDriven: true,
     recommendedEngine:
-      '`three` + `three/examples/jsm/controls/OrbitControls`（实时 WebGL 3D 渲染、着色器与轨道相机）',
+      '`three` + `three/examples/jsm/controls/OrbitControls` + 内置离线 NASA 2K 真实卫星贴图（`/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`、`earth-topology.png`）+ 自定义 GLSL 昼夜/大气散射着色器',
     techAuthenticitySpec: {
       label: '3D / WebGL 空间交互应用',
       requiredSignals: [
@@ -51,37 +51,35 @@ const DOMAIN_RECIPES: Record<DomainBlueprintId, DomainExecutionRecipe> = {
         /\bgetContext\s*\(\s*['"](?:webgl|webgl2|experimental-webgl)['"]/,
       ],
       guidance:
-        '请立即改用真实 3D WebGL 引擎（优先 `import * as THREE from "three"` 与 `import { OrbitControls } from "three/examples/jsm/controls/OrbitControls"`）在全视口 `<canvas>` 中构建真实 3D 球体/模型、程序化 `THREE.CanvasTexture`、大气菲涅耳着色器、深空星场与轨道交互，严禁使用平面 `<img>` 加 CSS 旋转冒充 3D。',
+        '请立即改用真实 3D WebGL 引擎（优先 `import * as THREE from "three"` 与 `import { OrbitControls } from "three/examples/jsm/controls/OrbitControls"`）在全视口 `<canvas>` 中构建真实 3D 球体/模型；若构建 3D 地球，**必须加载内置 NASA 卫星贴图 `/sandbox/textures/earth-day.jpg`、`/sandbox/textures/earth-night.jpg`、`/sandbox/textures/earth-clouds.png`、`/sandbox/textures/earth-water.png` 并配合自定义 GLSL 昼夜分界与柔和大气散射着色器**，严禁用平面 `<img>` 或简陋绿色椭圆/多边形敷衍。',
     },
     expectsRealPhotography: false,
     recommendedTheme: 'dark',
     heroComposition:
-      '全视口（100vh / h-screen w-screen overflow-hidden）沉浸式 WebGL 3D 主舞台占据 100% 画布，四周以克制半透明毛玻璃悬浮 HUD 承载标题、视角预设、图层开关与实时遥测信息，绝不做成上下滚动的普通营销官网，也不把 3D 塞进一个小方框卡片。',
+      '全视口（`h-screen w-screen overflow-hidden`）深空编辑部风格 WebGL 3D 主舞台：桌面宽屏下地球处于优雅居中略偏右视觉重心（完整展现球体与柔和大气光晕，绝不裁切或推挤到角落），左上角极简遥测标识、右上角轻量状态徽章、左下角大号编辑部中文主标题与简短交互说明、右下角紧凑深色毛玻璃控制坞（自转/云层/复位视角 + 太阳方位角度滑块），移动端地球居中、控制坞精简不遮挡主体、零原生滚动条。',
     mandatoryModules: [
-      '全视口真实 `THREE.WebGLRenderer` + `PerspectiveCamera` + `OrbitControls` 3D 渲染引擎（开启阻尼拖拽旋转、滚轮缩放、`ResizeObserver` 响应尺寸变化、设备像素比限制 `Math.min(dpr, 2)` 及卸载时完整 `dispose()` 资源回收）',
-      '离线 100% 可靠的高精度矢量地球贴图与光影管线（制作 3D 地球时，**必须**导入 `world-atlas/countries-110m.json`、`topojson-client` 与 `d3-geo`，用 `geoEquirectangular().fitSize([2048, 1024], land)` 将真实 110m 精度世界大洲与海岸线绘制到离屏 `2048×1024` `<canvas>` 生成 `THREE.CanvasTexture`，并叠加地形渐变、国界细线、极地冰盖、程序化半透明云层、自定义 GLSL `ShaderMaterial` 大气菲涅耳辉光与 `THREE.Points` 深空星场；**严禁用几个手写多边形顶点画简陋色块冒充七大洲**，也严禁依赖易 404/CORS 失败的外网图片贴图）',
-      '真实 3D 空间数据图层与交互拾取（如经纬度转 3D 球面坐标 `latLonToVector3`、12+ 个全球关键城市/地标 3D 发光标记、大圆 `QuadraticBezierCurve3` 实时航线/卫星轨道动画、以及 `THREE.Raycaster` 点击或悬停拾取）',
-      '可折叠悬浮毛玻璃控制 HUD（图层开关：云层/夜景灯光/经纬网格/航线轨道/大气层；自转速度与太阳光照角滑块；昼夜/科研/暗影视觉模式切换；全球/亚洲/欧洲/北美/极地一键平滑飞入视角预设；暂停与复位控制）',
-      '地标/对象详情遥测浮卡（点击 3D 标记或列表项平滑移动相机聚焦，并展示精确经纬度、海拔、时区、人口或轨道参数；移动端自动折叠为底部抽屉，零横向溢出）',
+      '全视口真实 `THREE.WebGLRenderer` + `PerspectiveCamera` + `OrbitControls` 3D 渲染引擎（开启 `ACESFilmicToneMapping`、阻尼拖拽旋转、滚轮缩放、双击复位、支持 `prefers-reduced-motion`、`ResizeObserver` 自适应、`Math.min(dpr, 2)` 及 WebGL 不可用优雅降级提示与卸载完整 `dispose()`）',
+      '影视级 NASA 真实卫星材质与 GLSL 昼夜分界着色器（制作 3D 地球时**必须直接通过 `THREE.TextureLoader` 加载内置离线高分贴图**：`/sandbox/textures/earth-day.jpg`（Blue Marble 白昼地表）、`/sandbox/textures/earth-night.jpg`（Black Marble 夜间城市灯火）、`/sandbox/textures/earth-water.png`（海洋高光遮罩：海白陆黑）、`/sandbox/textures/earth-topology.png`（地形凹凸）与 `/sandbox/textures/earth-clouds.png`（卫星真实云层）；编写自定义 `ShaderMaterial` 实现平滑昼夜晨昏线、太阳光照侧海洋高光反射与暗面城市金色灯光点亮，并赋予真实 23.4° 地轴倾角；**严禁用 Canvas `arc()` 或多边形手绘简陋绿色大洲**）',
+      '独立流动卫星云层球壳 + 柔和瑞利大气散射外晕 + 闪烁深空星场（云层贴图 `earth-clouds.png` 为透明通道 PNG，必须用 `tex.a * max(tex.r, max(tex.g, tex.b))` 读取平滑云团密度并按太阳方向受光；大气外晕使用 `R = 2.32, BackSide + AdditiveBlending + pow(clamp(-dot(N, V) / 0.54, 0.0, 1.0), 2.2)` 实现透视精确、最外缘归零的柔和蓝晕，**严禁出现生硬实心纯色蓝圈或方块云伪影**）',
+      '极简克制的深空编辑部 HUD 控台（右下角紧凑毛玻璃面板提供「自转」开关、「云层」开关、「复位视角」按钮及「太阳方位」实时滑块；如提供城市/地标跳转则用简洁折行胶囊或可折叠抽屉，**严禁出现带原生灰色水平滚动条的拥挤列表或空白“尚未拾取”占位盒**）',
+      '完成后务必调用 `verify_build` 并调用 `inspect_preview` 在真实无头 Chrome（SwiftShader WebGL）中验证桌面/平板/手机三视口渲染与交互控件，确认画面无瑕疵再交付',
     ],
     initialDataContract:
-      '预置 10~14 个真实全球城市/观测站/地标（精确经纬度、所属洲、时区、实时状态与指标）及 6~8 条跨洲 3D 航线/卫星轨道弧线；所有 3D 贴图由本地程序化 `CanvasTexture` 生成，零外网依赖、零破图、零静态平面假 3D 图片。',
+      '3D 地球直接挂载 5 张内置离线 NASA 公共领域贴图（`/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`、`earth-topology.png`），太阳方向向量按 `vec3(sin(rad), 0.32, cos(rad))` 计算且默认方位角 `38°`，确保首屏 65% 呈现明亮湛蓝白昼卫星地表与白云、35% 呈现黄金晨昏线与夜半球璀璨城市灯群（绝不背光黑球）；底部标题与控台采用统一 `flex-col md:flex-row` 响应式容器，保证移动端零重叠。',
     signatureInteractions: [
-      '鼠标左键拖拽 360° 自由旋转 3D 地球/模型、滚轮平滑缩放、阻尼惯性滑动，并支持双击或一键复位',
-      '点击 3D 空间中的任意发光地标（Raycaster 拾取）或 HUD 快速地标按钮，相机沿球面插值平滑飞入聚焦并展开遥测详情卡',
-      '实时调节自转速度、光照角度、开关云层/经纬网格/航线/夜景灯光图层，画面即时 60fps 反馈',
+      '鼠标/触控拖拽 360° 自由旋转、滚轮平滑缩放、双击地球平滑复位视角',
+      '拖动「太阳方位」滑块（`-180° ~ 180°`）实时转动全球晨昏线、海洋高光与夜半球城市灯光显隐',
+      '一键开关「自转」「云层」与「复位视角」，支持平滑相机复位插值与可选地标聚焦',
     ],
     fileStructureHint: [
       'src/index.css',
-      'src/data/earthData.ts',
-      'src/three/proceduralTextures.ts',
-      'src/three/EarthScene.tsx',
-      'src/components/HudOverlay.tsx',
-      'src/components/LocationDetailCard.tsx',
+      'src/three/earthShaders.ts',
+      'src/components/GlobeCanvas.tsx',
+      'src/components/EarthExperience.tsx',
       'src/App.tsx',
     ],
-    recommendedUiKit: ['button', 'badge', 'slider', 'switch', 'tabs', 'tooltip', 'sheet'],
-    recommendedMotion: ['number-ticker'],
+    recommendedUiKit: ['button', 'badge', 'slider', 'switch', 'tooltip'],
+    recommendedMotion: [],
   },
 
   geo_map: {

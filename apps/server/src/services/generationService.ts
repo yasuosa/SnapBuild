@@ -116,6 +116,7 @@ import { imageConfigService } from './imageConfigService.js';
 import { MAX_MEDIA_IMAGES_PER_RUN, MediaRunBudget } from './mediaAssetService.js';
 import {
   MAX_EXPLICIT_SKILLS,
+  loadEnabledSkillBySlug,
   readSkillBundleFile,
   resolveSkillsForGeneration,
 } from './skillService.js';
@@ -931,6 +932,24 @@ export async function executeGenerationStream(
       }
     }
 
+    // 领域意图抗遗忘解析：在自动修复（Auto-Heal）或简短跟进修改时，同步回溯会话标题与历史首轮用户需求，
+    // 防止 3D/地图/图谱/金融终端等专业引擎蓝图在报错自愈时丢失退化成普通官网。
+    const firstUserHistoryPrompt =
+      historyRows.find(
+        (m) =>
+          m.role === 'user' &&
+          m.content.trim().length >= 4 &&
+          !m.content.startsWith('请修复当前预览的控制台与运行时报错'),
+      )?.content ?? '';
+    const directDomainRecipe = resolveDomainBlueprint(request.prompt);
+    const effectiveDomainPrompt =
+      directDomainRecipe.isEngineDriven || request.errorContext?.autoHeal !== true
+        ? directDomainRecipe.id !== 'saas_landing'
+          ? request.prompt
+          : [session.title, firstUserHistoryPrompt, request.prompt].filter(Boolean).join('\n')
+        : [session.title, firstUserHistoryPrompt, request.prompt].filter(Boolean).join('\n');
+    const domainRecipe = resolveDomainBlueprint(effectiveDomainPrompt);
+
     const { explicitSkills, catalogSkills } = resolveSkillsForGeneration(
       db,
       frontendStack,
@@ -938,6 +957,21 @@ export async function executeGenerationStream(
       effectiveSkillSlugs,
       ownerId,
     );
+
+    // 专业图形/引擎驱动型应用自动挂载 interactive-3d-and-canvas 技能（零额外轮次、Auto-Heal 同样生效）
+    if (
+      domainRecipe.isEngineDriven &&
+      !explicitSkills.some((s) => s.slug === 'interactive-3d-and-canvas')
+    ) {
+      const engineSkill = loadEnabledSkillBySlug(db, 'interactive-3d-and-canvas', ownerId);
+      if (engineSkill) {
+        explicitSkills.push(engineSkill);
+        const catIdx = catalogSkills.findIndex((s) => s.slug === 'interactive-3d-and-canvas');
+        if (catIdx !== -1) {
+          catalogSkills.splice(catIdx, 1);
+        }
+      }
+    }
     const loadedStyleSkills = new Set<string>();
     const readSkillResourcePaths = new Set<string>();
     const mediaBudget = new MediaRunBudget(MAX_MEDIA_IMAGES_PER_RUN);
@@ -1128,7 +1162,6 @@ export async function executeGenerationStream(
       mentionedFilesCount: mentionedFiles.length,
       hasAttachments: Boolean(attachmentsPayload && (attachmentImages.length > 0 || attachmentTextFiles.length > 0)),
     });
-    const domainRecipe = resolveDomainBlueprint(request.prompt);
     const mediaCapabilities = imageConfigService.getCapabilities(db);
     const hasMediaServiceConfigured =
       mediaCapabilities.imageGenerationEnabled || mediaCapabilities.stockSearchEnabled;
@@ -2219,6 +2252,27 @@ export async function executeGenerationStream(
     const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 2;
     const mediaMissingGateState = { blockedOnce: false };
     const techAuthenticityGateState = { blockedOnce: false };
+    const inspectPreviewState = { calls: 0, passedSinceLastEdit: false };
+    const activeVisionTargetForTools: RenderCriticVisionTarget | null =
+      siteConfig.enableRenderCriticVision
+        ? visionTarget &&
+          visionTarget.runtime.isConfigured &&
+          visionTarget.summary.supportsVision !== false
+          ? {
+              providerId: visionTarget.providerId,
+              providerName: visionTarget.summary.providerName,
+              model: visionTarget.model,
+              runtime: visionTarget.runtime,
+            }
+          : executionTarget.summary.supportsVision !== false
+            ? {
+                providerId: executionTarget.providerId,
+                providerName: executionTarget.summary.providerName,
+                model: executionTarget.model,
+                runtime: executionTarget.runtime,
+              }
+            : null
+        : null;
     let lastStepInputTokens = 0;
     let submittedPlan: AgentPlanSummary | null = null;
     // Plan 模式多轮修订：取同一会话最近一份已完成的计划卡，供上下文注入与兜底继承
@@ -3069,8 +3123,8 @@ export async function executeGenerationStream(
           } else if (
             workspace.hasChanges() &&
             progress.lastVerifyOk === true &&
+            !inspectPreviewState.passedSinceLastEdit &&
             renderCriticRounds <= MAX_RENDER_CRITIC_AUTOFIX_ROUNDS &&
-            request.errorContext?.autoHeal !== true &&
             !abortController.signal.aborted &&
             (!isFastLocalEditTurn || renderCriticRounds > 0)
           ) {
@@ -3123,7 +3177,9 @@ export async function executeGenerationStream(
                 backendStack,
                 entryFile: lastVerifyEntryFile,
                 enableCjkFonts: latestSiteOps.enableSandboxCjkFonts,
-                userPrompt: request.prompt,
+                userPrompt: effectiveDomainPrompt,
+                includeTablet: true,
+                enableInteractiveSmoke: true,
                 enableVisionCritique: latestSiteOps.enableRenderCriticVision,
                 visionTarget: criticVisionTarget,
                 signal: abortController.signal,
@@ -3999,6 +4055,10 @@ export async function executeGenerationStream(
                     ? null
                     : (domainRecipe.techAuthenticitySpec ?? null),
                   techAuthenticityGateState,
+                  userPrompt: effectiveDomainPrompt,
+                  enableCjkFonts: siteConfig.enableSandboxCjkFonts,
+                  visionTarget: activeVisionTargetForTools,
+                  inspectPreviewState,
                 });
               }
             }
@@ -4049,6 +4109,7 @@ export async function executeGenerationStream(
 
             if (toolRes.fileEvent) {
               hasRunVerifySinceLastEdit = false;
+              inspectPreviewState.passedSinceLastEdit = false;
               stepRanVerifyOk = false;
               const streamed = stepStreamedFiles.get(call.id);
               const alreadyStreamedExact =
@@ -4916,7 +4977,15 @@ export async function executeGenerationStream(
       return 'completed';
     };
 
-    if (!workspace.hasChanges()) {
+    const hasExecutableFrontendFile = workspace.getAllFiles().some((f) => {
+      const lower = f.path.toLowerCase();
+      if (lower.startsWith('backend/')) return false;
+      if (frontendStack === 'html') return lower.endsWith('.html');
+      return /\.(?:tsx|ts|jsx|js|mjs|vue)$/i.test(lower);
+    });
+
+    // 严禁在仅预置了 src/index.css 却没有任何可执行入口源码时落盘残缺版本（根除 v1 CSS-only 引发 React #130 崩溃）
+    if (!workspace.hasChanges() || !hasExecutableFrontendFile) {
       const stopReason = determineStopReason();
       const { checkpointJson, checkpointSummary, canContinue } = buildRunCheckpointPayload(
         stopReason,

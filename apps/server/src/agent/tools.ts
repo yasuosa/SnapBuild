@@ -21,11 +21,17 @@ import { cleanParsedFileContent } from '../services/protocolParser.js';
 import { loadEnabledSkillBySlug, readSkillBundleFile } from '../services/skillService.js';
 import {
   MediaRunBudget,
+  fetchPublicMediaAsset,
   generateImageAsset,
   searchStockImages,
   type MediaAspectRatio,
   type StockOrientation,
 } from '../services/mediaAssetService.js';
+import {
+  runRenderCritic,
+  type CriticInteractionAction,
+  type RenderCriticVisionTarget,
+} from '../services/renderCriticService.js';
 import {
   verifyBuild,
   type TechAuthenticitySpec,
@@ -508,6 +514,81 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'fetch_media_asset',
+    description:
+      '从公开 HTTPS 地址安全下载真实图片或 3D PBR 贴图（如 NASA 行星贴图、jsDelivr、Poly Haven、Wikimedia 等开源资源）并落盘为同源免 CORS 签名路径 `/__snap_asset__/...`（无需配置生图 Key，支持直接用于 `<img>` 或 `THREE.TextureLoader`，内置 SSRF 校验与 10MB 限额；地球/月球贴图可直接零延迟复用 `/sandbox/textures/earth-day.jpg` 等内置资源，无需重复下载）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: '公开可访问的 HTTPS 图片或贴图直链',
+        },
+        name: {
+          type: 'string',
+          description: '可选保存文件名，例如 jupiter-map.jpg',
+        },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_preview',
+    description:
+      '在服务端真实无头 Chrome（支持 SwiftShader 软渲染 WebGL）中运行当前工作区并执行桌面/平板/手机三视口截图与交互验证：自动捕获控制台报错、WebGL 着色器警告、破损图片、原生滚动条外露、横向溢出与无障碍违规，并可选执行点击按钮、拖动滑块、拖拽 3D 画布等交互测试；若已配置视觉模型还会直接对真实渲染画面打分并给出像素级视觉修补建议。建议在 `verify_build` 通过后调用 1 次自检（单次运行最多 2 次）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        include_tablet: {
+          type: 'boolean',
+          description: '是否同时检查平板视口（768×1024），默认 true',
+        },
+        actions: {
+          type: 'array',
+          description: '可选：按顺序在桌面端执行的真实交互测试步骤（最多 6 步）；不传时自动执行按钮/滑块/画布拖拽冒烟测试',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['click', 'set_slider', 'drag_canvas', 'wait'],
+                description: '交互动作类型',
+              },
+              text: {
+                type: 'string',
+                description: 'click 时按可见按钮文案匹配（如「云层」「自转」「复位视角」）',
+              },
+              selector: {
+                type: 'string',
+                description: '可选 CSS 选择器',
+              },
+              value: {
+                type: 'number',
+                description: 'set_slider 时设置的目标数值',
+              },
+              dx: {
+                type: 'number',
+                description: 'drag_canvas 时水平拖拽像素偏移，默认 120',
+              },
+              dy: {
+                type: 'number',
+                description: 'drag_canvas 时垂直拖拽像素偏移，默认 -30',
+              },
+              ms: {
+                type: 'number',
+                description: 'wait 时等待毫秒数（50~2000）',
+              },
+            },
+            required: ['type'],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const SUBMIT_PLAN_TOOL: LLMToolDefinition = {
@@ -855,6 +936,13 @@ export interface AgentToolExecutionContext {
   mediaMissingGateState?: { blockedOnce: boolean };
   techAuthenticitySpec?: TechAuthenticitySpec | null;
   techAuthenticityGateState?: { blockedOnce: boolean };
+  userPrompt?: string;
+  enableCjkFonts?: boolean;
+  visionTarget?: RenderCriticVisionTarget | null;
+  inspectPreviewState?: {
+    calls: number;
+    passedSinceLastEdit: boolean;
+  };
 }
 
 export interface AgentToolExecutionResult {
@@ -1896,6 +1984,210 @@ export async function executeAgentTool(
             2,
           ),
           durationMs: Date.now() - start,
+        };
+      }
+
+      case 'fetch_media_asset': {
+        const rawUrl = asString(args.url).trim();
+        if (!rawUrl) {
+          throw new Error('缺少必填参数 url');
+        }
+        const name = asString(args.name).trim() || undefined;
+        const res = await fetchPublicMediaAsset(ctx.db, {
+          sessionId: ctx.sessionId ?? null,
+          ownerId: ctx.ownerId ?? null,
+          messageId: ctx.messageId ?? null,
+          url: rawUrl,
+          name,
+          signal: ctx.signal,
+          budget: ctx.mediaBudget,
+        });
+
+        if (res.ok && res.virtualUrl && res.attachmentId) {
+          const asset: LLMSessionImageAsset = {
+            id: res.attachmentId,
+            name: res.name || `asset-${res.attachmentId.slice(0, 8)}.png`,
+            relativePath: res.relativePath || `fetched-media/${res.attachmentId}.png`,
+            mimeType: res.mimeType || 'image/png',
+            sizeBytes: res.sizeBytes ?? 0,
+            width: res.width ?? null,
+            height: res.height ?? null,
+            assetUrl: res.virtualUrl,
+            isCurrentTurn: true,
+          };
+          const dims = asset.width && asset.height ? ` (${asset.width}x${asset.height})` : '';
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `已安全下载并持久化外部贴图/图片 ${asset.name}${dims}`,
+            llmOutput: JSON.stringify(
+              {
+                ok: true,
+                virtualUrl: res.virtualUrl,
+                attachmentId: res.attachmentId,
+                width: res.width ?? null,
+                height: res.height ?? null,
+                usage: `已缓存至同源本地资源库，可直接用于 <img src="${res.virtualUrl}" /> 或 new THREE.TextureLoader().load("${res.virtualUrl}")（离线预览、公开分享与导出 ZIP 均自动生效）。`,
+              },
+              null,
+              2,
+            ),
+            durationMs: Date.now() - start,
+            generatedImageAssets: [asset],
+          };
+        }
+
+        return {
+          ok: false,
+          toolName: call.name,
+          toolSource,
+          summary: `下载外部素材失败：${truncatePreview(res.error || '未知错误', 90)}`,
+          llmOutput: JSON.stringify(
+            {
+              ok: false,
+              error: res.error || '下载失败',
+              hint: '可检查链接是否可公开直达，地球/月球贴图可直接零延迟使用内置路径 /sandbox/textures/earth-day.jpg、/sandbox/textures/earth-night.jpg、/sandbox/textures/earth-clouds.png、/sandbox/textures/earth-water.png、/sandbox/textures/earth-topology.png、/sandbox/textures/moon.jpg。',
+            },
+            null,
+            2,
+          ),
+          durationMs: Date.now() - start,
+        };
+      }
+
+      case 'inspect_preview': {
+        const maxInspectCalls = 2;
+        if (ctx.inspectPreviewState && ctx.inspectPreviewState.calls >= maxInspectCalls) {
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `已达到单次运行浏览器自检上限（${maxInspectCalls} 次），请完成剩余修补后直接交付`,
+            llmOutput: `单次运行最多主动调用 ${maxInspectCalls} 次 inspect_preview（已用完）。请根据上一轮浏览器反馈完成定向修补并执行 verify_build 即可交付。`,
+            durationMs: Date.now() - start,
+          };
+        }
+        if (ctx.inspectPreviewState) {
+          ctx.inspectPreviewState.calls += 1;
+        }
+
+        const includeTablet = args.include_tablet !== false;
+        const rawActions = Array.isArray(args.actions) ? args.actions : [];
+        const actions: CriticInteractionAction[] = [];
+        for (const item of rawActions.slice(0, 6)) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const obj = item as Record<string, unknown>;
+          const type = asString(obj.type).trim();
+          if (type !== 'click' && type !== 'set_slider' && type !== 'drag_canvas' && type !== 'wait') {
+            continue;
+          }
+          actions.push({
+            type,
+            ...(typeof obj.selector === 'string' && obj.selector.trim()
+              ? { selector: obj.selector.trim().slice(0, 140) }
+              : {}),
+            ...(typeof obj.text === 'string' && obj.text.trim()
+              ? { text: obj.text.trim().slice(0, 60) }
+              : {}),
+            ...(typeof obj.value === 'number' && Number.isFinite(obj.value) ? { value: obj.value } : {}),
+            ...(typeof obj.dx === 'number' && Number.isFinite(obj.dx) ? { dx: obj.dx } : {}),
+            ...(typeof obj.dy === 'number' && Number.isFinite(obj.dy) ? { dy: obj.dy } : {}),
+            ...(typeof obj.ms === 'number' && Number.isFinite(obj.ms) ? { ms: obj.ms } : {}),
+          });
+        }
+
+        const critic = await runRenderCritic({
+          db: ctx.db,
+          files: ctx.workspace.getFileMap(),
+          frontendStack: ctx.frontendStack,
+          backendStack: ctx.backendStack,
+          enableCjkFonts: ctx.enableCjkFonts ?? true,
+          userPrompt: ctx.userPrompt,
+          includeTablet,
+          enableInteractiveSmoke: true,
+          ...(actions.length > 0 ? { actions } : {}),
+          enableVisionCritique: Boolean(ctx.visionTarget),
+          visionTarget: ctx.visionTarget ?? null,
+          signal: ctx.signal,
+        });
+
+        if (critic.skipped) {
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `宿主机未检测到无头 Chrome，已跳过实时预览自检（${critic.skipReason ?? 'skipped'}）`,
+            llmOutput: JSON.stringify(
+              { skipped: true, reason: critic.skipReason ?? 'NO_BROWSER_AVAILABLE' },
+              null,
+              2,
+            ),
+            durationMs: critic.durationMs,
+          };
+        }
+
+        if (ctx.inspectPreviewState) {
+          ctx.inspectPreviewState.passedSinceLastEdit = critic.passed;
+        }
+
+        const reportPayload = {
+          passed: critic.passed,
+          p0Issues: critic.p0Issues,
+          axeViolationCount: critic.axeViolationCount,
+          desktop: critic.desktop
+            ? {
+                rootHeight: critic.desktop.rootHeight,
+                canvasCount: critic.desktop.canvasCount ?? 0,
+                overflowPx: critic.desktop.horizontalOverflowPx,
+                nativeScrollbarsCount: critic.desktop.nativeScrollbarsCount ?? 0,
+                brokenImages: critic.desktop.brokenImages,
+                runtimeErrors: critic.desktop.runtimeErrors,
+                consoleWarnings: critic.desktop.consoleWarnings ?? [],
+                cspViolations: critic.desktop.cspViolations,
+              }
+            : null,
+          tablet: critic.tablet
+            ? {
+                rootHeight: critic.tablet.rootHeight,
+                canvasCount: critic.tablet.canvasCount ?? 0,
+                overflowPx: critic.tablet.horizontalOverflowPx,
+                brokenImages: critic.tablet.brokenImages.length,
+                runtimeErrors: critic.tablet.runtimeErrors,
+              }
+            : null,
+          mobile: critic.mobile
+            ? {
+                rootHeight: critic.mobile.rootHeight,
+                canvasCount: critic.mobile.canvasCount ?? 0,
+                overflowPx: critic.mobile.horizontalOverflowPx,
+                nativeScrollbarsCount: critic.mobile.nativeScrollbarsCount ?? 0,
+                brokenImages: critic.mobile.brokenImages,
+                runtimeErrors: critic.mobile.runtimeErrors,
+              }
+            : null,
+          interactionReport: critic.interactionReport ?? null,
+          vision: critic.vision
+            ? {
+                score: critic.vision.score,
+                summary: critic.vision.summary,
+                blockingIssues: critic.vision.blockingIssues,
+                patchInstructions: critic.vision.patchInstructions,
+              }
+            : null,
+        };
+
+        const summary = critic.passed
+          ? `实时浏览器三视口与交互自检通过${critic.vision ? `（视觉评分 ${critic.vision.score}/5）` : ''}（${critic.durationMs}ms）`
+          : `实时浏览器自检发现问题（${critic.p0Issues.length} 项硬伤${critic.vision ? `，视觉评分 ${critic.vision.score}/5` : ''}，请立即修补）`;
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary,
+          llmOutput: JSON.stringify(reportPayload, null, 2),
+          durationMs: critic.durationMs,
         };
       }
 

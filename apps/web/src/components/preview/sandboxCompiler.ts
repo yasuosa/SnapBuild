@@ -366,12 +366,30 @@ function rewritePlaceholderSvgUrls(source: string, theme: 'dark' | 'light'): str
   });
 }
 
+const BUNDLED_SANDBOX_TEXTURES_RE =
+  /(['"(`=\s]|^)\/(?:sandbox\/)?textures\/(earth-day\.jpg|earth-night\.jpg|earth-clouds\.png|earth-topology\.png|earth-water\.png|moon\.jpg)(?=['"`)?\s]|$)/gi;
+
+/**
+ * 将 `/sandbox/textures/*` 或 `/textures/*`（命中内置 NASA 公共领域贴图清单时）重写为带宿主绝对源的地址，
+ * 确保 `null` 源隔离 iframe 中的 `THREE.TextureLoader` 可零外网依赖、免 CORS 故障秒级加载。
+ */
+function rewriteSandboxStaticTextureUrls(source: string, origin: string): string {
+  if (!source.includes('textures/')) {
+    return source;
+  }
+  const safeOrigin = origin && origin !== 'null' ? origin.replace(/\/+$/, '') : '';
+  return source.replace(BUNDLED_SANDBOX_TEXTURES_RE, `$1${safeOrigin}/sandbox/textures/$2`);
+}
+
 function rewriteSandboxAssetUrls(
   source: string,
   origin: string,
   theme: 'dark' | 'light',
 ): string {
-  return rewritePlaceholderSvgUrls(rewriteVirtualAssetUrls(source, origin), theme);
+  return rewritePlaceholderSvgUrls(
+    rewriteSandboxStaticTextureUrls(rewriteVirtualAssetUrls(source, origin), origin),
+    theme,
+  );
 }
 
 const BARE_RESET_SEGMENT_RE =
@@ -547,9 +565,10 @@ function buildCspContent(
     : `'unsafe-inline' ${origin}/sandbox/ ${origin}/api/public/pkg/`;
 
   const resolvedProxy = normalizeRuntimeProxyUrl(origin, runtimeProxyBaseUrl);
+  const staticAssetConnectSrc = `${origin}/sandbox/textures/ ${origin}/api/public/assets/`;
   const connectSrc = resolvedProxy
-    ? `${resolvedProxy} ${resolvedProxy}/`
-    : `'none'`;
+    ? `${staticAssetConnectSrc} ${resolvedProxy} ${resolvedProxy}/`
+    : staticAssetConnectSrc;
 
   return [
     `default-src 'none'`,

@@ -3,7 +3,7 @@
 > 对话式 AI 代码生成与在线实时预览工作台：用自然语言描述想法，实时生成可交互的界面与应用。
 
 - 🌐 线上体验：[https://snapbuild.rpy99.top](https://snapbuild.rpy99.top)
-- 🏷️ 当前版本：**v0.24.0**
+- 🏷️ 当前版本：**v0.25.0**
 - 📜 版本开发记录：[CHANGELOG.md](./CHANGELOG.md)
 
 SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交互范式。选择目标技术栈与视觉风格后，用一句话（或语音、截图、草图、整个文件夹）描述需求，AI Agent 会通过结构化设计规划、多步工具调用、真实图片素材生成与服务端视觉自审产出多文件工程，在浏览器离线隔离沙箱中实时渲染；随后支持 Figma 级设计直调、Theme Studio 全局换肤、L2 全栈后端一键联调、GitHub 一键建仓推送、Docker 部署包导出与公开作品广场分享。
@@ -40,7 +40,7 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 ### 2. 实时预览沙箱、设计直调与双层运行态
 
 - **L1 浏览器隔离沙箱、同源动态 NPM-to-ESM 按需装包与内置组件生态**：基于 `esbuild-wasm` 在浏览器内编译，预览运行在不含 `allow-same-origin` 的隔离 iframe 中，内置内存级 `localStorage` / `sessionStorage` 安全垫片与浏览器风格导航栏（上一步 / 下一步 / 刷新 / 可编辑路径地址栏与历史步数指示）。除了零延迟内置 **26 个标准 `shadcn/ui` 组件**（`@/components/ui/*`）、**14 个开源 MIT 动效组件**（`@/components/motion/*`）以及 `three`、`echarts`、`d3`、`leaflet` 毫秒级预打包专业引擎外，全新支持**自托管同源动态 NPM-to-ESM 按需装包打包与磁盘持久化缓存（`/api/public/pkg/*`）**，可直接 `import` 任意浏览器兼容 npm 包、子路径、样式与 JSON 数据（如 `three/examples/jsm/controls/OrbitControls`、`@xyflow/react`、`@xyflow/react/dist/style.css`、`d3-geo`、`topojson-client`、`world-atlas/countries-110m.json`、`matter-js`、`tone`、`mermaid`、`katex`、`cobe`、`gsap` 等），自动共享唯一 React 19 / Three.js 单例、默认使用国内镜像并回退 npmjs、`--ignore-scripts` 隔离安装且严守同源 CSP 与 Node 服务端包安全拦截，并在 ZIP / GitHub 导出时自动写入准确 `package.json` 依赖版本。
-- **离线精选字体底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC），后台支持热开关。
+- **离线精选字体与 NASA 公共领域行星贴图底座**：内置 5 组拉丁 WOFF2 字体（Plus Jakarta Sans、Space Grotesk、Instrument Serif、Playfair Display、JetBrains Mono）与 202 片按 `unicode-range` 懒加载的离线中文字体（Noto Sans SC / Noto Serif SC）；同时随包内置 6 张高分 NASA 公共领域离线贴图（`/sandbox/textures/earth-day.jpg`、`earth-night.jpg`、`earth-clouds.png`、`earth-water.png`、`earth-topology.png`、`moon.jpg`），预览与 Render Critic 同源免 CORS 秒级加载，ZIP / GitHub 导出时自动物化至 `public/textures/`；通用场景还可通过 `fetch_media_asset` 工具安全拉取任意公开 HTTPS 图片/PBR 贴图落盘为同源 `/__snap_asset__/...`。
 - **Figma 级设计直调、Theme Studio 与一键精修**：预览顶栏支持切换「精修」「AI 点选（`Alt+I`）」「设计直调」与「主题」面板。点击「精修」可对当前版本发起一次商用成品级视觉与交互精修（自动补齐真实摄影图、修复排版对比度、丰富预置数据与克制动效）；设计直调支持 60fps 实时调节字号、色彩、间距与双击内联改文案，并通过 `path:line:col` AST 写回源码草稿；Theme Studio 支持一键切换全局主题预设、主色、圆角与字体，直接同步至 `:root` / `.dark` CSS 变量。
 - **L2 全栈后端实时运行态**：针对 Node TS（Hono）/ Python（FastAPI）/ Go（Gin）全栈项目，支持一键拉起真实后端服务（优先 Docker 容器隔离，回退本机受控回环子进程，闲置 15 分钟自动回收），通过 128 位临时能力令牌安全反代接入预览沙箱，并提供实时终端日志与 HTTP API 请求追踪抽屉。
 - **视觉健康巡检与首渲自愈**：沙箱内置 `visual_health` 巡检与底部 Console 抽屉，自动捕获白屏、破图、横向溢出与运行时异常并支持受控自愈。
@@ -80,9 +80,9 @@ SnapBuild 全面对标 v0.dev，并融合 Claude Code / Codex 等 Agent 的交�
 
 ### 6. Agent 工具调用、视觉自审（Render Critic）与 Fast Apply
 
-- **多步工具调用与 Fast Apply**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改（`patch_file`、`multi_patch_file`、`replace_lines`）、删除文件、构建校验、加载 Skill、生图/搜图与读取附件等内置工具；针对小范围局部微调自动启用 Fast Apply 跳过重规划提速。
-- **品类成品蓝图、通用专业引擎路由与并行预拉图**：无论单模型还是双模型模式，新会话首版自动匹配 **12 大领域蓝图**（含 6 大专业引擎驱动蓝图：3D WebGL 空间与数字地球、交互地理地图、K 线金融可视化终端、节点编排与知识图谱、2D 物理粒子画布、Web Audio 音频合成器，以及 6 大商业站点/工具蓝图）；专业引擎场景自动切换为全视口沉浸主舞台与悬浮 HUD 构图并默认启用内置技能 `interactive-3d-and-canvas`，消费/内容视觉场景自动并行预生成 2~3 张高清真实摄影图。
-- **编译预检与服务端三视角真机视觉自审（Render Critic · 支持 SwiftShader WebGL）**：服务端原生 `esbuild` 在 `verify_build` 阶段即同步预热动态 npm 依赖缓存，并执行 **10 项静态成品与技术真实性门禁**（新增 `[QUALITY:TECH_AUTHENTICITY]` 阻断用静态 `<img>` 套 CSS 旋转敷衍 3D/地图/图谱/物理/音频等专业需求）；通过后在启用 SwiftShader 软渲染 WebGL 的无头 Chrome 中执行桌面首屏（1440×900）、长页中段滚动屏与真实移动视口（390×844）三视角渲染 + `axe-core` WCAG AA 对比度审计，多模态视觉模型按 v0.dev 6 条一票否决红线打分（通过阈值 4.2/5），发现硬伤自动触发最多 2 轮静默定向修补。
+- **多步工具调用、实时浏览器自检（`inspect_preview`）与 Fast Apply**：Agent 在内存虚拟工作区中调用读取、搜索、写入、增量修改（`patch_file`、`multi_patch_file`、`replace_lines`）、删除文件、构建校验、加载 Skill、生图/搜图/下载公开贴图（`fetch_media_asset`）以及**主动真机浏览器三视口交互自检（`inspect_preview`）**等内置工具，可在交付前直接驱动无头 Chrome（SwiftShader WebGL）验证桌面/平板/手机渲染、点击按钮、拖动滑块与拖拽 3D 画布并获取像素级视觉修补反馈。
+- **品类成品蓝图、通用专业引擎路由与自动技能挂载**：无论单模型、双模型还是报错自动修复（Auto-Heal），均自动回溯会话核心意图并匹配 **12 大领域蓝图**（含 6 大专业引擎蓝图：3D WebGL 空间与数字地球、交互地理地图、K 线金融可视化终端、节点编排与知识图谱、2D 物理粒子画布、Web Audio 音频合成器，以及 6 大商业站点/工具蓝图）；专业引擎场景首轮自动挂载 `interactive-3d-and-canvas` 技能并切换全视口沉浸主舞台与悬浮 HUD 构图，消费/内容视觉场景自动并行预生成 2~3 张高清真实摄影图（强制 45 秒预拉图硬超时保护，且杜绝仅落盘样式壳触发异常）。
+- **编译预检与服务端三视口真机视觉交互自审（Render Critic · 支持 SwiftShader WebGL）**：服务端原生 `esbuild` 在 `verify_build` 阶段同步预热动态 npm 依赖缓存并执行 **10 项静态成品与技术真实性门禁**；通过后在启用 SwiftShader 软渲染 WebGL 的无头 Chrome 中执行桌面（1440×900）、平板（768×1024）与移动（390×844）三视口渲染 + 控制台错误/WebGL 警告/原生滚动条检测 + 自动交互冒烟测试（点击按钮、调节滑块、拖拽画布）+ `axe-core` WCAG 审计，多模态视觉模型按 v0.dev 7 条铁律一票否决红线打分（严拒 3D 简陋色块、背光黑球、生硬蓝环与移动端遮挡），发现硬伤自动触发最多 2 轮静默定向修补。
 - **实时轨迹**：对话中展示 Agent 的思考过程、工具调用步骤、校验结果、耗时与 Token 用量，并可展开查看。
 - **人工审批**：Skill 脚本与 MCP 工具的执行可按策略弹出内联审批卡片，由用户确认后执行。
 - **断线续传与后台续跑**：生成过程通过 SSE 推送；网络波动或刷新页面后会自动从断点续传进度。

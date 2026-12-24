@@ -68,6 +68,7 @@ const VALID_ARCHETYPES = new Set<DesignArchetype>([
 const VALID_ASPECT_RATIOS = new Set<MediaAspectRatio>(['1:1', '16:9', '4:3', '3:4']);
 
 const MAX_PREFETCH_MEDIA_ITEMS = 3;
+const PREFETCH_MEDIA_DEADLINE_MS = 45_000;
 
 function normalizeAspectRatio(raw: unknown): MediaAspectRatio {
   if (typeof raw === 'string' && VALID_ASPECT_RATIOS.has(raw.trim() as MediaAspectRatio)) {
@@ -292,8 +293,14 @@ export async function preExecuteDesignMediaPlan(
     return [];
   }
 
+  // 严格设置 45 秒总预拉图硬超时，杜绝上游图床慢响应或系统休眠拖垮整个生成任务
+  const deadlineSignal = AbortSignal.timeout(PREFETCH_MEDIA_DEADLINE_MS);
+  const prefetchSignal = params.signal
+    ? AbortSignal.any([params.signal, deadlineSignal])
+    : deadlineSignal;
+
   const tasks = params.mediaPlan.slice(0, MAX_PREFETCH_MEDIA_ITEMS).map(async (item) => {
-    if (params.signal?.aborted) return null;
+    if (prefetchSignal.aborted) return null;
 
     // 优先按指定模式调用，若该模式未配置但另一模式已配置则自动平滑切换
     const effectiveMode: 'generate' | 'stock' | null =
@@ -319,7 +326,7 @@ export async function preExecuteDesignMediaPlan(
         aspectRatio: item.aspectRatio,
         style: item.style,
         budget: params.budget,
-        signal: params.signal,
+        signal: prefetchSignal,
       });
       if (!res.ok || !res.virtualUrl || !res.attachmentId || !res.relativePath || !res.name) {
         return null;
@@ -346,7 +353,7 @@ export async function preExecuteDesignMediaPlan(
       orientation: aspectRatioToStockOrientation(item.aspectRatio),
       count: 1,
       budget: params.budget,
-      signal: params.signal,
+      signal: prefetchSignal,
       testOverrides: params.testOverrides,
     });
     const first = stockRes.items[0];
