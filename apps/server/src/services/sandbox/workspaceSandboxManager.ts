@@ -17,8 +17,18 @@ import type {
   WorkspaceSandboxStatus,
   WorkspaceSandboxStatusResponse,
 } from '@snapbuild/shared';
+import { getDb } from '../../db/index.js';
 import { getSession, getVersion, getVersionFiles } from '../../db/repositories.js';
+import {
+  buildPlaceholderSvgResponse,
+  buildPublicAssetNotFoundResponse,
+  buildSignedPublicImageAssetResponse,
+} from '../../routes/attachments.js';
 import { MAX_FILE_BYTES, sanitizeFilePath } from '../../security/pathSanitizer.js';
+import {
+  readSignedPublicImageAsset,
+  VIRTUAL_ASSET_URL_RE,
+} from '../attachmentService.js';
 import { AppError } from '../../utils/httpError.js';
 import {
   getSandboxCacheDir,
@@ -1408,6 +1418,53 @@ export class WorkspaceSandboxManager {
   }
 
   /**
+   * 扫描源码中引用的 `/__snap_asset__/<id>/<sig>.<ext>` 签名图片并按需物化至工作区 `public/__snap_asset__/`，
+   * 使无头 Chrome 直连 Vite（inspect_preview）、Docker 容器内预览与根路径子域均可零反代直接加载原图。
+   */
+  private materializeReferencedVirtualAssets(
+    frontendDir: string,
+    contents: Iterable<string>,
+    db?: DatabaseSync,
+  ): void {
+    const refs = new Map<string, { id: string; tokenExt: string }>();
+    for (const content of contents) {
+      if (!content || !content.includes('/__snap_asset__/')) continue;
+      VIRTUAL_ASSET_URL_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = VIRTUAL_ASSET_URL_RE.exec(content)) !== null) {
+        const id = match[1];
+        const tokenExt = match[2];
+        const key = `${id}/${tokenExt}`;
+        if (!refs.has(key)) {
+          refs.set(key, { id, tokenExt });
+        }
+      }
+    }
+    if (refs.size === 0) return;
+
+    let resolvedDb: DatabaseSync;
+    try {
+      resolvedDb = db ?? getDb();
+    } catch {
+      return;
+    }
+
+    const publicAssetsRoot = path.join(frontendDir, 'public', '__snap_asset__');
+    for (const { id, tokenExt } of refs.values()) {
+      const dest = path.resolve(publicAssetsRoot, id, tokenExt);
+      if (!isPathInsideDir(dest, publicAssetsRoot)) continue;
+      if (fs.existsSync(dest)) continue;
+      try {
+        const asset = readSignedPublicImageAsset(resolvedDb, id, tokenExt);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, asset.buffer);
+      } catch {
+        // 忽略无效签名或缺失附件，交由运行时按 403/404 处理
+      }
+    }
+  }
+
+  /**
    * 实时单文件磁盘直写（供 VirtualWorkspace Disk-First Write-Through 调用，立刻触发 Vite HMR）。
    */
   writeWorkspaceFileDirect(sessionId: string, relPath: string, content: string): void {
@@ -1422,6 +1479,10 @@ export class WorkspaceSandboxManager {
     if (!isPathInsideDir(dest, workDir)) return;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, content, 'utf8');
+    if (content.includes('/__snap_asset__/')) {
+      const feDir = cleanRel.startsWith('frontend/') ? path.join(workDir, 'frontend') : workDir;
+      this.materializeReferencedVirtualAssets(feDir, [content]);
+    }
   }
 
   /**
@@ -1616,6 +1677,7 @@ export class WorkspaceSandboxManager {
     entryFile?: string | null;
     title?: string;
     pruneRemovedSources?: boolean;
+    db?: DatabaseSync;
   }): { workDir: string; frontendDir: string; backendDir: string | null; frontendPrefix: string } {
     const workDir = this.getSessionWorkDir(params.sessionId);
     const fileEntries =
@@ -1702,6 +1764,12 @@ export class WorkspaceSandboxManager {
       entryFile: params.entryFile,
       title: params.title,
     });
+
+    this.materializeReferencedVirtualAssets(
+      scaffold.frontendDir,
+      fileEntries.map(([, content]) => content),
+      params.db,
+    );
 
     return { workDir, ...scaffold };
   }
@@ -2142,6 +2210,7 @@ export class WorkspaceSandboxManager {
       entryFile,
       title,
       pruneRemovedSources: true,
+      db: params.db,
     });
 
     // 若同栈实时沙箱已在运行，直接增量同步文件触发 Vite HMR，零重启！
@@ -2362,7 +2431,25 @@ export class WorkspaceSandboxManager {
     inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
 
     const cleanSub = params.subPath.startsWith('/') ? params.subPath : `/${params.subPath}`;
-    const cleanSubPathOnly = cleanSub.split('?')[0] ?? '/';
+    const qIdx = cleanSub.indexOf('?');
+    const cleanSubPathOnly = qIdx >= 0 ? cleanSub.slice(0, qIdx) : cleanSub;
+    const rawQuery = qIdx >= 0 ? cleanSub.slice(qIdx + 1) : '';
+
+    // 拦截预览子路径下的 SnapBuild 虚拟签名素材与动态占位图请求：
+    // 即使旧工作区缓存的 vite.config.ts shim 误拼了 /preview/<sid>/<tok>/__snap_asset__/...，也直接由宿主返回原图，绝不透传给 Vite 落入 SPA fallback 返回 index.html。
+    if (cleanSubPathOnly === '/__snap_asset__' || cleanSubPathOnly.startsWith('/__snap_asset__/')) {
+      const assetMatch = /^\/__snap_asset__\/([a-zA-Z0-9_-]+)\/([0-9a-f]{32}\.[a-z0-9]{2,6})$/i.exec(
+        cleanSubPathOnly,
+      );
+      if (assetMatch) {
+        return buildSignedPublicImageAssetResponse(getDb(), assetMatch[1], assetMatch[2]);
+      }
+      return buildPublicAssetNotFoundResponse();
+    }
+    if (cleanSubPathOnly === '/placeholder.svg') {
+      return buildPlaceholderSvgResponse(new URLSearchParams(rawQuery));
+    }
+
     const isApiRoute = cleanSubPathOnly === '/api' || cleanSubPathOnly.startsWith('/api/');
     // 本机模式下 /api/* 直接转发到已启动的真实后端端口，即便用户自定义 vite.config.ts 未配 server.proxy 也稳定生效；
     // Docker 模式下后端位于容器内网络命名空间，走容器内 Vite 代理；其余页面/模块/静态资源保留 inst.basePath 前缀与 Vite --base 原生匹配。

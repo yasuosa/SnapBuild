@@ -4,7 +4,7 @@ import { Hono, type Context } from 'hono';
 import { ZodError } from 'zod';
 import { getDb } from './db/index.js';
 import { createAdminRoutes } from './routes/admin.js';
-import { createAttachmentRoutes } from './routes/attachments.js';
+import { createAttachmentRoutes, createRootVirtualAssetRoutes } from './routes/attachments.js';
 import { createAudioRoutes } from './routes/audio.js';
 import { createAuthRoutes } from './routes/auth.js';
 import { createDeployRoutes } from './routes/deploy.js';
@@ -168,6 +168,7 @@ export function createApp(): Hono {
   app.onError((err, c) => {
     const isCrossOriginSubresource =
       c.req.path.startsWith('/api/public/assets/') ||
+      c.req.path.startsWith('/__snap_asset__/') ||
       c.req.path.startsWith('/api/public/pkg/') ||
       c.req.path.startsWith('/sandbox/');
 
@@ -226,6 +227,7 @@ export function createApp(): Hono {
   app.route('/api', createMarketplaceRoutes());
   app.route('/api', createAdminRoutes());
 
+  app.route('/', createRootVirtualAssetRoutes());
   app.route('/', createPreviewProxyRoutes());
 
   app.all('/api/*', (c) => {

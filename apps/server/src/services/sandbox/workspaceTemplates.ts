@@ -315,14 +315,15 @@ export function materializeMissingUiKitSources(frontendDir: string, sourceFiles:
 
 /**
  * 构造注入于子路径反向代理预览 HTML <head> 顶部的轻量运行时前缀桥接脚本：
- * 在 /preview/<sessionId>/<token>/ 下自动把用户代码中根相对的 fetch('/api/...')、
- * TextureLoader/img src="/assets/..."、XHR 与 EventSource 透明重写到当前预览前缀，
- * 导出或以根路径 '/' 运行时零注入、零入侵。
+ * - 将 SnapBuild 虚拟签名素材路径 `/__snap_asset__/<id>/<sig>.<ext>` 直接改写为 `/api/public/assets/<id>/<sig>.<ext>`；
+ * - 在 `/preview/<sessionId>/<token>/` 下自动把用户代码中根相对的 `fetch('/api/...')`、
+ *   `TextureLoader`/`img`/`audio`/`video` `src="/assets/..."`、XHR 与 EventSource 透明重写到当前预览前缀；
+ * - 导出或以根路径 `'/'` 运行时零注入、零入侵。
  */
 export function buildPreviewBasePathShimScript(basePath: string): string {
   const cleanBase = basePath.replace(/\/+$/, '');
   if (!cleanBase || cleanBase === '/') return '';
-  return `(function(){var B=${JSON.stringify(cleanBase)};function rw(u){if(typeof u!=="string")return u;if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _Au=window.Audio;if(_Au){var WrappedAudio=function(u){return new _Au(typeof u==="string"?rw(u):u);};WrappedAudio.prototype=_Au.prototype;window.Audio=WrappedAudio;}var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();`;
+  return `(function(){var B=${JSON.stringify(cleanBase)};function rw(u){if(typeof u!=="string")return u;if(u.indexOf("/__snap_asset__/")===0){return "/api/public/assets/"+u.slice(16);}if(u.indexOf("__snap_asset__/")===0){return "/api/public/assets/"+u.slice(15);}if(B&&u.indexOf(B+"/__snap_asset__/")===0){return "/api/public/assets/"+u.slice(B.length+16);}if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _Au=window.Audio;if(_Au){var WrappedAudio=function(u){return new _Au(typeof u==="string"?rw(u):u);};WrappedAudio.prototype=_Au.prototype;window.Audio=WrappedAudio;}var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();`;
 }
 
 function buildViteConfigSource(frontendStack: FrontendStack): string {
@@ -331,13 +332,56 @@ function buildViteConfigSource(frontendStack: FrontendStack): string {
 const normalizedBasePath = rawBasePath.endsWith('/') ? rawBasePath : rawBasePath + '/';
 const basePrefix = normalizedBasePath === '/' ? '' : normalizedBasePath.slice(0, -1);
 
+const SNAP_ASSET_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+};
+
 function snapbuildBaseShimPlugin() {
   return {
     name: 'snapbuild-base-shim',
     apply: 'serve',
+    configureServer(server) {
+      // 供无头 Chrome 直连 Vite 端口（inspect_preview）及根路径子域预览时直接命中物化到 public/__snap_asset__/ 的素材
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url || '';
+        const qIdx = rawUrl.indexOf('?');
+        const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        const stripped = basePrefix && pathname.startsWith(basePrefix + '/')
+          ? pathname.slice(basePrefix.length)
+          : pathname;
+        const assetMatch = /^\\/(?:__snap_asset__|api\\/public\\/assets)\\/([a-zA-Z0-9_-]+)\\/([0-9a-f]{32}\\.[a-z0-9]{2,6})$/i.exec(stripped);
+        if (assetMatch) {
+          const publicDir = path.resolve(__dirname, 'public', '__snap_asset__');
+          const filePath = path.resolve(publicDir, assetMatch[1], assetMatch[2]);
+          if (filePath.startsWith(publicDir + path.sep) && fs.existsSync(filePath)) {
+            const ext = path.extname(filePath).toLowerCase();
+            res.statusCode = 200;
+            res.setHeader('Content-Type', SNAP_ASSET_MIME[ext] || 'application/octet-stream');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            fs.createReadStream(filePath).pipe(res);
+            return;
+          }
+        }
+        if (stripped === '/placeholder.svg') {
+          const sp = new URLSearchParams(qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '');
+          const w = Math.max(64, Math.min(2400, Number.parseInt(sp.get('width') || '800', 10) || 800));
+          const h = Math.max(64, Math.min(2400, Number.parseInt(sp.get('height') || '600', 10) || 600));
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+          res.end('<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '"><rect width="100%" height="100%" fill="#1f1f23"/></svg>');
+          return;
+        }
+        next();
+      });
+    },
     transformIndexHtml(html) {
       if (!basePrefix || html.includes('data-snapbuild-base-shim')) return html;
-      const shim = '(function(){var B=' + JSON.stringify(basePrefix) + ';function rw(u){if(typeof u!=="string")return u;if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();';
+      const shim = '(function(){var B=' + JSON.stringify(basePrefix) + ';function rw(u){if(typeof u!=="string")return u;if(u.indexOf("/__snap_asset__/")===0){return "/api/public/assets/"+u.slice(16);}if(u.indexOf("__snap_asset__/")===0){return "/api/public/assets/"+u.slice(15);}if(B&&u.indexOf(B+"/__snap_asset__/")===0){return "/api/public/assets/"+u.slice(B.length+16);}if(u===B||u.indexOf(B+"/")===0)return u;if(u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf("/preview/")!==0&&u.indexOf("/api/public/")!==0&&u.indexOf("/sandbox/")!==0){return B+u;}return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string"){input=rw(input);}else if(typeof URL!=="undefined"&&input instanceof URL&&input.origin===location.origin){var np=rw(input.pathname);if(np!==input.pathname)input=new URL(np+input.search+input.hash,input.origin);}else if(input&&typeof input==="object"&&typeof input.url==="string"){try{var p=new URL(input.url,location.href);if(p.origin===location.origin){var np2=rw(p.pathname);if(np2!==p.pathname)input=new Request(p.origin+np2+p.search+p.hash,input);}}catch(_){}}return _f.call(this,input,init);};}var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string")arguments[1]=rw(u);return _xo.apply(this,arguments);};function pp(C,k){if(!C||!C.prototype)return;var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(d&&d.set&&d.configurable){Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}});}}pp(window.HTMLImageElement,"src");pp(window.HTMLAudioElement,"src");pp(window.HTMLVideoElement,"src");pp(window.HTMLSourceElement,"src");var _sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(k,v){if((k==="src"||k==="poster")&&typeof v==="string"&&(this.tagName==="IMG"||this.tagName==="AUDIO"||this.tagName==="VIDEO"||this.tagName==="SOURCE")){v=rw(v);}return _sa.call(this,k,v);};var _Au=window.Audio;if(_Au){var WrappedAudio=function(u){return new _Au(typeof u==="string"?rw(u):u);};WrappedAudio.prototype=_Au.prototype;window.Audio=WrappedAudio;}var _ES=window.EventSource;if(_ES){var WrappedES=function(u,cfg){return new _ES(typeof u==="string"?rw(u):u,cfg);};WrappedES.prototype=_ES.prototype;window.EventSource=WrappedES;}})();';
       return {
         html,
         tags: [
@@ -375,7 +419,8 @@ const apiProxy = apiTarget
   : undefined;`;
 
   if (frontendStack === 'vue-ts') {
-    return `import path from 'node:path';
+    return `import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
@@ -404,7 +449,12 @@ export default defineConfig({
   }
 
   if (frontendStack === 'html') {
-    return `import { defineConfig } from 'vite';
+    return `import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 ${sharedHelpersBlock}
 
 export default defineConfig({
@@ -420,7 +470,8 @@ export default defineConfig({
 `;
   }
 
-  return `import path from 'node:path';
+  return `import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';

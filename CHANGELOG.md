@@ -2,6 +2,14 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.6
+
+- **彻底修复「Vite 实时」预览下 `/__snap_asset__/` 虚拟签名图片与 `/placeholder.svg` 破图问题（四层兜底闭环）**：
+  - **更新运行时前缀桥接脚本（`workspaceTemplates.ts`）**：`buildPreviewBasePathShimScript` 与 `snapbuildBaseShimPlugin` 识别 `/__snap_asset__/<id>/<sig>.<ext>`（含无前导斜杠或已带 `/preview/<sid>/<tok>` 前缀的形态），直接改写为 `/api/public/assets/<id>/<sig>.<ext>`，不再误拼预览前缀转发给 Vite；同时为 `snapbuildBaseShimPlugin` 补齐 `window.Audio` 包装与 `configureServer` 中间件，使无头 Chrome 直连 Vite 端口（`inspect_preview`）也能直接命中物化图片与占位图。
+  - **在 `/preview/:sessionId/:token/*` 反代层直接拦截服务（`workspaceSandboxManager.ts`）**：`proxyHttpRequest` 在转发至 Vite 前直接拦截 `/__snap_asset__/:id/:tokenExt` 与 `/placeholder.svg` 并返回宿主机验签原图或 SVG（非法签名返回 `403`/`404`，绝不落入 Vite SPA fallback 返回 `index.html`），确保线上已有会话与旧工作区缓存的 `vite.config.ts` 升级后无需重建即刻恢复出图。
+  - **新增根路径 `/__snap_asset__/:id/:tokenExt` 与 `/placeholder.svg` 直出路由（`app.ts` / `routes/attachments.ts` / `apps/web/vite.config.ts`）**：完整承接 CSS `background-image: url('/__snap_asset__/...')`、原生 HTML `<img>` 与 SVG `<image>` 等绕过 JS shim 的请求。
+  - **工作区同步时自动物化引用到的 `/__snap_asset__/` 图片至 `public/__snap_asset__/`**：`syncWorkspaceFromFiles` 与 `writeWorkspaceFileDirect` 自动把源码引用的验签图片写入 `<frontendDir>/public/__snap_asset__/`，让 Docker 隔离容器、泛域名子域预览、Vite CSS 资源解析以及无头 Chrome `inspect_preview` 全路径均零破图。
+
 ## v0.27.5
 
 - **上游模型接口网络韧性、底层错误可观测与代理支持（零新增外部依赖）**：

@@ -17,6 +17,14 @@ export default defineConfig({
         target: 'http://127.0.0.1:3001',
         changeOrigin: true,
       },
+      '/__snap_asset__': {
+        target: 'http://127.0.0.1:3001',
+        changeOrigin: true,
+      },
+      '/placeholder.svg': {
+        target: 'http://127.0.0.1:3001',
+        changeOrigin: true,
+      },
       '/preview': {
         target: 'http://127.0.0.1:3001',
         changeOrigin: true,
