@@ -10,6 +10,7 @@ import {
   type GenerationStep,
   type GenerationStepKind,
 } from '@snapbuild/shared';
+import { withTransaction } from '../index.js';
 import {
   type Row,
   MAX_CHECKPOINT_JSON_BYTES,
@@ -242,4 +243,101 @@ export function listGenerationRuns(
   }
 
   return runs;
+}
+
+export interface StartupReconcileResult {
+  reconciledRuns: number;
+  reconciledMessages: number;
+  runIds: string[];
+  sessionIds: string[];
+}
+
+/**
+ * 服务启动自动清理僵尸运行态（Startup Reconciliation）：
+ * 将因进程崩溃、OOM 或容器重启残留的 `generation_runs.status = 'running'` 与 `messages.status = 'streaming'`
+ * 在单个 SQLite 事务内流转为 `aborted`（`stop_reason = 'server_restarted'`），防止页面永久转圈。
+ */
+export function reconcileInterruptedRunsOnStartup(
+  db: DatabaseSync,
+  now = Date.now(),
+): StartupReconcileResult {
+  return withTransaction(db, () => {
+    const staleRuns = db
+      .prepare(
+        `SELECT id, session_id, message_id, created_at, duration_ms
+         FROM generation_runs
+         WHERE status = 'running'`,
+      )
+      .all() as Array<{
+      id?: string;
+      session_id?: string;
+      message_id?: string | null;
+      created_at?: number;
+      duration_ms?: number;
+    }>;
+
+    const runIds: string[] = [];
+    const sessionIdSet = new Set<string>();
+    const linkedMessageIds = new Set<string>();
+
+    const updateRunStmt = db.prepare(
+      `UPDATE generation_runs
+       SET status = 'aborted',
+           stop_reason = 'server_restarted',
+           error_code = COALESCE(NULLIF(error_code, ''), 'SERVER_RESTARTED'),
+           error_message = COALESCE(NULLIF(error_message, ''), '服务端重启或异常中断，已自动结束残留运行态'),
+           duration_ms = ?,
+           finished_at = COALESCE(finished_at, ?)
+       WHERE id = ? AND status = 'running'`,
+    );
+
+    for (const row of staleRuns) {
+      const runId = typeof row.id === 'string' ? row.id : '';
+      if (!runId) continue;
+      const createdAt = Number(row.created_at ?? now);
+      const prevDur = Number(row.duration_ms ?? 0);
+      const durationMs = prevDur > 0 ? prevDur : Math.max(0, now - createdAt);
+      const res = updateRunStmt.run(durationMs, now, runId);
+      if (Number(res.changes) > 0) {
+        runIds.push(runId);
+        if (typeof row.session_id === 'string' && row.session_id) {
+          sessionIdSet.add(row.session_id);
+        }
+        if (typeof row.message_id === 'string' && row.message_id) {
+          linkedMessageIds.add(row.message_id);
+        }
+      }
+    }
+
+    const streamingMsgRows = db
+      .prepare(`SELECT id, session_id FROM messages WHERE status = 'streaming'`)
+      .all() as Array<{ id?: string; session_id?: string }>;
+
+    const msgIdsToAbort = new Set<string>(linkedMessageIds);
+    for (const m of streamingMsgRows) {
+      if (typeof m.id === 'string' && m.id) msgIdsToAbort.add(m.id);
+      if (typeof m.session_id === 'string' && m.session_id) sessionIdSet.add(m.session_id);
+    }
+
+    let reconciledMessages = 0;
+    if (msgIdsToAbort.size > 0) {
+      const updateMsgStmt = db.prepare(
+        `UPDATE messages
+         SET status = 'aborted',
+             error_message = COALESCE(NULLIF(error_message, ''), '服务端重启导致本次生成中断，可尝试从工作区恢复代码')
+         WHERE id = ? AND status = 'streaming'`,
+      );
+      for (const msgId of msgIdsToAbort) {
+        const res = updateMsgStmt.run(msgId);
+        reconciledMessages += Number(res.changes ?? 0);
+      }
+    }
+
+    return {
+      reconciledRuns: runIds.length,
+      reconciledMessages,
+      runIds,
+      sessionIds: Array.from(sessionIdSet),
+    };
+  });
 }

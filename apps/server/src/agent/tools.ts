@@ -39,6 +39,7 @@ import {
   inspectLivePreviewUrl,
   type BrowserInspectAction,
 } from '../services/sandbox/liveBrowserInspector.js';
+import { formatBrowserSkipHumanReason } from '../services/sandbox/browserResourceGuard.js';
 import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
 import {
   verifyBuild,
@@ -1709,12 +1710,26 @@ export async function executeAgentTool(
             signal: ctx.signal,
           });
           if (live.skipped) {
+            if (ctx.inspectPreviewState) {
+              ctx.inspectPreviewState.passedSinceLastEdit = true;
+            }
+            const statusCode = live.skipReason ?? 'skipped';
+            const humanMsg = formatBrowserSkipHumanReason(live.skipReason);
             return {
               ok: true,
               toolName: call.name,
               toolSource,
-              summary: `宿主机未检测到无头 Chrome，已跳过浏览器自检（${live.skipReason ?? 'skipped'}）`,
-              llmOutput: JSON.stringify({ skipped: true, reason: live.skipReason }, null, 2),
+              summary: `${humanMsg}（${statusCode}）`,
+              llmOutput: JSON.stringify(
+                {
+                  skipped: true,
+                  status: statusCode,
+                  reason: humanMsg,
+                  note: '此次跳过属于宿主机资源/开关降级策略，不代表页面渲染错误，请勿因此反复重试 inspect_preview，完成 verify_build 通过后即可正常交付。',
+                },
+                null,
+                2,
+              ),
               durationMs: live.durationMs,
             };
           }
@@ -1916,13 +1931,23 @@ export async function executeAgentTool(
         });
 
         if (critic.skipped) {
+          if (ctx.inspectPreviewState) {
+            ctx.inspectPreviewState.passedSinceLastEdit = true;
+          }
+          const statusCode = critic.skipReason ?? 'NO_BROWSER_AVAILABLE';
+          const humanMsg = formatBrowserSkipHumanReason(critic.skipReason);
           return {
             ok: true,
             toolName: call.name,
             toolSource,
-            summary: `宿主机未检测到无头 Chrome，已跳过实时预览自检（${critic.skipReason ?? 'skipped'}）`,
+            summary: `${humanMsg}（${statusCode}）`,
             llmOutput: JSON.stringify(
-              { skipped: true, reason: critic.skipReason ?? 'NO_BROWSER_AVAILABLE' },
+              {
+                skipped: true,
+                status: statusCode,
+                reason: humanMsg,
+                note: '此次跳过属于宿主机资源/开关降级策略，不代表页面渲染错误，请直接完成 verify_build 校验后交付。',
+              },
               null,
               2,
             ),

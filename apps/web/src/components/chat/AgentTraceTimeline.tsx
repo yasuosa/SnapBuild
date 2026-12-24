@@ -697,6 +697,10 @@ export function AgentTraceTimeline({
           verifyLabel = '今日额度不足 · 已保存进度';
           tone = 'warning';
           break;
+        case 'server_restarted':
+          verifyLabel = '服务重启中断';
+          tone = 'warning';
+          break;
         case 'aborted':
           verifyLabel = '已中止';
           tone = 'warning';

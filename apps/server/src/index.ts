@@ -5,6 +5,7 @@ import {
   deleteExpiredAdminSessions,
   deleteExpiredEmailVerificationCodes,
   deleteExpiredUserSessions,
+  reconcileInterruptedRunsOnStartup,
 } from './db/repositories.js';
 import { providerRegistry } from './llm/registry.js';
 import { mcpManager } from './mcp/mcpManager.js';
@@ -13,6 +14,7 @@ import { cleanupExpiredOrphanAttachments } from './services/attachmentService.js
 import { restoreInstalledPlugins } from './services/marketplaceService.js';
 import { opsScheduler } from './services/opsScheduler.js';
 import { fullstackRuntimeManager } from './services/runtime/runtimeManager.js';
+import { runBrowserSessionManager } from './services/sandbox/liveBrowserInspector.js';
 import { workspaceSandboxManager } from './services/sandbox/workspaceSandboxManager.js';
 import { syncBuiltinSkills } from './services/skillService.js';
 import { stopVerifyBuildService } from './services/verifyBuild.js';
@@ -23,6 +25,12 @@ async function bootstrap(): Promise<void> {
 
   const projectRoot = resolveProjectRoot();
   const db = initDatabase();
+  const reconciled = reconcileInterruptedRunsOnStartup(db);
+  if (reconciled.reconciledRuns > 0 || reconciled.reconciledMessages > 0) {
+    console.warn(
+      `[server] 启动自愈已清理僵尸运行态: runs=${reconciled.reconciledRuns}, messages=${reconciled.reconciledMessages}, sessions=[${reconciled.sessionIds.join(', ')}]`,
+    );
+  }
   const cleanedOrphans = cleanupExpiredOrphanAttachments(db);
   deleteExpiredAdminSessions(db);
   deleteExpiredUserSessions(db);
@@ -69,6 +77,7 @@ async function bootstrap(): Promise<void> {
         pluginWorkerRunner.shutdownAll(),
         fullstackRuntimeManager.stopAll(),
         workspaceSandboxManager.stopAll(),
+        Promise.resolve(runBrowserSessionManager.closeAll()),
         stopVerifyBuildService(),
       ]).finally(() => {
         try {

@@ -81,6 +81,22 @@ export interface UpdateSessionResponse {
   session: Session;
 }
 
+export interface RecoverableWorkspaceSummary {
+  hasRecoverableWorkspace: boolean;
+  fileCount: number;
+  changedFileCount: number;
+  sampleFiles: string[];
+  updatedAt: number | null;
+}
+
+export interface RecoverWorkspaceResponse {
+  session: Session;
+  version: Version;
+  files: VersionFile[];
+  recoveredRunId: string | null;
+  recoverableWorkspace: RecoverableWorkspaceSummary;
+}
+
 export interface SessionDetailResponse {
   session: Session;
   messages: Message[];
@@ -88,6 +104,7 @@ export interface SessionDetailResponse {
   activeVersionFiles: VersionFile[];
   runs?: GenerationRun[];
   contextStatus?: ContextCompactionStatus;
+  recoverableWorkspace?: RecoverableWorkspaceSummary;
 }
 
 export interface GenerateRequest {

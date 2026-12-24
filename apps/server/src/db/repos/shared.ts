@@ -364,6 +364,7 @@ const VALID_STOP_REASONS = new Set<AgentStopReason>([
   'stuck_loop',
   'verify_failed',
   'quota_exhausted',
+  'server_restarted',
   'aborted',
   'error',
 ]);

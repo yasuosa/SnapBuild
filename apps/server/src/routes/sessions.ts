@@ -41,7 +41,11 @@ import {
 } from '../db/repositories.js';
 import { fullstackRuntimeManager } from '../services/runtime/runtimeManager.js';
 import { providerRegistry } from '../llm/registry.js';
-import { getCurrentUser, getEffectiveOwnerId } from '../security/userAuth.js';
+import {
+  getCurrentUser,
+  getEffectiveOwnerId,
+  requireAuthenticatedUser,
+} from '../security/userAuth.js';
 import { getClientIp, hashIp } from '../security/clientIp.js';
 import { MAX_FILES_PER_VERSION } from '../security/pathSanitizer.js';
 import { sessionLock } from '../security/sessionLock.js';
@@ -69,6 +73,10 @@ import { MAX_EXPLICIT_SKILLS } from '../services/skillService.js';
 import { verifyBuild } from '../services/verifyBuild.js';
 import { createZipArchive } from '../services/zipExport.js';
 import { workspaceSandboxManager } from '../services/sandbox/workspaceSandboxManager.js';
+import {
+  inspectRecoverableWorkspace,
+  recoverWorkspaceSnapshotAtomic,
+} from '../services/sandbox/workspaceRecoveryService.js';
 import { augmentExportFilesWithScaffold } from '../services/zipScaffold.js';
 import { AppError } from '../utils/httpError.js';
 
@@ -379,6 +387,15 @@ export function createSessionRoutes(): Hono {
       : [];
     const runs = listGenerationRuns(db, sessionId, 30, true);
     const contextStatus = computeSessionContextStatus(db, sessionId);
+    const recoverableWorkspace = sessionLock.isLocked(sessionId)
+      ? {
+          hasRecoverableWorkspace: false,
+          fileCount: 0,
+          changedFileCount: 0,
+          sampleFiles: [],
+          updatedAt: null,
+        }
+      : inspectRecoverableWorkspace(db, session);
 
     const body: SessionDetailResponse = {
       session,
@@ -387,8 +404,30 @@ export function createSessionRoutes(): Hono {
       activeVersionFiles,
       runs,
       contextStatus,
+      recoverableWorkspace,
     };
     return c.json(body);
+  });
+
+  router.post('/sessions/:id/recover-workspace', (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('id');
+    const strictOwner = siteConfigService.getConfig(db).requireLogin;
+
+    if (sessionLock.isLocked(sessionId)) {
+      throw new AppError(409, 'SESSION_BUSY', '当前会话正在生成中，无法执行工作区快照恢复');
+    }
+
+    const result = recoverWorkspaceSnapshotAtomic(db, {
+      sessionId,
+      ownerId,
+      strictOwnerMatch: strictOwner,
+    });
+    return c.json(result, 201);
   });
 
   router.post('/sessions/:id/compact', (c) => {
