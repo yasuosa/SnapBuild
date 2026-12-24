@@ -2,6 +2,12 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.8
+
+- **彻底修复「AI 点选」在 `Vite 实时` 预览模式下无法选中元素的问题（原生支持实时 Vite 画布点选）**：
+  - **在 `/preview/:sessionId/:token/*` 反代层注入原生 AI 点选桥接脚本（`workspaceTemplates.ts` / `workspaceSandboxManager.ts`）**：新增 `buildLivePreviewInspectBridgeScript(proxyToken)` 并在 `proxyHttpRequest` 返回 HTML 时自动注入（仅在 iframe 嵌入态生效，独立新标签页与无头 Chrome `inspect_preview` 零副作用退出，绝不污染导出的项目源码）。复用 `proxyToken` 令牌双向鉴权，完整支持悬浮高亮框、点击选中并拦截底层页面事件、Shift 多选（最多 3 个锚点）、`Esc` 退出、`Alt+I` 切换、React Fiber / Vue 开发态组件与源码路径提取、聊天锚点悬停回跳高亮以及 Theme Studio 实时变量预览；存量工作区与 Docker 容器升级即刻生效。
+  - **消除 `SandboxPreviewStage.tsx` 点击 AI 点选时退出 Vite 模式与 `postMessage` 竞态丢消息缺陷**：移除 `shouldUseLiveSandbox` 对 `!inspectMode` 的强制切出限制，AI 点选全程保留在真实 Vite 实时预览内（零重载闪烁、完美兼容 Three.js / Vue SFC / Tailwind v4 / 任意 npm 依赖与 `public/` 资源）；新增 `liveProxyToken` 令牌匹配与 `sandboxReadySeq` 握手重试计数，同时避免后台离线编译覆盖实时预览 `previewStatus`，一并修复切入「设计直调」时的 `toggle_design_mode` 丢消息竞态。
+
 ## v0.27.7
 
 - **对话轨迹直展 `inspect_preview` 浏览器实拍截图与灯箱放大（对标 v0.dev）**：

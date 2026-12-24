@@ -49,6 +49,7 @@ import type {
   SandboxProvider,
 } from './types.js';
 import {
+  buildLivePreviewInspectBridgeScript,
   buildPreviewBasePathShimScript,
   DEFAULT_HTML_SCROLLBAR_STYLE_TAG,
   ensureWorkspaceScaffold,
@@ -2544,6 +2545,12 @@ export class WorkspaceSandboxManager {
         const shim = buildPreviewBasePathShimScript(inst.basePath);
         if (shim) {
           injectTags.push(`<script data-snapbuild-base-shim="1">${shim}</script>`);
+        }
+      }
+      if (!html.includes('data-snapbuild-inspect-bridge')) {
+        const inspectBridge = buildLivePreviewInspectBridgeScript(inst.proxyToken);
+        if (inspectBridge) {
+          injectTags.push(`<script data-snapbuild-inspect-bridge="1">${inspectBridge}</script>`);
         }
       }
       if (!html.includes('data-snapbuild-scrollbar-base')) {
