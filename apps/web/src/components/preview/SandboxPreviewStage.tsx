@@ -159,6 +159,8 @@ export function SandboxPreviewStage({
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const activeTokenRef = useRef<string>('');
+  const liveTokenRef = useRef<string>('');
+  const activeLiveUrlRef = useRef<string | null>(null);
   const renderStartedAtRef = useRef<RenderStartMeta | null>(null);
   const autoHealDispatchedRef = useRef<Set<string>>(new Set());
   const prevImmediateCompileKeyRef = useRef<string>('');
@@ -166,6 +168,7 @@ export function SandboxPreviewStage({
 
   const [srcdoc, setSrcdoc] = useState<string>('');
   const [iframeKey, setIframeKey] = useState<number>(0);
+  const [sandboxReadySeq, setSandboxReadySeq] = useState<number>(0);
   const [preferLiveSandbox, setPreferLiveSandbox] = useState<boolean>(true);
   const [liveSandbox, setLiveSandbox] = useState<WorkspaceSandboxStatusResponse | null>(null);
   const [liveSandboxStarting, setLiveSandboxStarting] = useState<boolean>(false);
@@ -254,11 +257,12 @@ export function SandboxPreviewStage({
     return versions.some((v) => v.versionNumber < viewingVersion.versionNumber);
   }, [versions, viewingVersion]);
 
+  // AI 点选（inspectMode）原生通过 /preview/ 反代注入的实时桥接脚本工作，无需退出 Vite 实时模式；
+  // 仅在需要源码级 AST 行号写回的「设计直调」或未保存本地草稿热预览时切入离线快照编译。
   const shouldUseLiveSandbox =
     preferLiveSandbox &&
     Boolean(currentSession?.id) &&
     Boolean(viewingVersion?.id) &&
-    !inspectMode &&
     !designMode &&
     unsavedFileCount === 0 &&
     !isGenerating;
@@ -336,11 +340,29 @@ export function SandboxPreviewStage({
     return `${base}${suffix}`;
   }, [shouldUseLiveSandbox, liveSandbox, currentSession?.id, livePath]);
 
+  const liveProxyToken = useMemo(() => {
+    const candidate = liveSandbox?.proxyPreviewUrl || liveSandbox?.previewUrl || '';
+    const match = /\/preview\/[^/]+\/([0-9a-f]+)\//i.exec(candidate);
+    return match?.[1] ?? '';
+  }, [liveSandbox?.proxyPreviewUrl, liveSandbox?.previewUrl]);
+
+  liveTokenRef.current = activeLivePreviewUrl ? liveProxyToken : '';
+  activeLiveUrlRef.current = activeLivePreviewUrl;
+
+  useEffect(() => {
+    if (activeLivePreviewUrl && previewStatus !== 'ready') {
+      setPreviewStatus('ready');
+    }
+  }, [activeLivePreviewUrl, previewStatus, setPreviewStatus]);
+
   const postToSandbox = useCallback((type: string, payload: Record<string, unknown>) => {
     const iframeWindow = iframeRef.current?.contentWindow;
-    const token = activeTokenRef.current;
+    const token =
+      activeLiveUrlRef.current && liveTokenRef.current
+        ? liveTokenRef.current
+        : activeTokenRef.current;
     if (!iframeWindow || !token) return;
-    // 无 allow-same-origin 的 srcdoc iframe 源为 null，必须用 '*' 投递并在沙箱内严校 source 与 renderToken
+    // 无 allow-same-origin 的 srcdoc iframe 源为 null，统一用 '*' 投递并在沙箱内严校 source 与 renderToken
     iframeWindow.postMessage(
       {
         source: 'snapbuild-host',
@@ -443,19 +465,39 @@ export function SandboxPreviewStage({
     }
   }, [designMode]);
 
-  // 同步宿主点选状态到沙箱 iframe
+  // 同步宿主点选状态到沙箱 iframe（同时监听 sandboxReadySeq 与 activeLivePreviewUrl，杜绝切屏/热加载竞态丢消息）
   useEffect(() => {
     if (previewStatus !== 'ready') return;
     const enabled = inspectMode && !isGenerating && !isFullscreenPreview && rightTab === 'preview';
     postToSandbox('toggle_inspect', { enabled });
-  }, [inspectMode, isFullscreenPreview, isGenerating, iframeKey, postToSandbox, previewStatus, rightTab]);
+  }, [
+    activeLivePreviewUrl,
+    inspectMode,
+    isFullscreenPreview,
+    isGenerating,
+    iframeKey,
+    postToSandbox,
+    previewStatus,
+    rightTab,
+    sandboxReadySeq,
+  ]);
 
   // 同步宿主 Design Mode 状态到沙箱 iframe
   useEffect(() => {
     if (previewStatus !== 'ready') return;
     const enabled = designMode && !isGenerating && !isFullscreenPreview && rightTab === 'preview';
     postToSandbox('toggle_design_mode', { enabled });
-  }, [designMode, isFullscreenPreview, isGenerating, iframeKey, postToSandbox, previewStatus, rightTab]);
+  }, [
+    activeLivePreviewUrl,
+    designMode,
+    isFullscreenPreview,
+    isGenerating,
+    iframeKey,
+    postToSandbox,
+    previewStatus,
+    rightTab,
+    sandboxReadySeq,
+  ]);
 
   // 同步悬浮锚点高亮指令到沙箱 iframe
   useEffect(() => {
@@ -468,7 +510,7 @@ export function SandboxPreviewStage({
     } else {
       postToSandbox('highlight_anchor', {});
     }
-  }, [hoveredInspectAnchor, iframeKey, postToSandbox, previewStatus]);
+  }, [activeLivePreviewUrl, hoveredInspectAnchor, iframeKey, postToSandbox, previewStatus, sandboxReadySeq]);
 
   // 严格校验 event.source 与当前 renderToken 后接收沙箱消息
   useEffect(() => {
@@ -496,10 +538,15 @@ export function SandboxPreviewStage({
         | undefined;
 
       if (!data || data.source !== 'snapbuild-sandbox') return;
-      if (!data.renderToken || data.renderToken !== activeTokenRef.current) return;
+      const expectedToken =
+        activeLiveUrlRef.current && liveTokenRef.current
+          ? liveTokenRef.current
+          : activeTokenRef.current;
+      if (!data.renderToken || data.renderToken !== expectedToken) return;
 
       if (data.type === 'ready') {
         setPreviewStatus('ready');
+        setSandboxReadySeq((n) => n + 1);
         return;
       }
 
@@ -929,7 +976,9 @@ export function SandboxPreviewStage({
         length: 1,
       });
       setAddressInput('/');
-      setPreviewStatus('compiling');
+      if (!activeLiveUrlRef.current) {
+        setPreviewStatus('compiling');
+      }
       setPreviewError(null);
 
       void compileSandboxHtml({
@@ -1507,6 +1556,10 @@ export function SandboxPreviewStage({
                     title="SnapBuild 真实工作区实时预览"
                     sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
                     src={activeLivePreviewUrl}
+                    onLoad={() => {
+                      setPreviewStatus('ready');
+                      setSandboxReadySeq((n) => n + 1);
+                    }}
                     className="h-full w-full border-0 bg-transparent"
                   />
                 ) : (
