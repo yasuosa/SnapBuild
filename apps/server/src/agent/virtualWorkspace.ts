@@ -93,8 +93,12 @@ function findLineNumberAtOffset(content: string, offset: number): number {
 function findUniqueTrimmedLineMatch(
   normalizedContent: string,
   normalizedSearch: string,
-): { startOffset: number; endOffset: number; matchedLine: number } | null {
-  const searchLines = normalizedSearch.split('\n');
+): { startOffset: number; endOffset: number; matchedLine: number; strippedTrailingNewline: boolean } | null {
+  const strippedTrailingNewline = normalizedSearch.endsWith('\n');
+  const effectiveSearch = strippedTrailingNewline
+    ? normalizedSearch.slice(0, -1)
+    : normalizedSearch;
+  const searchLines = effectiveSearch.split('\n');
   if (searchLines.length === 0) return null;
   const trimmedSearch = searchLines.map((l) => l.trim());
   // 至少包含一个非空有效行，避免全空片段误匹配
@@ -130,7 +134,104 @@ function findUniqueTrimmedLineMatch(
     }
   }
 
-  return hits.length === 1 ? hits[0] : null;
+  return hits.length === 1 ? { ...hits[0], strippedTrailingNewline } : null;
+}
+
+/**
+ * 严格唯一的去水平空白行匹配兜底：
+ * 当长坐标数组或表达式仅因空格/逗号后空格（如 `[-168, 70]` vs `[-168,70]`）差异导致精确与去缩进均未命中时，
+ * 仅在非空白骨架 >= 16 字符且全文件严格唯一命中 1 次时放行，避免整批原子修补无谓失败。
+ */
+function findUniqueCompactLineMatch(
+  normalizedContent: string,
+  normalizedSearch: string,
+): { startOffset: number; endOffset: number; matchedLine: number; strippedTrailingNewline: boolean } | null {
+  const strippedTrailingNewline = normalizedSearch.endsWith('\n');
+  const effectiveSearch = strippedTrailingNewline
+    ? normalizedSearch.slice(0, -1)
+    : normalizedSearch;
+  const searchLines = effectiveSearch.split('\n');
+  if (searchLines.length === 0) return null;
+  const compactSearch = searchLines.map((l) => l.replace(/[ \t]+/g, ''));
+  const totalNonWsChars = compactSearch.reduce((sum, l) => sum + l.length, 0);
+  if (totalNonWsChars < 16) return null;
+
+  const contentLines = normalizedContent.split('\n');
+  if (searchLines.length > contentLines.length) return null;
+
+  const lineStartOffsets: number[] = [];
+  let acc = 0;
+  for (let i = 0; i < contentLines.length; i++) {
+    lineStartOffsets.push(acc);
+    acc += contentLines[i].length + 1;
+  }
+
+  const hits: Array<{ startOffset: number; endOffset: number; matchedLine: number }> = [];
+  for (let i = 0; i <= contentLines.length - searchLines.length; i++) {
+    let allMatch = true;
+    for (let j = 0; j < searchLines.length; j++) {
+      if (contentLines[i + j].replace(/[ \t]+/g, '') !== compactSearch[j]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      const startOffset = lineStartOffsets[i];
+      const lastLineIdx = i + searchLines.length - 1;
+      const endOffset = lineStartOffsets[lastLineIdx] + contentLines[lastLineIdx].length;
+      hits.push({ startOffset, endOffset, matchedLine: i + 1 });
+      if (hits.length > 1) {
+        return null;
+      }
+    }
+  }
+
+  return hits.length === 1 ? { ...hits[0], strippedTrailingNewline } : null;
+}
+
+function buildMissedSearchDiagnosticHint(
+  contentLines: string[],
+  normalizedSearch: string,
+): string {
+  const anchorLine =
+    normalizedSearch
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.length >= 4) ?? '';
+  if (!anchorLine) return '';
+
+  const compactAnchor = anchorLine.replace(/[ \t]+/g, '');
+  const probeTokens: string[] = [];
+  if (anchorLine.length >= 6) {
+    probeTokens.push(anchorLine.slice(0, Math.min(36, anchorLine.length)));
+  }
+  if (compactAnchor.length >= 8) {
+    probeTokens.push(compactAnchor.slice(0, Math.min(24, compactAnchor.length)));
+  }
+  const identMatches = anchorLine.match(/[a-zA-Z_][a-zA-Z0-9_]{3,}|-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?/g);
+  if (identMatches) {
+    for (const tok of identMatches.slice(0, 3)) {
+      if (!probeTokens.includes(tok)) probeTokens.push(tok);
+    }
+  }
+
+  const nearby: string[] = [];
+  for (let i = 0; i < contentLines.length && nearby.length < 2; i++) {
+    const line = contentLines[i];
+    const compactLine = line.replace(/[ \t]+/g, '');
+    if (
+      probeTokens.some((tok) => line.includes(tok) || compactLine.includes(tok))
+    ) {
+      const preview = line.length > 160 ? `${line.slice(0, 160)}…` : line;
+      nearby.push(`L${i + 1}: ${preview}`);
+    }
+  }
+
+  const searchPreview = anchorLine.length > 72 ? `${anchorLine.slice(0, 72)}…` : anchorLine;
+  if (nearby.length > 0) {
+    return `（search 首行 "${searchPreview}"，文件中相近行：${nearby.join(' | ')}）`;
+  }
+  return `（search 首行 "${searchPreview}"，建议先 read_file 核对最新行号或改用 replace_lines）`;
 }
 
 export interface MultiPatchEditInput {
@@ -547,6 +648,7 @@ export class VirtualWorkspace {
     }
 
     const normalizedContent = existing.replace(/\r\n/g, '\n');
+    const contentLines = normalizedContent.split('\n');
     const resolved: Array<{
       index: number;
       startOffset: number;
@@ -588,17 +690,25 @@ export class VirtualWorkspace {
           `第 ${i + 1} 项编辑在 ${cleanPath} 中命中 ${exactOffsets.length} 次（须唯一命中 1 次），请补充前后上下文`,
         );
       } else {
-        const fuzzyHit = findUniqueTrimmedLineMatch(normalizedContent, normalizedSearch);
+        const fuzzyHit =
+          findUniqueTrimmedLineMatch(normalizedContent, normalizedSearch) ??
+          findUniqueCompactLineMatch(normalizedContent, normalizedSearch);
         if (fuzzyHit) {
+          const effectiveReplace =
+            fuzzyHit.strippedTrailingNewline && normalizedReplace.endsWith('\n')
+              ? normalizedReplace.slice(0, -1)
+              : normalizedReplace;
           resolved.push({
             index: i + 1,
             startOffset: fuzzyHit.startOffset,
             endOffset: fuzzyHit.endOffset,
             matchedLine: fuzzyHit.matchedLine,
-            replace: normalizedReplace,
+            replace: effectiveReplace,
           });
         } else {
-          errors.push(`第 ${i + 1} 项编辑在 ${cleanPath} 中未匹配到目标片段（命中 0 次）`);
+          const hint =
+            errors.length < 3 ? buildMissedSearchDiagnosticHint(contentLines, normalizedSearch) : '';
+          errors.push(`第 ${i + 1} 项编辑在 ${cleanPath} 中未匹配到目标片段（命中 0 次）${hint}`);
         }
       }
     }

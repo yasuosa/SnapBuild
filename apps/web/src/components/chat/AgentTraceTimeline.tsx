@@ -84,7 +84,14 @@ type RenderNode =
   | { type: 'continuation_divider'; info: LiveContinuationInfo };
 
 const READ_ONLY_TOOLS = new Set(['list_files', 'read_file', 'search_files', 'read_attachment']);
-const WRITE_TOOLS = new Set(['write_file', 'patch_file', 'delete_file', 'import_attachment']);
+const WRITE_TOOLS = new Set([
+  'write_file',
+  'patch_file',
+  'multi_patch_file',
+  'replace_lines',
+  'delete_file',
+  'import_attachment',
+]);
 const FALLBACK_TOOL_NAMES = new Set(['fallback', 'fallback_fast', 'protocol_extract']);
 
 function formatStreamBytes(bytes: number): string {
@@ -1497,6 +1504,11 @@ export function AgentTraceTimeline({
                     loading="lazy"
                     className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-105"
                   />
+                  {media.alt && (
+                    <span className="pointer-events-none absolute top-1 left-1 max-w-[82%] truncate rounded bg-black/65 px-1 py-0.5 text-[9px] font-medium leading-none text-white/95 backdrop-blur-[2px]">
+                      {media.alt}
+                    </span>
+                  )}
                   {dimsText && (
                     <span className="pointer-events-none absolute right-1 bottom-1 rounded bg-black/65 px-1 py-0.5 font-mono tabular-nums text-[9px] leading-none text-white/95 backdrop-blur-[2px]">
                       {dimsText}

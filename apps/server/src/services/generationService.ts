@@ -3868,7 +3868,10 @@ export async function executeGenerationStream(
                 );
               }
 
-              const mediaPreviews = toStepMediaPreviews(toolRes.generatedImageAssets);
+              const mediaPreviews = [
+                ...toStepMediaPreviews(toolRes.generatedImageAssets),
+                ...(toolRes.stepMediaPreviews ?? []),
+              ].slice(0, 6);
               const persistedArgsPreview =
                 mediaPreviews.length > 0 ? { ...argsPreview, mediaPreviews } : argsPreview;
 
@@ -4344,7 +4347,10 @@ export async function executeGenerationStream(
               });
             }
 
-            const serialMediaPreviews = toStepMediaPreviews(toolRes.generatedImageAssets);
+            const serialMediaPreviews = [
+              ...toStepMediaPreviews(toolRes.generatedImageAssets),
+              ...(toolRes.stepMediaPreviews ?? []),
+            ].slice(0, 6);
             const persistedSerialArgsPreview =
               serialMediaPreviews.length > 0
                 ? { ...argsPreview, mediaPreviews: serialMediaPreviews }

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { executeAgentTool, sanitizeArgsPreview } from '../src/agent/tools.ts';
 import { VirtualWorkspace } from '../src/agent/virtualWorkspace.ts';
 import { isTargetedLocalEditPrompt } from '../src/services/generation/promptHelpers.ts';
 
@@ -119,4 +120,73 @@ test('isTargetedLocalEditPrompt routes local tweaks to Fast Apply while preservi
     }),
     false,
   );
+});
+
+test('patchFileMulti supports spacing-insensitive long line matching, trailing newline normalization, diagnostic hints, and stringified edits', async () => {
+  const initial = [
+    'const CONTINENTS = [',
+    '    [[-168,70],[-145,72],[-125,62],[-112,55],[-104,49]],',
+    '    [[-80,10],[-70,-5],[-55,-20],[-65,-40],[-75,-20]],',
+    '];',
+  ].join('\n');
+  const ws = new VirtualWorkspace([{ path: 'src/App.tsx', content: initial }]);
+
+  // 水平空格差异（逗号后带空格）+ 末尾多余换行仍可唯一安全匹配
+  const res = ws.patchFileMulti('src/App.tsx', [
+    {
+      search: '  [[-168, 70], [-145, 72], [-125, 62], [-112, 55], [-104, 49]],\n',
+      replace: '    [[-168,70],[-145,72],[-125,62],[-112,55],[-104,49],[-96,50]],\n',
+    },
+  ]);
+  assert.equal(res.appliedCount, 1);
+  assert.deepEqual(res.matchedLines, [2]);
+  assert.match(ws.getFileContent('src/App.tsx') ?? '', /\[-96,50\]/);
+
+  // 真实未命中时必须附带文件中相近行号提示，方便模型一步修正
+  assert.throws(
+    () => {
+      ws.patchFileMulti('src/App.tsx', [
+        {
+          search: '    [[-80,10],[-70,-5],[-55,-20],[-99,-99]],',
+          replace: '    [[-80,10]],',
+        },
+      ]);
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /原子校验失败/);
+      assert.match(err.message, /L3:/);
+      return true;
+    },
+  );
+
+  // sanitizeArgsPreview 应将 multi_patch_file 的 edits 格式化为结构化预览
+  const preview = sanitizeArgsPreview('multi_patch_file', {
+    path: 'src/App.tsx',
+    edits: JSON.stringify([{ search: 'const CONTINENTS = [', replace: 'const LAND = [' }]),
+  });
+  assert.equal(preview.editsCount, 1);
+  assert.ok(Array.isArray(preview.edits));
+
+  // executeAgentTool 兼容网关把 edits 双重编码为 JSON 字符串的情况
+  const toolRes = await executeAgentTool(
+    {
+      id: 'call_mp_str',
+      name: 'multi_patch_file',
+      arguments: {
+        path: 'src/App.tsx',
+        edits: JSON.stringify([
+          { search: 'const CONTINENTS = [', replace: 'const LAND_POLYGONS = [' },
+        ]),
+      },
+    },
+    {
+      db: null as never,
+      workspace: ws,
+      frontendStack: 'react-ts',
+      backendStack: 'none',
+    },
+  );
+  assert.equal(toolRes.ok, true);
+  assert.match(ws.getFileContent('src/App.tsx') ?? '', /LAND_POLYGONS/);
 });

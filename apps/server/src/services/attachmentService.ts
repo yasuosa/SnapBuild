@@ -42,6 +42,7 @@ export const MAX_TOTAL_TEXT_BYTES = 1536 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = MAX_IMAGES_PER_MESSAGE + MAX_TEXT_FILES_PER_MESSAGE;
 export const ORPHAN_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
 const ATTACHMENT_ASSET_SIGN_PURPOSE = 'snapbuild-attachment-asset-v1';
+export const INSPECT_SCREENSHOT_DIR_PREFIX = 'inspect-screenshots/';
 export const VIRTUAL_ASSET_URL_RE =
   /\/__snap_asset__\/([a-zA-Z0-9_-]+)\/([0-9a-f]{32}\.[a-z0-9]+)/g;
 
@@ -479,6 +480,7 @@ export function persistSessionImageBuffer(
     sessionId: string | null;
     messageId?: string | null;
     nameHint?: string;
+    relativeDir?: 'generated-media' | 'inspect-screenshots';
     maxBytes?: number;
   },
 ): PersistedSessionImageAsset {
@@ -512,7 +514,8 @@ export function persistSessionImageBuffer(
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'media-image';
   const fileName = `${safeStem}-${id.slice(0, 8)}.${detected.ext}`;
-  const relativePath = `generated-media/${fileName}`;
+  const relativeDir = params.relativeDir === 'inspect-screenshots' ? 'inspect-screenshots' : 'generated-media';
+  const relativePath = `${relativeDir}/${fileName}`;
 
   const attachmentsRoot = getAttachmentsDir();
   const ownerSeg = buildSafeOwnerSegment(params.ownerId);
@@ -1005,9 +1008,15 @@ export function collectSessionAttachmentContext(
   const seenTextIds = new Set(textFiles.map((t) => t.id));
   const attachmentsRoot = getAttachmentsDir();
 
-  // 取本会话所有已绑定历史消息的附件（倒序优先最新，最多保留 20 张图 + 60 个文本文件）
+  // 取本会话所有已绑定历史消息的附件（倒序优先最新，最多保留 20 张图 + 60 个文本文件）；
+  // 排除 inspect-screenshots/ 浏览器验收截图，避免模型误将调试截图当作业务素材嵌入页面。
   const historyRecords = listAttachmentRecordsBySession(db, sessionId)
-    .filter((rec) => rec.messageId !== null && !currentIds.has(rec.id))
+    .filter(
+      (rec) =>
+        rec.messageId !== null &&
+        !currentIds.has(rec.id) &&
+        !rec.relativePath.startsWith(INSPECT_SCREENSHOT_DIR_PREFIX),
+    )
     .reverse();
 
   for (const rec of historyRecords) {
