@@ -36,7 +36,14 @@ export interface StepProgressSignals {
   executedQuestion?: boolean;
   /** 本步是否成功生成或检索落盘了新的图片素材 */
   generatedMedia?: boolean;
+  /** 本步是否执行了真实调试/验证/环境排查动作（inspect_preview / run_command / web_search / fetch_url） */
+  ranDiagnosticTool?: boolean;
+  /** 本步调试/验证动作的稳定签名，用于区分“递进排查”与“原地重复打转” */
+  diagnosticActionSignature?: string | null;
 }
+
+const MAX_CONSECUTIVE_DIAGNOSTIC_ONLY_STEPS = 10;
+const SAME_DIAGNOSTIC_ACTION_STREAK_LIMIT = 3;
 
 function getTaskStatusRank(status: AgentTaskItem['status']): number {
   if (status === 'completed') return 2;
@@ -77,7 +84,11 @@ export class ProgressTracker {
   private stageStartWorkspaceHash: string;
   private stageStartCompletedTaskCount = 0;
   private stageVerifyImproved = false;
+  private stageDiagnosticAdvanced = false;
   private prevVerifyErrorCount: number | null = null;
+  private consecutiveDiagnosticOnlySteps = 0;
+  private lastDiagnosticActionHash: string | null = null;
+  private sameDiagnosticActionStreak = 0;
 
   constructor(initialFileMap: Map<string, string>) {
     this.lastWorkspaceHash = computeWorkspaceHash(initialFileMap);
@@ -186,13 +197,46 @@ export class ProgressTracker {
     this.lastCompletedTaskCount = completedTaskCount;
     this.lastTaskRankMap = nextTaskRankMap;
 
-    const madeProgress =
+    const coreProgress =
       workspaceChanged ||
       taskStateAdvanced ||
       Boolean(signals.loadedNewSkill) ||
       Boolean(signals.verifyPassed) ||
       Boolean(signals.executedQuestion) ||
       Boolean(signals.generatedMedia);
+
+    let diagnosticProgress = false;
+    if (coreProgress) {
+      this.consecutiveDiagnosticOnlySteps = 0;
+      this.lastDiagnosticActionHash = null;
+      this.sameDiagnosticActionStreak = 0;
+    } else if (signals.ranDiagnosticTool) {
+      const sigHash = signals.diagnosticActionSignature
+        ? crypto
+            .createHash('sha256')
+            .update(signals.diagnosticActionSignature, 'utf8')
+            .digest('hex')
+            .slice(0, 16)
+        : null;
+      if (sigHash && sigHash === this.lastDiagnosticActionHash) {
+        this.sameDiagnosticActionStreak += 1;
+      } else {
+        this.lastDiagnosticActionHash = sigHash;
+        this.sameDiagnosticActionStreak = 1;
+      }
+      this.consecutiveDiagnosticOnlySteps += 1;
+      // 递进式浏览器/命令行排查允许连续多步不改代码（如打开->看图->eval->拖拽->切视口），
+      // 仅对连续执行完全相同排查动作或超过 10 步纯排查未落码的情况才视为停滞
+      if (
+        this.consecutiveDiagnosticOnlySteps <= MAX_CONSECUTIVE_DIAGNOSTIC_ONLY_STEPS &&
+        this.sameDiagnosticActionStreak < SAME_DIAGNOSTIC_ACTION_STREAK_LIMIT
+      ) {
+        diagnosticProgress = true;
+        this.stageDiagnosticAdvanced = true;
+      }
+    }
+
+    const madeProgress = coreProgress || diagnosticProgress;
 
     if (madeProgress) {
       this.noProgressSteps = 0;
@@ -208,7 +252,8 @@ export class ProgressTracker {
     return (
       currentHash !== this.stageStartWorkspaceHash ||
       this.getCompletedTasks().length > this.stageStartCompletedTaskCount ||
-      this.stageVerifyImproved
+      this.stageVerifyImproved ||
+      this.stageDiagnosticAdvanced
     );
   }
 
@@ -216,6 +261,7 @@ export class ProgressTracker {
     this.stageStartWorkspaceHash = computeWorkspaceHash(currentFileMap);
     this.stageStartCompletedTaskCount = this.getCompletedTasks().length;
     this.stageVerifyImproved = false;
+    this.stageDiagnosticAdvanced = false;
   }
 }
 

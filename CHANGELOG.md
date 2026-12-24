@@ -2,6 +2,20 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.27.0
+
+- **持久化有状态浏览器调试会话与主编码模型直接多模态看图**：
+  - 升级 `liveBrowserInspector.ts`，新增按 `runId` 复用的 `RunBrowserSessionManager`（单次运行内保持无头 Chrome + CDP 持久化会话，任务结束与进程退出统一回收，同时销毁子进程管道句柄杜绝残留）；扩展 `inspect_preview` 同时支持 `mode="audit"`（三视口完整体检 + `@e1/@e2` 元素树 + `canvases` 缓冲尺寸明细）与 `mode="step"`（原地保持页面状态连续执行 `eval`、`click`、`fill`、`select`、`press`、`set_slider`、真实 CDP `Input.dispatchMouseEvent` 拖拽 `drag`、`viewport`、`reload`、`screenshot`、`console`），单次运行上限放宽至 16 次，并针对首次冷启 Vite `optimizeDeps` 增加自适应等待与瞬态复采避免误报白屏。
+  - 全协议打通工具结果多模态截图回传：扩展 `LLMAgentMessage` 工具消息携带 `images`，适配 Claude（原生 `tool_result` 多模态块）、Gemini（`functionResponse` + `inlineData`）与 OpenAI 兼容接口（批后紧跟 `user` 多模态消息并支持纯文本模型自动降级重试）；主编码模型支持视觉时直接接收 `inspect_preview` 与收尾自检的 JPEG 实拍截图，同时新增 `pruneOldToolImagesInPlace` 自动保留最近 2 轮截图以控成本。
+- **修复深度调试误杀与放宽 Agent 编排预算**：
+  - 升级 `ProgressTracker` 与 `generationService.ts`：将递进式 `inspect_preview`、`run_command`、`web_search`、`fetch_url` 纳入有效推进信号（允许连续最多 10 步不同调试动作不触发 `stuck_loop` 误杀），仅在连续 3 次执行完全相同排查动作时判定停滞；同步将软 Token 预算放宽至 240k、上下文折叠阈值放宽至 105k、前期探索提醒延后至第 6 步，默认站点步数上限升级至单阶段 18 步 / 总计 40 步 / 480 秒。
+- **磁盘优先实时直写、后台预热 Vite 与 `.snapbuild/dev.log` 可观测**：
+  - 为 `VirtualWorkspace` 增加 `WorkspaceDiskMirror` 写穿钩子，构建模式下每次 `write_file`/`patch_file`/`multi_patch_file`/`replace_lines`/`delete_file` 实时直写磁盘驱动 Vite HMR；老项目启动或新项目首次落盘前端入口时自动后台预热 Vite Dev Server（并发去重）。
+  - `WorkspaceSandboxManager` 将 Vite/后端/依赖日志同步持久化至 `.snapbuild/dev.log`（自动限幅且隔离于版本快照之外），支持 Agent 直接 `read_file({ path: ".snapbuild/dev.log" })` 查阅，并在 `run_command` 返回当前热运行的 `livePreviewUrl` 与日志路径。
+- **工程模板与交付体验补齐**：
+  - `workspaceTemplates.ts` 新建 `react-ts`/`vue-ts` 工程默认开启 TypeScript `strict: true`（不阻塞未用变量），并为 `index.html` 注入非阻塞 `Inter` + `Noto Sans SC` 字体加载与中英文无衬线回退栈（无头浏览器自动忽略外部字体 CDN 失败不误报网络错误）。
+  - 贯通 `done` SSE `followUpSuggestions` 与持久化注释协议，Agent 完成构建后可在对话消息底部渲染 1~3 个可一键点击续聊的后续追问建议芯片。
+
 ## v0.26.0
 
 - **Phase 0：彻底清零全仓硬编码补丁与跨品类污染源**：

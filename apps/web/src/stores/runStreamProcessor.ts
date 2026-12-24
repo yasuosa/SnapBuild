@@ -22,6 +22,7 @@ import type { WorkspaceState } from './useWorkspaceStore';
 import {
   computeStreamingDiffs,
   countLines,
+  encodeSuggestionsCommentForClient,
   extractPlansByMessage,
   extractRunOutcomes,
   extractSkillSlugFromArgs,
@@ -31,6 +32,7 @@ import {
   formatVerifySummary,
   handleQuotaOrTrialError,
   pickInitialFilePath,
+  stripPlanCommentFromContent,
   toSessionSummary,
   upsertSessionSummary,
   upsertVersion,
@@ -1179,7 +1181,16 @@ export function createRunStreamProcessor(params: {
               m.id === assistantMsgId
                 ? {
                     ...m,
-                    content: streamSnap.streamingText || m.content,
+                    content: (() => {
+                      const raw = streamSnap.streamingText || m.content;
+                      const sugComment =
+                        evt.data.followUpSuggestions && evt.data.followUpSuggestions.length > 0
+                          ? encodeSuggestionsCommentForClient(evt.data.followUpSuggestions)
+                          : '';
+                      if (!sugComment) return raw;
+                      const cleaned = stripPlanCommentFromContent(raw);
+                      return cleaned ? `${cleaned}\n\n${sugComment}` : sugComment;
+                    })(),
                     status: 'completed',
                     resultVersionId: finalVersionId ?? m.resultVersionId,
                     runId: evt.data.runId ?? finalizedRun?.id ?? m.runId,

@@ -60,10 +60,20 @@ const BASE_PACKAGE_VERSIONS: Record<string, string> = {
   '@radix-ui/react-tooltip': '^1.5.1',
 };
 
+const DEFAULT_FONT_LINK_TAGS = `    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />`;
+
 const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --background: #ffffff;
   --foreground: #09090b;
   --card: #ffffff;
@@ -109,6 +119,7 @@ const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 }
 
 @theme inline {
+  --font-sans: var(--font-sans);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -552,7 +563,7 @@ export function ensureWorkspaceScaffold(params: {
 
     writeIfMissing(
       'index.html',
-      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <div id="root"></div>\n    <script type="module" src="/${mainRel}"></script>\n  </body>\n</html>\n`,
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body class="font-sans antialiased">\n    <div id="root"></div>\n    <script type="module" src="/${mainRel}"></script>\n  </body>\n</html>\n`,
     );
 
     if (
@@ -580,7 +591,9 @@ export function ensureWorkspaceScaffold(params: {
               moduleDetection: 'force',
               noEmit: true,
               jsx: 'react-jsx',
-              strict: false,
+              strict: true,
+              noUnusedLocals: false,
+              noUnusedParameters: false,
               baseUrl: '.',
               paths: { '@/*': ['./src/*'] },
             },
@@ -620,7 +633,7 @@ export function ensureWorkspaceScaffold(params: {
     }
     writeIfMissing(
       'index.html',
-      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n  </head>\n  <body>\n    <div id="app"></div>\n    <script type="module" src="/src/main.ts"></script>\n  </body>\n</html>\n`,
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body class="font-sans antialiased">\n    <div id="app"></div>\n    <script type="module" src="/src/main.ts"></script>\n  </body>\n</html>\n`,
     );
     if (
       !fs.existsSync(path.join(frontendDir, 'vite.config.ts')) &&
@@ -644,7 +657,9 @@ export function ensureWorkspaceScaffold(params: {
             moduleResolution: 'bundler',
             allowImportingTsExtensions: true,
             noEmit: true,
-            strict: false,
+            strict: true,
+            noUnusedLocals: false,
+            noUnusedParameters: false,
             baseUrl: '.',
             paths: { '@/*': ['./src/*'] },
           },

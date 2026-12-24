@@ -34,10 +34,10 @@ import { sanitizeFilePath } from '../../security/pathSanitizer.js';
 
 export const MAX_TOOL_CALLS_PER_STEP = 8;
 export const MAX_QUESTIONS_PER_RUN = 1;
-export const CONTEXT_FOLD_TOKEN_THRESHOLD = 80_000;
-export const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 65_000;
+export const CONTEXT_FOLD_TOKEN_THRESHOLD = 105_000;
+export const CONTINUATION_CONTEXT_FOLD_TOKEN_THRESHOLD = 85_000;
 export const TOOL_OUTPUT_COMPRESS_THRESHOLD = 1200;
-export const AGENT_SOFT_TOKEN_BUDGET = 120_000;
+export const AGENT_SOFT_TOKEN_BUDGET = 240_000;
 export const STAGE_WRAPUP_REMAINING_SEC = 45;
 export const AUTO_CONTINUE_MIN_REMAINING_SEC = 20;
 export const MAX_EXTERNAL_AGENT_TOOLS = 40;
@@ -596,13 +596,46 @@ export function estimateAgentContextTokens(
         total += estimateTextTokens(tc.rawArguments ?? JSON.stringify(tc.arguments ?? {})) + 24;
       }
     }
+    if ((msg.role === 'user' || msg.role === 'tool') && msg.images && msg.images.length > 0) {
+      total += msg.images.length * 1200;
+    }
   }
   return total;
 }
 
 /**
+ * 裁剪历史轮次中过旧的浏览器调试截图，仅保留最近 keepLatestImageTurns 个带图工具消息的像素数据，
+ * 避免连续多轮实机截图排查撑爆上下文 Token 预算。
+ */
+export function pruneOldToolImagesInPlace(
+  messages: LLMAgentMessage[],
+  keepLatestImageTurns = 2,
+): boolean {
+  const imageToolIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role === 'tool' && msg.images && msg.images.length > 0) {
+      imageToolIndices.push(i);
+    }
+  }
+  if (imageToolIndices.length <= keepLatestImageTurns) {
+    return false;
+  }
+  const pruneCount = imageToolIndices.length - keepLatestImageTurns;
+  for (let k = 0; k < pruneCount; k++) {
+    const idx = imageToolIndices[k];
+    const msg = messages[idx];
+    if (msg.role === 'tool' && msg.images && msg.images.length > 0) {
+      const { images: _dropped, ...rest } = msg;
+      messages[idx] = rest;
+    }
+  }
+  return true;
+}
+
+/**
  * 仅在累计上下文超过阈值时执行一次安全折叠，保留前 2 轮与最近 4 轮完整，
- * 仅折叠中间旧轮次中超过阈值的工具输出，避免日常多步任务原地改写早期消息击穿 Prompt Cache。
+ * 仅折叠中间旧轮次中超过阈值的工具输出并剥离过期截图，避免日常多步任务原地改写早期消息击穿 Prompt Cache。
  */
 export function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boolean {
   const turns: Array<{ start: number; end: number }> = [];
@@ -633,19 +666,72 @@ export function foldMiddleToolOutputsInPlace(messages: LLMAgentMessage[]): boole
     const { start, end } = turns[t];
     for (let i = start; i <= end; i++) {
       const msg = messages[i];
-      if (msg.role !== 'tool' || msg.content.length <= TOOL_OUTPUT_COMPRESS_THRESHOLD) {
+      if (msg.role !== 'tool') continue;
+      const hasImages = Boolean(msg.images && msg.images.length > 0);
+      if (msg.content.length <= TOOL_OUTPUT_COMPRESS_THRESHOLD && !hasImages) {
         continue;
       }
-      const head = msg.content.slice(0, 600);
+      const { images: _dropped, ...rest } = msg;
+      const nextContent =
+        msg.content.length > TOOL_OUTPUT_COMPRESS_THRESHOLD
+          ? `${msg.content.slice(0, 600)}\n...[上下文超出阈值，已安全折叠该中间轮次工具输出（原长 ${msg.content.length} 字符）；如需完整内容请重新调用 read_file]...`
+          : msg.content;
       messages[i] = {
-        ...msg,
-        content: `${head}\n...[上下文超出 80k Token 阈值，已安全折叠该中间轮次工具输出（原长 ${msg.content.length} 字符）；如需完整内容请重新调用 read_file]...`,
+        ...rest,
+        content: nextContent,
       };
       changed = true;
     }
   }
 
   return changed;
+}
+
+/**
+ * 提取并剥离模型收尾附带的 <snap_suggestions>["...", "..."]</snap_suggestions> 追问建议块，
+ * 以及持久化注释 <!-- snap_suggestions:... --> 序列化工具。
+ */
+export function extractAndStripInlineSuggestions(rawText: string): {
+  cleanedText: string;
+  suggestions: string[];
+} {
+  if (!rawText) return { cleanedText: '', suggestions: [] };
+  const re = /<snap_suggestions>\s*([\s\S]*?)\s*<\/snap_suggestions>/gi;
+  let suggestions: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(rawText)) !== null) {
+    const inner = (match[1] ?? '').trim();
+    if (!inner) continue;
+    try {
+      const parsed = JSON.parse(inner) as unknown;
+      if (Array.isArray(parsed)) {
+        suggestions = parsed
+          .filter((x): x is string => typeof x === 'string')
+          .map((s) => s.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64))
+          .filter((s) => s.length >= 2)
+          .slice(0, 3);
+      }
+    } catch {
+      // 兼容按行/列表输出
+      suggestions = inner
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^[-*•\d.)\s]+/, '').trim().slice(0, 64))
+        .filter((s) => s.length >= 2)
+        .slice(0, 3);
+    }
+  }
+  const cleanedText = rawText.replace(re, '').trim();
+  return { cleanedText, suggestions };
+}
+
+export function serializeSuggestionsComment(suggestions: string[]): string {
+  const clean = suggestions
+    .map((s) => s.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64))
+    .filter((s) => s.length >= 2)
+    .slice(0, 3);
+  if (clean.length === 0) return '';
+  const encoded = Buffer.from(JSON.stringify(clean), 'utf8').toString('base64');
+  return `<!-- snap_suggestions:${encoded} -->`;
 }
 
 export function addTokenUsage(target: TokenUsage, incoming: TokenUsage | null): boolean {

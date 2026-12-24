@@ -15,6 +15,7 @@ import {
   Palette,
   Play,
   RotateCcw,
+  Sparkles,
   Square,
   Undo2,
   User,
@@ -45,6 +46,7 @@ import {
 } from '../../stores/useStreamStore';
 import {
   extractPlanFromMessageContent,
+  extractSuggestionsFromMessageContent,
   stripPlanCommentFromContent,
   useWorkspaceStore,
 } from '../../stores/useWorkspaceStore';
@@ -767,6 +769,10 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     () => stripPlanCommentFromContent(effectiveContent),
     [effectiveContent],
   );
+  const followUpSuggestions = useMemo(
+    () => (isCurrentStreaming ? [] : extractSuggestionsFromMessageContent(effectiveContent)),
+    [isCurrentStreaming, effectiveContent],
+  );
   const archivedTasks = isCurrentStreaming ? undefined : archivedTasksForRun;
 
   // 若后端历史 run 未内联返回 steps，自动按需补拉一次
@@ -1368,6 +1374,28 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         {resultVersion && (
           <VersionSnapshotCard version={resultVersion} stageBadge={stageSnapshotBadge} />
         )}
+
+        {isLatestMessage &&
+          !isCurrentStreaming &&
+          !isGenerating &&
+          message.status === 'completed' &&
+          !pausedQuestion &&
+          !isStageHandoff &&
+          followUpSuggestions.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {followUpSuggestions.map((suggestion) => (
+                <button
+                  key={suggestion}
+                  type="button"
+                  onClick={() => void sendPrompt(suggestion)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--accent-focus)]/50 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" />
+                  <span className="truncate">{suggestion}</span>
+                </button>
+              ))}
+            </div>
+          )}
 
         {pausedQuestion && resolvedRunId && (
           <UserQuestionCard

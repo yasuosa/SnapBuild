@@ -11,6 +11,7 @@ import type {
   FrontendStack,
 } from '@snapbuild/shared';
 import type {
+  LLMAttachmentImage,
   LLMAttachmentTextFile,
   LLMSessionImageAsset,
   LLMToolCall,
@@ -588,28 +589,58 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
   {
     name: 'inspect_preview',
     description:
-      '在服务端真实无头 Chrome（支持 SwiftShader WebGL）中打开当前应用的实时预览 URL，返回桌面/平板/手机三视口渲染状态、紧凑可交互元素树（@e1/@e2）、真实控制台报错、网络 404/500 报错、破损图片与横向溢出；支持执行任意真实交互动作（goto/click/fill/select/press/set_slider/drag/wait）并结合视觉模型给出像素级修补建议。',
+      '在服务端真实持久化无头 Chrome（支持 SwiftShader WebGL，单次任务内保持会话状态复用）中打开或操控当前应用的实时预览 URL。支持两种模式：1) mode="audit"（默认）：检查桌面(1280×800)/平板/手机多视口渲染、@e1/@e2 可交互元素树、canvas 缓冲明细、控制台报错、网络 404/500 与横向溢出；2) mode="step"：保留当前页面状态原地连续执行 eval（执行任意 DOM/WebGL/状态探测 JS）、click、fill、drag（真实 CDP 鼠标拖拽）、viewport、reload、screenshot、console 等原子调试步骤。若当前执行模型支持视觉，实拍截图将直接回传供你肉眼检视画面质量与交互变化。',
     parameters: {
       type: 'object',
       properties: {
+        mode: {
+          type: 'string',
+          enum: ['audit', 'step'],
+          description:
+            'audit=完整多视口体检（默认）；step=保持当前页面状态执行增量交互/eval/截图排查（类似 agent-browser）',
+        },
         url_path: {
           type: 'string',
-          description: '可选页面路由路径，默认 "/"',
+          description: '可选页面路由路径；audit 模式默认 "/"，step 模式省略则留在当前页面不刷新',
         },
         include_tablet: {
           type: 'boolean',
-          description: '是否同时检查平板视口（768×1024），默认 true',
+          description: 'audit 模式下是否同时检查平板视口（768×1024），默认 true',
+        },
+        include_mobile: {
+          type: 'boolean',
+          description: 'audit 模式下是否同时检查手机视口（390×844），默认 true',
+        },
+        capture_screenshot: {
+          type: 'boolean',
+          description: 'step 模式下结束时是否附带当前视口截图，默认 true',
         },
         actions: {
           type: 'array',
-          description: '可选：按顺序在桌面端执行的真实交互验证步骤（最多 10 步）',
+          description: '按顺序执行的真实浏览器调试与交互步骤（最多 15 步）',
           items: {
             type: 'object',
             properties: {
               type: {
                 type: 'string',
-                enum: ['goto', 'click', 'fill', 'select', 'press', 'set_slider', 'drag', 'drag_canvas', 'wait'],
-                description: '交互动作类型',
+                enum: [
+                  'goto',
+                  'reload',
+                  'viewport',
+                  'snapshot',
+                  'click',
+                  'fill',
+                  'select',
+                  'press',
+                  'set_slider',
+                  'drag',
+                  'drag_canvas',
+                  'eval',
+                  'wait',
+                  'screenshot',
+                  'console',
+                ],
+                description: '调试或交互动作类型',
               },
               ref: {
                 type: 'string',
@@ -617,7 +648,7 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
               },
               text: {
                 type: 'string',
-                description: 'click 时按可见按钮或链接文案匹配',
+                description: 'click 时按可见按钮/链接文案匹配；wait 时等待该文本出现',
               },
               selector: {
                 type: 'string',
@@ -627,6 +658,26 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
                 type: 'string',
                 description: 'goto 时跳转的目标路由路径',
               },
+              expression: {
+                type: 'string',
+                description: 'eval 时在页面上下文执行的 JavaScript 表达式（返回可 JSON 序列化结果）',
+              },
+              label: {
+                type: 'string',
+                description: 'screenshot 时给当前截图命名的简短标签（如 "after-drag"、"after-reset"）',
+              },
+              width: {
+                type: 'integer',
+                description: 'viewport 时目标视口宽度（320~1920）',
+              },
+              height: {
+                type: 'integer',
+                description: 'viewport 时目标视口高度（320~1600）',
+              },
+              mobile: {
+                type: 'boolean',
+                description: 'viewport 时是否开启移动端模拟',
+              },
               value: {
                 description: 'fill/select/set_slider 时写入的文本或数值',
               },
@@ -634,17 +685,45 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
                 type: 'string',
                 description: 'press 时触发的键盘按键名（如 Enter、Escape、Space、ArrowRight）',
               },
+              x: {
+                type: 'number',
+                description: 'click 时直接点击的视口 X 坐标',
+              },
+              y: {
+                type: 'number',
+                description: 'click 时直接点击的视口 Y 坐标',
+              },
+              from_x: {
+                type: 'number',
+                description: 'drag 起点 X 坐标（可选，不传则取目标元素中心）',
+              },
+              from_y: {
+                type: 'number',
+                description: 'drag 起点 Y 坐标（可选）',
+              },
+              to_x: {
+                type: 'number',
+                description: 'drag 终点 X 坐标（可选，不传则用 from_x + dx）',
+              },
+              to_y: {
+                type: 'number',
+                description: 'drag 终点 Y 坐标（可选，不传则用 from_y + dy）',
+              },
               dx: {
                 type: 'number',
-                description: 'drag 时水平拖拽像素偏移，默认 120',
+                description: 'drag 时水平拖拽像素偏移，默认 140',
               },
               dy: {
                 type: 'number',
                 description: 'drag 时垂直拖拽像素偏移，默认 -30',
               },
+              steps: {
+                type: 'integer',
+                description: 'drag 插值步数（2~20，默认 8）',
+              },
               ms: {
                 type: 'number',
-                description: 'wait 时等待毫秒数（50~3000）',
+                description: 'wait 时等待毫秒数（50~4000）',
               },
             },
             required: ['type'],
@@ -987,9 +1066,11 @@ export interface AgentToolExecutionContext {
   workspace: VirtualWorkspace;
   frontendStack: FrontendStack;
   backendStack: BackendStack;
+  runId?: string | null;
   sessionId?: string | null;
   messageId?: string | null;
   ownerId?: string | null;
+  executionSupportsVision?: boolean;
   allowUserSkillScripts?: boolean;
   availableSkillSlugs?: string[];
   loadedStyleSkills?: Set<string>;
@@ -1019,6 +1100,7 @@ export interface AgentToolExecutionResult {
   summary: string;
   llmOutput: string;
   durationMs: number;
+  attachedImages?: LLMAttachmentImage[];
   fileEvent?: {
     path: string;
     action: 'upsert' | 'delete';
@@ -1090,6 +1172,20 @@ export async function executeAgentTool(
         const targetPath = asString(args.path);
         if (!targetPath.trim()) {
           throw new Error('缺少必填参数 path');
+        }
+        const normalizedLogReq = targetPath.trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+        if (normalizedLogReq === '.snapbuild/dev.log' && ctx.sessionId) {
+          const logTail = workspaceSandboxManager.readDevLogTail(ctx.sessionId, 120);
+          return {
+            ok: true,
+            toolName: call.name,
+            toolSource,
+            summary: `读取开发服务日志 .snapbuild/dev.log（${logTail ? `${logTail.split('\n').length} 行` : '空'}）`,
+            llmOutput: logTail
+              ? `File: .snapbuild/dev.log (latest lines)\n${logTail}`
+              : '开发服务日志 .snapbuild/dev.log 当前为空（实时预览服务尚未启动或暂无日志输出）。',
+            durationMs: Date.now() - start,
+          };
         }
         const startLine = asOptionalInt(args.start_line ?? args.startLine);
         const endLine = asOptionalInt(args.end_line ?? args.endLine);
@@ -2246,6 +2342,7 @@ export async function executeAgentTool(
             ? `命令执行成功：${truncatePreview(command, 60)}（${res.durationMs}ms）`
             : `命令退出码 ${res.exitCode}：${truncatePreview(command, 60)}（${res.durationMs}ms）`;
 
+        const runningInfo = workspaceSandboxManager.getRunningPreviewInfo(ctx.sessionId);
         return {
           ok: res.exitCode === 0,
           toolName: call.name,
@@ -2260,6 +2357,12 @@ export async function executeAgentTool(
               stderr: res.stderr,
               ...(syncedBack.length > 0 ? { syncedSourceFiles: syncedBack.slice(0, 20) } : {}),
               ...(newPublicAssets.length > 0 ? { newPublicUrls: newPublicAssets.slice(0, 20) } : {}),
+              ...(runningInfo?.previewUrl
+                ? {
+                    livePreviewUrl: runningInfo.previewUrl,
+                    devLogPath: runningInfo.devLogPath,
+                  }
+                : {}),
             },
             null,
             2,
@@ -2292,7 +2395,7 @@ export async function executeAgentTool(
       }
 
       case 'inspect_preview': {
-        const maxInspectCalls = 4;
+        const maxInspectCalls = 16;
         if (ctx.inspectPreviewState && ctx.inspectPreviewState.calls >= maxInspectCalls) {
           return {
             ok: true,
@@ -2307,49 +2410,95 @@ export async function executeAgentTool(
           ctx.inspectPreviewState.calls += 1;
         }
 
-        const urlPath = asString(args.url_path ?? args.urlPath).trim() || '/';
+        const rawMode = asString(args.mode).trim().toLowerCase();
+        const urlPathArg = asString(args.url_path ?? args.urlPath).trim();
         const includeTablet = args.include_tablet !== false;
+        const includeMobile = args.include_mobile !== false;
+        const captureFinalScreenshot = args.capture_screenshot !== false;
         const rawActions = Array.isArray(args.actions) ? args.actions : [];
 
-        // 优先走真实工作区 Vite Dev Server + 实时浏览器自检（支持任意路由、完整交互、真实网络 404/500 与 @e1 元素树）
+        // 优先走真实工作区 Vite Dev Server + 持久化有状态实时浏览器自检
         if (workspaceSandboxManager.getEngineMode() === 'workspace' && ctx.sessionId) {
+          const validActionTypes = new Set([
+            'goto',
+            'reload',
+            'viewport',
+            'snapshot',
+            'click',
+            'fill',
+            'select',
+            'press',
+            'set_slider',
+            'drag',
+            'eval',
+            'wait',
+            'screenshot',
+            'console',
+          ]);
           const liveActions: BrowserInspectAction[] = [];
-          for (const item of rawActions.slice(0, 10)) {
+          let hasStatefulDebugAction = false;
+          for (const item of rawActions.slice(0, 15)) {
             if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
             const obj = item as Record<string, unknown>;
             const rawType = asString(obj.type).trim();
             const normType = rawType === 'drag_canvas' ? 'drag' : rawType;
-            if (
-              normType !== 'goto' &&
-              normType !== 'click' &&
-              normType !== 'fill' &&
-              normType !== 'select' &&
-              normType !== 'press' &&
-              normType !== 'set_slider' &&
-              normType !== 'drag' &&
-              normType !== 'wait'
-            ) {
+            if (!validActionTypes.has(normType)) {
               continue;
             }
+            if (
+              normType === 'eval' ||
+              normType === 'reload' ||
+              normType === 'viewport' ||
+              normType === 'screenshot' ||
+              normType === 'snapshot' ||
+              normType === 'console'
+            ) {
+              hasStatefulDebugAction = true;
+            }
             liveActions.push({
-              type: normType,
+              type: normType as BrowserInspectAction['type'],
               ...(typeof obj.ref === 'string' && obj.ref.trim() ? { ref: obj.ref.trim().slice(0, 24) } : {}),
               ...(typeof obj.selector === 'string' && obj.selector.trim()
-                ? { selector: obj.selector.trim().slice(0, 140) }
+                ? { selector: obj.selector.trim().slice(0, 160) }
                 : {}),
-              ...(typeof obj.text === 'string' && obj.text.trim() ? { text: obj.text.trim().slice(0, 60) } : {}),
+              ...(typeof obj.text === 'string' && obj.text.trim() ? { text: obj.text.trim().slice(0, 80) } : {}),
               ...(typeof obj.url_path === 'string' && obj.url_path.trim()
                 ? { urlPath: obj.url_path.trim().slice(0, 200) }
                 : {}),
+              ...(typeof obj.expression === 'string' && obj.expression.trim()
+                ? { expression: obj.expression.trim().slice(0, 2000) }
+                : {}),
+              ...(typeof obj.label === 'string' && obj.label.trim()
+                ? { label: obj.label.trim().slice(0, 48) }
+                : {}),
+              ...(typeof obj.width === 'number' && Number.isFinite(obj.width) ? { width: obj.width } : {}),
+              ...(typeof obj.height === 'number' && Number.isFinite(obj.height) ? { height: obj.height } : {}),
+              ...(typeof obj.mobile === 'boolean' ? { mobile: obj.mobile } : {}),
               ...(typeof obj.value === 'string' || typeof obj.value === 'number'
                 ? { value: obj.value }
                 : {}),
               ...(typeof obj.key === 'string' && obj.key.trim() ? { key: obj.key.trim().slice(0, 32) } : {}),
+              ...(typeof obj.x === 'number' && Number.isFinite(obj.x) ? { x: obj.x } : {}),
+              ...(typeof obj.y === 'number' && Number.isFinite(obj.y) ? { y: obj.y } : {}),
+              ...(typeof obj.from_x === 'number' && Number.isFinite(obj.from_x) ? { fromX: obj.from_x } : {}),
+              ...(typeof obj.from_y === 'number' && Number.isFinite(obj.from_y) ? { fromY: obj.from_y } : {}),
+              ...(typeof obj.to_x === 'number' && Number.isFinite(obj.to_x) ? { toX: obj.to_x } : {}),
+              ...(typeof obj.to_y === 'number' && Number.isFinite(obj.to_y) ? { toY: obj.to_y } : {}),
               ...(typeof obj.dx === 'number' && Number.isFinite(obj.dx) ? { dx: obj.dx } : {}),
               ...(typeof obj.dy === 'number' && Number.isFinite(obj.dy) ? { dy: obj.dy } : {}),
+              ...(typeof obj.steps === 'number' && Number.isFinite(obj.steps) ? { steps: obj.steps } : {}),
               ...(typeof obj.ms === 'number' && Number.isFinite(obj.ms) ? { ms: obj.ms } : {}),
             });
           }
+
+          const effectiveMode: 'audit' | 'step' =
+            rawMode === 'step'
+              ? 'step'
+              : rawMode === 'audit'
+                ? 'audit'
+                : hasStatefulDebugAction && !urlPathArg
+                  ? 'step'
+                  : 'audit';
 
           const sandbox = await workspaceSandboxManager.ensureLivePreview({
             sessionId: ctx.sessionId,
@@ -2369,7 +2518,7 @@ export async function executeAgentTool(
                 {
                   ok: false,
                   error: sandbox.errorMessage ?? '实时预览服务启动失败',
-                  recentLogs: sandbox.logs.slice(-15),
+                  recentLogs: sandbox.logs.slice(-20),
                 },
                 null,
                 2,
@@ -2378,13 +2527,18 @@ export async function executeAgentTool(
             };
           }
 
+          const directVisionEnabled = ctx.executionSupportsVision !== false;
           const live = await inspectLivePreviewUrl({
             baseUrl: sandbox.previewUrl,
-            urlPath,
+            runId: ctx.runId ?? null,
+            mode: effectiveMode,
+            urlPath: effectiveMode === 'step' ? urlPathArg || undefined : urlPathArg || '/',
             includeTablet,
-            includeMobile: true,
+            includeMobile,
+            captureFinalScreenshot,
             actions: liveActions,
             visionTarget: ctx.visionTarget ?? null,
+            skipExternalVisionWhenDirect: directVisionEnabled,
             userPrompt: ctx.userPrompt,
             signal: ctx.signal,
           });
@@ -2402,60 +2556,104 @@ export async function executeAgentTool(
             ctx.inspectPreviewState.passedSinceLastEdit = live.passed;
           }
 
+          const attachedImages: LLMAttachmentImage[] = directVisionEnabled
+            ? live.screenshots
+                .filter((s) => Boolean(s.base64))
+                .map((s, idx) => ({
+                  id: `inspect-${ctx.inspectPreviewState?.calls ?? 1}-${idx}`,
+                  name: `${s.label}.jpg`,
+                  mimeType: s.mimeType || 'image/jpeg',
+                  base64: s.base64,
+                }))
+            : [];
+
+          const devLogTail =
+            !live.passed || live.actionErrors.length > 0
+              ? workspaceSandboxManager.readDevLogTail(ctx.sessionId, 25)
+              : '';
+
+          const formatViewportSummary = (vp: typeof live.desktop) =>
+            vp
+              ? {
+                  viewport: `${vp.width}x${vp.height}`,
+                  url: vp.url,
+                  rootHeight: vp.rootHeight,
+                  isEmptyRoot: vp.isEmptyRoot,
+                  canvasCount: vp.canvasCount,
+                  ...(vp.canvases.length > 0 ? { canvases: vp.canvases } : {}),
+                  overflowPx: vp.horizontalOverflowPx,
+                  brokenImages: vp.brokenImages,
+                  consoleErrors: vp.consoleErrors,
+                  consoleWarnings: vp.consoleWarnings.slice(-8),
+                  ...(effectiveMode === 'step' && vp.consoleLogs.length > 0
+                    ? { consoleLogs: vp.consoleLogs.slice(-10) }
+                    : {}),
+                  networkErrors: vp.networkErrors,
+                  interactiveRefs: vp.interactiveRefs.slice(0, 35),
+                }
+              : null;
+
           const payload = {
             passed: live.passed,
+            mode: live.mode,
+            reusedBrowserSession: live.reusedSession,
             previewUrl: live.baseUrl,
+            screenshotsAttachedToTurn: attachedImages.map((img) => img.name),
             p0Issues: live.p0Issues,
             actionLogs: live.actionLogs,
             actionErrors: live.actionErrors,
-            desktop: live.desktop
+            ...(live.evalResults.length > 0 ? { evalResults: live.evalResults } : {}),
+            ...(live.mode === 'step'
+              ? { current: formatViewportSummary(live.current) }
+              : {
+                  desktop: formatViewportSummary(live.desktop),
+                  tablet: live.tablet
+                    ? {
+                        viewport: `${live.tablet.width}x${live.tablet.height}`,
+                        rootHeight: live.tablet.rootHeight,
+                        overflowPx: live.tablet.horizontalOverflowPx,
+                        brokenImages: live.tablet.brokenImages.length,
+                        consoleErrors: live.tablet.consoleErrors,
+                      }
+                    : null,
+                  mobile: live.mobile
+                    ? {
+                        viewport: `${live.mobile.width}x${live.mobile.height}`,
+                        rootHeight: live.mobile.rootHeight,
+                        overflowPx: live.mobile.horizontalOverflowPx,
+                        brokenImages: live.mobile.brokenImages,
+                        consoleErrors: live.mobile.consoleErrors,
+                        networkErrors: live.mobile.networkErrors,
+                      }
+                    : null,
+                }),
+            ...(live.vision
               ? {
-                  url: live.desktop.url,
-                  rootHeight: live.desktop.rootHeight,
-                  canvasCount: live.desktop.canvasCount,
-                  overflowPx: live.desktop.horizontalOverflowPx,
-                  brokenImages: live.desktop.brokenImages,
-                  consoleErrors: live.desktop.consoleErrors,
-                  networkErrors: live.desktop.networkErrors,
-                  interactiveRefs: live.desktop.interactiveRefs.slice(0, 30),
+                  vision: {
+                    score: live.vision.score,
+                    summary: live.vision.summary,
+                    blockingIssues: live.vision.blockingIssues,
+                    patchInstructions: live.vision.patchInstructions,
+                  },
                 }
-              : null,
-            tablet: live.tablet
-              ? {
-                  rootHeight: live.tablet.rootHeight,
-                  overflowPx: live.tablet.horizontalOverflowPx,
-                  brokenImages: live.tablet.brokenImages.length,
-                  consoleErrors: live.tablet.consoleErrors,
-                }
-              : null,
-            mobile: live.mobile
-              ? {
-                  rootHeight: live.mobile.rootHeight,
-                  overflowPx: live.mobile.horizontalOverflowPx,
-                  brokenImages: live.mobile.brokenImages,
-                  consoleErrors: live.mobile.consoleErrors,
-                  networkErrors: live.mobile.networkErrors,
-                }
-              : null,
-            vision: live.vision
-              ? {
-                  score: live.vision.score,
-                  summary: live.vision.summary,
-                  blockingIssues: live.vision.blockingIssues,
-                  patchInstructions: live.vision.patchInstructions,
-                }
-              : null,
+              : {}),
+            ...(devLogTail ? { devLogTail } : {}),
           };
+
+          const shotNote =
+            attachedImages.length > 0 ? `，已附 ${attachedImages.length} 张实拍截图` : '';
+          const modeLabel = live.mode === 'step' ? '有状态浏览器调试' : '实时浏览器多视口自检';
 
           return {
             ok: true,
             toolName: call.name,
             toolSource,
             summary: live.passed
-              ? `实时浏览器三视口与交互自检通过${live.vision ? `（视觉评分 ${live.vision.score}/5）` : ''}（${live.durationMs}ms）`
-              : `实时浏览器自检发现 ${live.p0Issues.length} 项问题${live.vision ? `，视觉评分 ${live.vision.score}/5` : ''}`,
+              ? `${modeLabel}通过${shotNote}${live.vision ? `（视觉评分 ${live.vision.score}/5）` : ''}（${live.durationMs}ms）`
+              : `${modeLabel}发现 ${live.p0Issues.length} 项问题${shotNote}${live.vision ? `，视觉评分 ${live.vision.score}/5` : ''}`,
             llmOutput: JSON.stringify(payload, null, 2),
             durationMs: live.durationMs,
+            ...(attachedImages.length > 0 ? { attachedImages } : {}),
           };
         }
 
