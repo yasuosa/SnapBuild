@@ -30,8 +30,11 @@ import { ProtocolStreamParser } from '../protocolParser.js';
 import {
   addTokenUsage,
   buildAutoSessionTitle,
+  ensureFollowUpSuggestions,
+  extractAndStripInlineSuggestions,
   isLikelyConversationalOnlyPrompt,
   resolveEntryFile,
+  serializeSuggestionsComment,
 } from './promptHelpers.js';
 
 export interface FastFallbackParams {
@@ -348,18 +351,31 @@ export async function executeFastFallbackPipeline(params: FastFallbackParams): P
     mergedFiles,
   );
 
+  const {
+    cleanedText: cleanedExplanation,
+    suggestions: parsedSuggestions,
+  } = extractAndStripInlineSuggestions(parsed.explanationText || '');
   const versionTitle =
     parsed.artifactMeta.title ||
     (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
   const versionSummary =
     parsed.artifactMeta.summary ||
-    (parsed.explanationText
-      ? parsed.explanationText.split('\n')[0].slice(0, 80)
+    (cleanedExplanation
+      ? cleanedExplanation.split('\n')[0].slice(0, 80)
       : '基于需求生成的版本');
-
-  const assistantContent =
-    parsed.explanationText ||
+  const followUpSuggestions = ensureFollowUpSuggestions(parsedSuggestions, {
+    prompt: request.prompt,
+    title: versionTitle,
+    files: mergedFiles,
+    backendStack,
+  });
+  const baseAssistantContent =
+    cleanedExplanation ||
     `已生成新版本「${versionTitle}」，共更新 ${parsed.fileOps.length} 个文件。`;
+  const suggestionsComment = serializeSuggestionsComment(followUpSuggestions);
+  const assistantContent = suggestionsComment
+    ? `${baseAssistantContent}\n\n${suggestionsComment}`
+    : baseAssistantContent;
 
   const created = createAiVersionAtomic(db, {
     sessionId: session.id,
@@ -404,6 +420,7 @@ export async function executeFastFallbackPipeline(params: FastFallbackParams): P
       continuationCount: 0,
       canContinue: false,
       checkpointSummary: null,
+      ...(followUpSuggestions.length > 0 ? { followUpSuggestions } : {}),
     },
   });
 }

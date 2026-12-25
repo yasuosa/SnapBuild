@@ -10,6 +10,9 @@ import {
 } from '../src/llm/prompts.ts';
 import {
   appendAskUserQuestionGuidance,
+  buildFallbackFollowUpSuggestions,
+  ensureFollowUpSuggestions,
+  extractAndStripInlineSuggestions,
   injectInheritedStyleSpecIntoAgentMessages,
   isLikelyConversationalOnlyPrompt,
 } from '../src/services/generation/promptHelpers.ts';
@@ -146,4 +149,40 @@ test('ORB-safe headers on /api/public/assets/* and /sandbox/* error responses pr
   assert.equal(missingSandboxRes.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(missingSandboxRes.headers.get('content-type'), 'application/octet-stream');
   assert.equal(await missingSandboxRes.text(), '');
+});
+
+test('extractAndStripInlineSuggestions & ensureFollowUpSuggestions handle fenced tags and project-aware fallback', () => {
+  const fenced =
+    '宣纸已经可以作画。\n\n```xml\n<snap_suggestions>["增加一键导出画作","添加背景古琴音效","支持撤销与重做"]</snap_suggestions>\n```';
+  const parsed = extractAndStripInlineSuggestions(fenced);
+  assert.equal(parsed.cleanedText, '宣纸已经可以作画。');
+  assert.deepEqual(parsed.suggestions, ['增加一键导出画作', '添加背景古琴音效', '支持撤销与重做']);
+
+  // 模型漏吐时按项目类型精准兜底 3 条短建议
+  const canvasFallback = ensureFollowUpSuggestions([], {
+    prompt: '宣纸上可以直接作画',
+    title: '神笔马良的酷炫页面',
+    files: [{ path: 'src/components/InkCanvas.tsx', content: 'const ctx = canvas.getContext("2d");' }],
+    backendStack: 'none',
+  });
+  assert.equal(canvasFallback.length, 3);
+  assert.ok(canvasFallback.every((s) => s.length >= 2 && s.length <= 22));
+  assert.ok(canvasFallback.some((s) => /导出|笔触|触控/.test(s)));
+
+  const threeFallback = buildFallbackFollowUpSuggestions({
+    prompt: '实现一个3D地球',
+    title: '3D 地球',
+    files: [{ path: 'src/lib/createEarth.ts', content: 'import * as THREE from "three";' }],
+    backendStack: 'none',
+  });
+  assert.equal(threeFallback.length, 3);
+  assert.ok(threeFallback.some((s) => /视角|光影|截图/.test(s)));
+
+  // 模型已给出 >= 2 条时直接采纳，不强行覆盖
+  const kept = ensureFollowUpSuggestions(['增加导出 PNG', '加入古琴背景音'], {
+    prompt: '神笔马良',
+    files: [],
+    backendStack: 'none',
+  });
+  assert.deepEqual(kept, ['增加导出 PNG', '加入古琴背景音']);
 });
