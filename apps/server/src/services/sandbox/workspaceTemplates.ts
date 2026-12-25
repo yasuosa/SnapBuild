@@ -99,14 +99,10 @@ ${ADAPTIVE_SCROLLBAR_BASE_RULES}
       }
     </style>`;
 
-const DEFAULT_FONT_LINK_TAGS = `    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-      media="print"
-      onload="this.media='all'"
-    />
+export const DEFAULT_LOCAL_FONTS_LINK_TAG =
+  '    <link rel="stylesheet" href="/sandbox/fonts/fonts.css" data-snapbuild-fonts="1" />';
+
+const DEFAULT_FONT_LINK_TAGS = `${DEFAULT_LOCAL_FONTS_LINK_TAG}
 ${DEFAULT_HTML_SCROLLBAR_STYLE_TAG}`;
 
 const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
@@ -114,7 +110,10 @@ const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 
 :root {
   color-scheme: light;
-  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-display: "Space Grotesk", "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+  --font-serif: "Instrument Serif", "Playfair Display", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --background: #ffffff;
   --foreground: #09090b;
   --card: #ffffff;
@@ -162,6 +161,9 @@ const DEFAULT_TAILWIND_INDEX_CSS = `@import "tailwindcss";
 
 @theme inline {
   --font-sans: var(--font-sans);
+  --font-display: var(--font-display);
+  --font-serif: var(--font-serif);
+  --font-mono: var(--font-mono);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -267,6 +269,64 @@ function readUiKitFile(uiKitRoot: string, key: string): { relPath: string; conte
       : null;
   }
   return null;
+}
+
+// 新建 React 工作区默认预物化的高频 shadcn/ui 核心组件与工具函数清单，方便 Agent 通过 list_files 立即复用
+export const PRE_MATERIALIZED_UI_KIT_KEYS = [
+  'lib/utils',
+  'components/ui/button',
+  'components/ui/card',
+  'components/ui/badge',
+  'components/ui/input',
+  'components/ui/tabs',
+  'components/ui/dialog',
+  'components/ui/select',
+  'components/ui/slider',
+  'components/ui/switch',
+  'components/ui/separator',
+  'components/ui/sheet',
+  'components/ui/tooltip',
+] as const;
+
+export const PRE_MATERIALIZED_UI_KIT_REL_PATHS: readonly string[] =
+  PRE_MATERIALIZED_UI_KIT_KEYS.map((key) =>
+    key === 'lib/utils' ? 'src/lib/utils.ts' : `src/${key}.tsx`,
+  );
+
+let cachedPreMaterializedCanonicalByRelPath: Map<string, string> | null = null;
+
+function getPreMaterializedCanonicalByRelPath(): Map<string, string> {
+  if (cachedPreMaterializedCanonicalByRelPath) {
+    return cachedPreMaterializedCanonicalByRelPath;
+  }
+  const map = new Map<string, string>();
+  const uiKitRoot = findUiKitSourceRoot();
+  if (uiKitRoot) {
+    for (const key of PRE_MATERIALIZED_UI_KIT_KEYS) {
+      const loaded = readUiKitFile(uiKitRoot, key);
+      if (loaded) {
+        map.set(loaded.relPath, loaded.content.replace(/\r\n/g, '\n'));
+      }
+    }
+  }
+  cachedPreMaterializedCanonicalByRelPath = map;
+  return map;
+}
+
+/**
+ * 判断磁盘上的预物化 shadcn/ui 文件是否与内置源码完全一致（忽略 CRLF/LF 差异），
+ * 防止空白工作区恢复探测把未改动预物化组件误判为未落库代码。
+ */
+export function isUntouchedPreMaterializedUiKitFile(relPath: string, content: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '');
+  const stripped = normalized.startsWith('frontend/')
+    ? normalized.slice('frontend/'.length)
+    : normalized;
+  const canonical = getPreMaterializedCanonicalByRelPath().get(stripped);
+  if (canonical === undefined) {
+    return false;
+  }
+  return content.replace(/\r\n/g, '\n') === canonical;
 }
 
 /**
@@ -869,12 +929,18 @@ const SNAP_ASSET_MIME = {
   '.svg': 'image/svg+xml',
 };
 
+const SNAP_FONT_MIME = {
+  '.css': 'text/css; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+};
+
 function snapbuildBaseShimPlugin() {
   return {
     name: 'snapbuild-base-shim',
     apply: 'serve',
     configureServer(server) {
-      // 供无头 Chrome 直连 Vite 端口（inspect_preview）及根路径子域预览时直接命中物化到 public/__snap_asset__/ 的素材
+      // 供无头 Chrome 直连 Vite 端口（inspect_preview）、Docker 容器及根路径子域预览时直接命中本地字体与物化素材
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url || '';
         const qIdx = rawUrl.indexOf('?');
@@ -882,6 +948,46 @@ function snapbuildBaseShimPlugin() {
         const stripped = basePrefix && pathname.startsWith(basePrefix + '/')
           ? pathname.slice(basePrefix.length)
           : pathname;
+        if (stripped.startsWith('/sandbox/fonts/') && process.env.SNAPBUILD_FONTS_DIR) {
+          const fontsRoot = path.resolve(process.env.SNAPBUILD_FONTS_DIR);
+          let relFont = '';
+          try {
+            relFont = decodeURIComponent(stripped.slice('/sandbox/fonts/'.length));
+          } catch {
+            res.statusCode = 400;
+            res.end('Bad font path');
+            return;
+          }
+          if (relFont && !relFont.includes('\\0')) {
+            const filePath = path.resolve(fontsRoot, relFont);
+            if (filePath.startsWith(fontsRoot + path.sep) && fs.existsSync(filePath)) {
+              const ext = path.extname(filePath).toLowerCase();
+              const mime = SNAP_FONT_MIME[ext];
+              if (mime) {
+                try {
+                  if (fs.statSync(filePath).isFile()) {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', mime);
+                    res.setHeader('Access-Control-Allow-Origin', '*');
+                    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+                    res.setHeader(
+                      'Cache-Control',
+                      ext === '.css' ? 'public, max-age=3600' : 'public, max-age=31536000, immutable',
+                    );
+                    if (req.method === 'HEAD') {
+                      res.end();
+                      return;
+                    }
+                    fs.createReadStream(filePath).pipe(res);
+                    return;
+                  }
+                } catch {
+                  // 忽略读取异常并交由后续中间件处理
+                }
+              }
+            }
+          }
+        }
         const assetMatch = /^\\/(?:__snap_asset__|api\\/public\\/assets)\\/([a-zA-Z0-9_-]+)\\/([0-9a-f]{32}\\.[a-z0-9]{2,6})$/i.exec(stripped);
         if (assetMatch) {
           const publicDir = path.resolve(__dirname, 'public', '__snap_asset__');
@@ -1098,6 +1204,15 @@ export function getBaseTemplatePackageJson(
       'lucide-react': BASE_PACKAGE_VERSIONS['lucide-react'],
       clsx: BASE_PACKAGE_VERSIONS.clsx,
       'tailwind-merge': BASE_PACKAGE_VERSIONS['tailwind-merge'],
+      'class-variance-authority': BASE_PACKAGE_VERSIONS['class-variance-authority'],
+      '@radix-ui/react-slot': BASE_PACKAGE_VERSIONS['@radix-ui/react-slot'],
+      '@radix-ui/react-tabs': BASE_PACKAGE_VERSIONS['@radix-ui/react-tabs'],
+      '@radix-ui/react-dialog': BASE_PACKAGE_VERSIONS['@radix-ui/react-dialog'],
+      '@radix-ui/react-select': BASE_PACKAGE_VERSIONS['@radix-ui/react-select'],
+      '@radix-ui/react-slider': BASE_PACKAGE_VERSIONS['@radix-ui/react-slider'],
+      '@radix-ui/react-switch': BASE_PACKAGE_VERSIONS['@radix-ui/react-switch'],
+      '@radix-ui/react-separator': BASE_PACKAGE_VERSIONS['@radix-ui/react-separator'],
+      '@radix-ui/react-tooltip': BASE_PACKAGE_VERSIONS['@radix-ui/react-tooltip'],
     },
     devDependencies: {
       '@tailwindcss/vite': BASE_PACKAGE_VERSIONS['@tailwindcss/vite'],
@@ -1188,9 +1303,19 @@ export function ensureWorkspaceScaffold(params: {
     }
   };
 
-  // 先扫描工作区现有源码并物化缺失的内置 UI Kit 源码文件
-  const initialSources = collectSourceTextMap(frontendDir);
+  // 为 React 工作区预物化高频内置 shadcn/ui 组件底座（仅补缺失，绝不覆盖用户或 Agent 已有改动），
+  // 并扫描现有源码补齐其它按需引用的 UI Kit 组件源码
   if (frontendStack === 'react-ts' || frontendStack === 'react-js') {
+    const uiKitRoot = findUiKitSourceRoot();
+    if (uiKitRoot) {
+      for (const key of PRE_MATERIALIZED_UI_KIT_KEYS) {
+        const loaded = readUiKitFile(uiKitRoot, key);
+        if (loaded) {
+          writeIfMissing(loaded.relPath, loaded.content);
+        }
+      }
+    }
+    const initialSources = collectSourceTextMap(frontendDir);
     materializeMissingUiKitSources(frontendDir, initialSources);
   }
 
@@ -1347,7 +1472,7 @@ export function ensureWorkspaceScaffold(params: {
   } else {
     writeIfMissing(
       'index.html',
-      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_HTML_SCROLLBAR_STYLE_TAG}\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
+      `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
     );
     if (
       !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&

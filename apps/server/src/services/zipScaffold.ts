@@ -362,6 +362,35 @@ function resolveImportTargetFromMain(entryRelPath: string): string {
   return `../${stripped}`;
 }
 
+const EXPORT_GOOGLE_FONTS_LINK_TAGS = [
+  '<link rel="preconnect" href="https://fonts.googleapis.com" />',
+  '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />',
+  '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Playfair+Display:ital,wght@0,400..900;1,400..900&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" />',
+] as const;
+
+const SNAPBUILD_INTERNAL_FONTS_LINK_RE =
+  /([ \t]*)<link\b[^>]*?(?:href=["'][^"']*\/sandbox\/fonts\/fonts\.css[^"']*["']|data-snapbuild-fonts(?:\s*=\s*["'][^"']*["'])?)[^>]*\/?>/gi;
+
+/**
+ * 独立导出（ZIP / GitHub）时将 SnapBuild 私有本地字体链接 `/sandbox/fonts/fonts.css`
+ * 替换为公网可用的 Google Fonts 样式表，避免脱离 SnapBuild 运行后出现 404。
+ */
+function rewriteExportIndexHtmlFonts(html: string): string {
+  if (!html.includes('/sandbox/fonts/fonts.css') && !html.includes('data-snapbuild-fonts')) {
+    return html;
+  }
+  const alreadyHasGoogleFonts = /fonts\.googleapis\.com\/css2?/i.test(html);
+  let replacedFirst = false;
+  return html.replace(SNAPBUILD_INTERNAL_FONTS_LINK_RE, (_match, indent: string) => {
+    if (alreadyHasGoogleFonts || replacedFirst) {
+      return '';
+    }
+    replacedFirst = true;
+    const pad = indent ?? '';
+    return EXPORT_GOOGLE_FONTS_LINK_TAGS.map((tag) => `${pad}${tag}`).join('\n');
+  });
+}
+
 /**
  * 为导出的 ZIP 工程自动补齐缺失的内置 UI Kit 源码与 Vite 脚手架配置，使解压后可直接 `npm install && npm run dev` 运行。
  * 绝不覆盖用户或 AI 已生成的文件。
@@ -374,13 +403,22 @@ export function augmentExportFilesWithScaffold(params: {
   title?: string;
 }): ExportScaffoldFile[] {
   const { frontendStack, backendStack, entryFile, title = 'SnapBuild App' } = params;
-  // 导出底线保护：绝不把会话本地 .env / .env.*.local 写入 ZIP 或 GitHub（仅保留 .env.example）
-  const files = params.files.filter((f) => {
-    const base = normalizeRelPath(f.path).split('/').pop()?.toLowerCase() ?? '';
-    if (base === '.env') return false;
-    if (/^\.env\.(?:local|development|production|test)(?:\.local)?$/.test(base)) return false;
-    return true;
-  });
+  // 导出底线保护：绝不把会话本地 .env / .env.*.local 写入 ZIP 或 GitHub（仅保留 .env.example）；
+  // 同时重写 index.html 中的 SnapBuild 私有字体路径为独立 Google Fonts 链接
+  const files = params.files
+    .filter((f) => {
+      const base = normalizeRelPath(f.path).split('/').pop()?.toLowerCase() ?? '';
+      if (base === '.env') return false;
+      if (/^\.env\.(?:local|development|production|test)(?:\.local)?$/.test(base)) return false;
+      return true;
+    })
+    .map((f) => {
+      if (typeof f.content !== 'string') return f;
+      const norm = normalizeRelPath(f.path).toLowerCase();
+      if (norm !== 'index.html' && norm !== 'frontend/index.html') return f;
+      const rewritten = rewriteExportIndexHtmlFonts(f.content);
+      return rewritten === f.content ? f : { ...f, content: rewritten };
+    });
   if (frontendStack === 'html') {
     return files;
   }

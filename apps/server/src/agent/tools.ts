@@ -112,6 +112,7 @@ export interface AgentToolExecutionContext {
   inspectPreviewState?: {
     calls: number;
     passedSinceLastEdit: boolean;
+    visionScoredSinceLastEdit?: boolean;
   };
 }
 
@@ -149,6 +150,83 @@ function asOptionalInt(val: unknown): number | undefined {
     return Number(val.trim());
   }
   return undefined;
+}
+
+function asPlainRecord(val: unknown): Record<string, unknown> {
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  if (typeof val === 'string' && val.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(val) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed JSON string
+    }
+  }
+  return {};
+}
+
+function asCleanStringArray(val: unknown, maxItems: number, maxItemLen: number): string[] {
+  let rawList: unknown[] = [];
+  if (Array.isArray(val)) {
+    rawList = val;
+  } else if (typeof val === 'string' && val.trim()) {
+    const trimmed = val.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) rawList = parsed;
+      } catch {
+        rawList = trimmed.split(/\r?\n|[,，]/);
+      }
+    } else {
+      rawList = trimmed.split(/\r?\n|[,，]/);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (out.length >= maxItems) break;
+    const text = asString(item)
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, maxItemLen);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out;
+}
+
+function sanitizeInlineLine(val: unknown, maxLen: number, fallback = ''): string {
+  const cleaned = asString(val)
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function detectRunCommandMisuseHint(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  if (/\b(?:npm|pnpm|yarn)\s+(?:install|i|add)\b/i.test(trimmed)) {
+    return '安装 npm 依赖包请改用专用工具 install_packages({ packages: [...] })，它会自动使用离线缓存与镜像并同步 package.json，切勿用 run_command 直接执行 npm install。';
+  }
+  if (/^\s*(?:ls|ll|find|dir|Get-ChildItem|tree)\b/i.test(trimmed)) {
+    return '列出或搜索工作区文件请直接调用专用工具 list_files / search_files / read_file，无需通过 run_command 执行 ls/dir/find。';
+  }
+  if (/^\s*(?:cat|type|head|tail|Get-Content)\b/i.test(trimmed)) {
+    return '读取工作区源码文件请直接调用专用工具 read_file，无需通过 run_command。';
+  }
+  if (/^\s*(?:grep|rg|Select-String)\b/i.test(trimmed)) {
+    return '在工作区源码中搜索关键词请直接调用专用工具 search_files，无需通过 run_command。';
+  }
+  return null;
 }
 
 function hydrateMissingWorkspaceFilesFromDisk(ctx: AgentToolExecutionContext): void {
@@ -1049,6 +1127,168 @@ export async function executeAgentTool(
         };
       }
 
+      case 'plan_design_system': {
+        const aestheticDirection = sanitizeInlineLine(
+          args.aesthetic_direction ?? args.aestheticDirection,
+          140,
+        );
+        if (!aestheticDirection) {
+          throw new Error('缺少必填参数 aesthetic_direction（美学定位）');
+        }
+        const rawTheme = sanitizeInlineLine(args.theme_mode ?? args.themeMode, 16, 'light').toLowerCase();
+        const themeMode: 'light' | 'dark' = rawTheme === 'dark' ? 'dark' : 'light';
+        const defaultPalette =
+          themeMode === 'dark'
+            ? {
+                background: '#0B0D11',
+                surface: '#14171F',
+                foreground: '#F4F4F5',
+                mutedForeground: '#A1A1AA',
+                primary: '#E4E4E7',
+                accent: '#F59E0B',
+                border: '#262A34',
+              }
+            : {
+                background: '#FAF9F6',
+                surface: '#F2F0EB',
+                foreground: '#18181B',
+                mutedForeground: '#52525B',
+                primary: '#1C1917',
+                accent: '#B45309',
+                border: '#E4E2DC',
+              };
+        const rawPalette = asPlainRecord(args.palette);
+        const palette = {
+          background: sanitizeInlineLine(rawPalette.background, 32, defaultPalette.background),
+          surface: sanitizeInlineLine(rawPalette.surface ?? rawPalette.card, 32, defaultPalette.surface),
+          foreground: sanitizeInlineLine(rawPalette.foreground, 32, defaultPalette.foreground),
+          mutedForeground: sanitizeInlineLine(
+            rawPalette.muted_foreground ?? rawPalette.mutedForeground,
+            32,
+            defaultPalette.mutedForeground,
+          ),
+          primary: sanitizeInlineLine(rawPalette.primary, 32, defaultPalette.primary),
+          accent: sanitizeInlineLine(rawPalette.accent, 32, defaultPalette.accent),
+          border: sanitizeInlineLine(rawPalette.border, 32, defaultPalette.border),
+        };
+
+        const rawTypography = asPlainRecord(args.typography);
+        const typography = {
+          display: sanitizeInlineLine(
+            rawTypography.display ?? rawTypography.heading,
+            120,
+            '"Space Grotesk", "Noto Sans SC", sans-serif',
+          ),
+          body: sanitizeInlineLine(
+            rawTypography.body,
+            120,
+            '"Plus Jakarta Sans", "Noto Sans SC", sans-serif',
+          ),
+          mono: sanitizeInlineLine(rawTypography.mono, 120, '"JetBrains Mono", monospace'),
+        };
+
+        const surfaceStrategy = sanitizeInlineLine(
+          args.surface_strategy ?? args.surfaceStrategy,
+          360,
+          '以底色明度阶梯与留白划分主次区块，避免全页统一 1px 边框套娃。',
+        );
+        const sectionRhythm = asCleanStringArray(
+          args.section_rhythm ?? args.sectionRhythm,
+          8,
+          160,
+        );
+        const uiComponents = asCleanStringArray(
+          args.ui_components ?? args.uiComponents,
+          24,
+          64,
+        );
+        const signatureDetail = sanitizeInlineLine(
+          args.signature_detail ?? args.signatureDetail,
+          360,
+          '克制的排版对比与一处贴合业务气质的标志性交互细节。',
+        );
+        const extraAntiSlop = asCleanStringArray(
+          args.anti_slop_rules ?? args.antiSlopRules,
+          8,
+          160,
+        );
+
+        const effectiveSections =
+          sectionRhythm.length > 0
+            ? sectionRhythm
+            : ['首屏焦点主视觉与核心操作', '交替表面内容与功能主体', '精简数据/信任带与页脚'];
+
+        const mdLines: string[] = [
+          '# Design System Constitution (`DESIGN.md`)',
+          '',
+          `- **美学定位**：${aestheticDirection}`,
+          `- **基准主题**：${themeMode === 'dark' ? '深色模式 (`dark`)' : '浅色模式 (`light`)'}`,
+          '',
+          '## 色彩令牌（60-30-10 · WCAG AA）',
+          '| CSS Token | 色值 | 用途 |',
+          '| --- | --- | --- |',
+          `| \`--background\` | \`${palette.background}\` | 页面主底色（60%） |`,
+          `| \`--card\` | \`${palette.surface}\` | 次级表面 / 容器底色（30%） |`,
+          `| \`--foreground\` | \`${palette.foreground}\` | 主标题与正文文字 |`,
+          `| \`--muted-foreground\` | \`${palette.mutedForeground}\` | 辅助说明与次级信息 |`,
+          `| \`--primary\` | \`${palette.primary}\` | 核心主行动强调色（10%） |`,
+          `| \`--accent\` | \`${palette.accent}\` | 焦点高亮与状态点缀 |`,
+          `| \`--border\` | \`${palette.border}\` | 克制分割线与结构边界 |`,
+          '',
+          '## 离线字体组合（`/sandbox/fonts/fonts.css`）',
+          `- **Display / 标题**：${typography.display}`,
+          `- **Body / 正文**：${typography.body}`,
+          `- **Mono / 数字代码**：${typography.mono}`,
+          '',
+          '## 表面层级与圆角策略',
+          surfaceStrategy,
+          '',
+          '## 交替区块节奏',
+          ...effectiveSections.map((sec, idx) => `${idx + 1}. ${sec}`),
+          '',
+          ...(uiComponents.length > 0
+            ? [
+                '## 预选组件（`@/components/ui/*` & `@/components/motion/*`）',
+                `- ${uiComponents.map((c) => `\`${c}\``).join('、')}`,
+                '',
+              ]
+            : []),
+          '## 标志性视觉与交互细节',
+          signatureDetail,
+          '',
+          '## 反 AI 味红线清单',
+          '- 拒绝未经要求的紫蓝霓虹光斑、彩色模糊光球或套路化发光边框',
+          '- 拒绝全页堆砌等宽 `rounded-xl border` 三列卡片墙，按区块节奏切换表面与构图',
+          '- 拒绝 Emoji 充当功能图标（一律使用 `lucide-react`），拒绝手绘复杂 SVG 冒充真实照片',
+          ...extraAntiSlop.map((rule) => `- ${rule}`),
+          '',
+        ];
+
+        const md = mdLines.join('\n');
+        const writeRes = ctx.workspace.writeFile('DESIGN.md', md);
+        const componentHint =
+          uiComponents.length > 0
+            ? `并直接组合复用已选组件（${uiComponents.slice(0, 12).join('、')}）`
+            : '并优先组合工作区预装的 `@/components/ui/*` 与克制选用的 1~3 个 `@/components/motion/*` 组件';
+
+        return {
+          ok: true,
+          toolName: call.name,
+          toolSource,
+          summary: `已确立视觉设计宪法（DESIGN.md）：${aestheticDirection}`,
+          llmOutput: [
+            `已将视觉设计宪法写入 ${writeRes.path}（${writeRes.lineCount} 行）。`,
+            `请立即将上述令牌（--background: ${palette.background}, --card: ${palette.surface}, --foreground: ${palette.foreground}, --muted-foreground: ${palette.mutedForeground}, --primary: ${palette.primary}, --accent: ${palette.accent}, --border: ${palette.border}）与字体栈写入 \`src/index.css\`（\`:root\` / \`@theme inline\`），${componentHint}，严格按 \`DESIGN.md\` 的交替区块节奏与标志性细节实现界面。`,
+          ].join('\n'),
+          durationMs: Date.now() - start,
+          fileEvent: {
+            path: writeRes.path,
+            action: 'upsert',
+            content: md,
+          },
+        };
+      }
+
       case 'submit_plan': {
         const title = asString(args.title).trim().slice(0, 120) || '实现与改动计划';
         const goal = asString(args.goal).trim().slice(0, 600);
@@ -1512,6 +1752,7 @@ export async function executeAgentTool(
             : `命令退出码 ${res.exitCode}：${truncatePreview(command, 60)}（${res.durationMs}ms）`;
 
         const runningInfo = workspaceSandboxManager.getRunningPreviewInfo(ctx.sessionId);
+        const misuseHint = res.exitCode !== 0 ? detectRunCommandMisuseHint(command) : null;
         return {
           ok: res.exitCode === 0,
           toolName: call.name,
@@ -1524,6 +1765,7 @@ export async function executeAgentTool(
               durationMs: res.durationMs,
               stdout: res.stdout,
               stderr: res.stderr,
+              ...(misuseHint ? { hint: misuseHint } : {}),
               ...(syncedBack.length > 0 ? { syncedSourceFiles: syncedBack.slice(0, 20) } : {}),
               ...(newPublicAssets.length > 0 ? { newPublicUrls: newPublicAssets.slice(0, 20) } : {}),
               ...(runningInfo?.previewUrl
@@ -1715,6 +1957,7 @@ export async function executeAgentTool(
           if (live.skipped) {
             if (ctx.inspectPreviewState) {
               ctx.inspectPreviewState.passedSinceLastEdit = true;
+              ctx.inspectPreviewState.visionScoredSinceLastEdit = true;
             }
             const statusCode = live.skipReason ?? 'skipped';
             const humanMsg = formatBrowserSkipHumanReason(live.skipReason);
@@ -1738,6 +1981,11 @@ export async function executeAgentTool(
           }
           if (ctx.inspectPreviewState) {
             ctx.inspectPreviewState.passedSinceLastEdit = live.passed;
+            if (live.vision) {
+              ctx.inspectPreviewState.visionScoredSinceLastEdit = true;
+            } else if (ctx.inspectPreviewState.visionScoredSinceLastEdit === undefined) {
+              ctx.inspectPreviewState.visionScoredSinceLastEdit = false;
+            }
           }
 
           const attachedImages: LLMAttachmentImage[] = directVisionEnabled
@@ -1752,8 +2000,17 @@ export async function executeAgentTool(
             : [];
 
           // 将无头 Chrome 实拍截图持久化为受控公开图片，供对话轨迹缩略图直展与灯箱放大（不混入用户素材池）
+          const hasMultiDesktopShots = live.screenshots.some((s) => {
+            const lower = s.label.trim().toLowerCase();
+            return lower.startsWith('desktop-mid-') || lower.startsWith('desktop-bottom-');
+          });
           const formatInspectShotCaption = (rawLabel: string): string => {
             const lower = rawLabel.trim().toLowerCase();
+            if (lower === 'desktop-hero' || lower.startsWith('desktop-hero-')) {
+              return hasMultiDesktopShots ? '桌面端首屏' : '桌面端';
+            }
+            if (lower === 'desktop-mid' || lower.startsWith('desktop-mid-')) return '桌面端中段';
+            if (lower === 'desktop-bottom' || lower.startsWith('desktop-bottom-')) return '桌面端底部';
             if (lower === 'desktop' || lower.startsWith('desktop-')) return '桌面端';
             if (lower === 'tablet' || lower.startsWith('tablet-')) return '平板端';
             if (lower === 'mobile' || lower.startsWith('mobile-')) return '移动端';
@@ -1797,8 +2054,21 @@ export async function executeAgentTool(
               ? workspaceSandboxManager.readDevLogTail(ctx.sessionId, 25)
               : '';
 
-          const formatViewportSummary = (vp: typeof live.desktop) =>
-            vp
+          type LiveViewportExtended = NonNullable<typeof live.desktop> & {
+            loadedFontFamilies?: string[];
+            computedBodyFont?: string;
+            computedHeadingFont?: string;
+            designHealthSignals?: {
+              cardCount: number;
+              borderedCardRatio: number;
+              largeEmojiCount: number;
+              pageHeightRatio: number;
+            };
+          };
+
+          const formatViewportSummary = (rawVp: typeof live.desktop) => {
+            const vp = rawVp as LiveViewportExtended | null;
+            return vp
               ? {
                   viewport: `${vp.width}x${vp.height}`,
                   url: vp.url,
@@ -1808,6 +2078,12 @@ export async function executeAgentTool(
                   ...(vp.canvases.length > 0 ? { canvases: vp.canvases } : {}),
                   overflowPx: vp.horizontalOverflowPx,
                   brokenImages: vp.brokenImages,
+                  ...(vp.loadedFontFamilies && vp.loadedFontFamilies.length > 0
+                    ? { loadedFontFamilies: vp.loadedFontFamilies }
+                    : {}),
+                  ...(vp.computedHeadingFont ? { computedHeadingFont: vp.computedHeadingFont } : {}),
+                  ...(vp.computedBodyFont ? { computedBodyFont: vp.computedBodyFont } : {}),
+                  ...(vp.designHealthSignals ? { designHealthSignals: vp.designHealthSignals } : {}),
                   consoleErrors: vp.consoleErrors,
                   consoleWarnings: vp.consoleWarnings.slice(-8),
                   ...(effectiveMode === 'step' && vp.consoleLogs.length > 0
@@ -1817,6 +2093,7 @@ export async function executeAgentTool(
                   interactiveRefs: vp.interactiveRefs.slice(0, 35),
                 }
               : null;
+          };
 
           const payload = {
             passed: live.passed,
@@ -1936,6 +2213,7 @@ export async function executeAgentTool(
         if (critic.skipped) {
           if (ctx.inspectPreviewState) {
             ctx.inspectPreviewState.passedSinceLastEdit = true;
+            ctx.inspectPreviewState.visionScoredSinceLastEdit = true;
           }
           const statusCode = critic.skipReason ?? 'NO_BROWSER_AVAILABLE';
           const humanMsg = formatBrowserSkipHumanReason(critic.skipReason);
@@ -1960,6 +2238,11 @@ export async function executeAgentTool(
 
         if (ctx.inspectPreviewState) {
           ctx.inspectPreviewState.passedSinceLastEdit = critic.passed;
+          if (critic.vision) {
+            ctx.inspectPreviewState.visionScoredSinceLastEdit = true;
+          } else if (ctx.inspectPreviewState.visionScoredSinceLastEdit === undefined) {
+            ctx.inspectPreviewState.visionScoredSinceLastEdit = false;
+          }
         }
 
         const reportPayload = {

@@ -21,6 +21,7 @@ import {
 import { MAX_FILE_BYTES, sanitizeFilePath, validateVersionFiles } from '../../security/pathSanitizer.js';
 import { AppError } from '../../utils/httpError.js';
 import { getWorkspacesDir, isPathInsideDir } from '../../utils/paths.js';
+import { isUntouchedPreMaterializedUiKitFile } from './workspaceTemplates.js';
 
 const RECOVERY_SKIP_DIRS = new Set([
   'node_modules',
@@ -213,11 +214,14 @@ export function inspectRecoverableWorkspace(
         }
       } else {
         const base = stripFrontendPrefix(relPath);
-        // 跳过仅由预览初始化自动补齐的纯脚手架文件，避免把普通预览误判为未保存代码
+        // 跳过仅由预览初始化自动补齐的纯脚手架与未改动预物化 UI Kit 文件，避免把普通预览误判为未保存代码
         if (SCAFFOLD_BOILERPLATE_BASES.has(base)) {
           continue;
         }
         if (isUntouchedDefaultAppStub(relPath, content)) {
+          continue;
+        }
+        if (isUntouchedPreMaterializedUiKitFile(relPath, content)) {
           continue;
         }
         changedPaths.push(relPath);
@@ -231,6 +235,9 @@ export function inspectRecoverableWorkspace(
         continue;
       }
       if (isUntouchedDefaultAppStub(relPath, content)) {
+        continue;
+      }
+      if (isUntouchedPreMaterializedUiKitFile(relPath, content)) {
         continue;
       }
       changedPaths.push(relPath);

@@ -5,12 +5,13 @@ import type {
 } from '@snapbuild/shared';
 import { validateExternalUrl } from '../security/urlGuard.js';
 import { AppError } from '../utils/httpError.js';
-import { persistSessionImageBuffer } from './attachmentService.js';
+import { detectImageMagic, persistSessionImageBuffer } from './attachmentService.js';
 import {
   MAX_MEDIA_IMAGES_PER_RUN,
   imageConfigService,
   isLoopbackImageUrl,
 } from './imageConfigService.js';
+import { optimizeGeneratedImageBuffer } from './imageOptimizer.js';
 
 export { MAX_MEDIA_IMAGES_PER_RUN };
 export const MAX_MEDIA_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -715,8 +716,28 @@ export async function generateImageAsset(
       throw new AppError(502, 'MEDIA_EMPTY_IMAGE', '上游未返回有效图片内容');
     }
 
+    // 在进入 sharp 压缩前先校验图片魔数，确保伪造或损坏载荷立刻失败
+    if (!detectImageMagic(imageBytes)) {
+      throw new AppError(
+        400,
+        'INVALID_IMAGE_MAGIC',
+        '载荷未通过图片文件头魔数校验（仅支持真实 PNG、JPEG、GIF、WebP 图片）',
+      );
+    }
+
+    const opt = await optimizeGeneratedImageBuffer(imageBytes);
+    if (opt.optimized && opt.originalBytes > 0) {
+      const savedRatio = (opt.originalBytes - opt.finalBytes) / opt.originalBytes;
+      if (savedRatio > 0.4) {
+        const origKb = (opt.originalBytes / 1024).toFixed(1);
+        const finalKb = (opt.finalBytes / 1024).toFixed(1);
+        const pct = Math.round(savedRatio * 100);
+        console.info(`[media] 生成图片已优化为 WebP：${origKb} KB -> ${finalKb} KB（压缩 ${pct}%）`);
+      }
+    }
+
     const saved = persistSessionImageBuffer(db, {
-      buffer: imageBytes,
+      buffer: opt.buffer,
       ownerId: input.ownerId,
       sessionId: input.sessionId,
       messageId: input.messageId ?? null,

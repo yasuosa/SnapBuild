@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LLMAttachmentImage, LLMProviderPlugin } from '../../llm/plugin.js';
 import {
+  AESTHETIC_VISION_PASS_THRESHOLD,
+  buildAestheticVisionCritiquePrompt,
   findHeadlessChromePath,
   type CriticAxeViolation,
   type CriticVisionAssessment,
@@ -19,11 +21,13 @@ import {
   spawnManagedHeadlessChrome,
 } from './browserResourceGuard.js';
 
+export { AESTHETIC_VISION_PASS_THRESHOLD, buildAestheticVisionCritiquePrompt };
+
 const require = createRequire(import.meta.url);
 let cachedAxeSource: string | null | undefined;
 
 const RUN_BROWSER_IDLE_TTL_MS = 8 * 60 * 1000;
-const MAX_SCREENSHOTS_PER_CALL = 4;
+export const MAX_SCREENSHOTS_PER_CALL = 5;
 
 function loadAxeSource(): string | null {
   if (cachedAxeSource !== undefined) return cachedAxeSource;
@@ -98,6 +102,13 @@ export interface CapturedBrowserScreenshot {
   base64: string;
 }
 
+export interface LiveDesignHealthSignals {
+  cardCount: number;
+  borderedCardRatio: number;
+  largeEmojiCount: number;
+  pageHeightRatio: number;
+}
+
 export interface LiveViewportInspection {
   viewport: 'desktop' | 'tablet' | 'mobile' | 'custom';
   width: number;
@@ -118,6 +129,12 @@ export interface LiveViewportInspection {
   interactiveRefs: BrowserInteractiveRef[];
   screenshotBase64: string;
   screenshotMimeType: string;
+  loadedFontFamilies?: string[];
+  computedBodyFont?: string;
+  computedHeadingFont?: string;
+  midPageScreenshotBase64?: string;
+  bottomPageScreenshotBase64?: string;
+  designHealthSignals?: LiveDesignHealthSignals;
 }
 
 export interface LiveBrowserEvalResult {
@@ -656,6 +673,106 @@ const COLLECT_DOM_AND_REFS_EXPR = `
     });
   }
 
+  const loadedFontSet = new Set();
+  try {
+    if (document.fonts) {
+      for (const f of document.fonts) {
+        if (f && f.status === 'loaded') {
+          const name = String(f.family || '').replace(/^["']+|["']+$/g, '').trim();
+          if (name) loadedFontSet.add(name);
+          if (loadedFontSet.size >= 12) break;
+        }
+      }
+    }
+  } catch (_) {}
+  const loadedFontFamilies = Array.from(loadedFontSet).slice(0, 12);
+
+  const computedBodyFont = document.body
+    ? String(getComputedStyle(document.body).fontFamily || '').slice(0, 120)
+    : '';
+
+  let computedHeadingFont = '';
+  for (const h of Array.from(document.querySelectorAll('h1, h2'))) {
+    const cs = getComputedStyle(h);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+    const r = h.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6) continue;
+    computedHeadingFont = String(cs.fontFamily || '').slice(0, 120);
+    break;
+  }
+
+  const isVisibleBorderColor = (c) => {
+    if (!c || c === 'transparent') return false;
+    if (/rgba\\([^)]*,\\s*0(?:\\.0+)?\\s*\\)$/i.test(c)) return false;
+    if (/\\/\\s*0(?:\\.0+)?\\s*\\)$/.test(c)) return false;
+    return true;
+  };
+
+  let cardCount = 0;
+  const cardRadiusCounts = new Map();
+  const cardCandidates = Array.from(
+    document.querySelectorAll('[class*="rounded"][class*="border"], article, [data-slot="card"]'),
+  ).slice(0, 120);
+  for (const el of cardCandidates) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 180 || r.height < 90) continue;
+    cardCount += 1;
+    const hasVisibleBorder =
+      parseFloat(cs.borderTopWidth || '0') >= 1 &&
+      parseFloat(cs.borderRightWidth || '0') >= 1 &&
+      parseFloat(cs.borderBottomWidth || '0') >= 1 &&
+      parseFloat(cs.borderLeftWidth || '0') >= 1 &&
+      cs.borderTopStyle !== 'none' &&
+      cs.borderTopStyle !== 'hidden' &&
+      isVisibleBorderColor(cs.borderTopColor);
+    const rtl = Math.round(parseFloat(cs.borderTopLeftRadius || '0'));
+    const rtr = Math.round(parseFloat(cs.borderTopRightRadius || '0'));
+    const rbr = Math.round(parseFloat(cs.borderBottomRightRadius || '0'));
+    const rbl = Math.round(parseFloat(cs.borderBottomLeftRadius || '0'));
+    if (hasVisibleBorder && rtl > 0 && rtl === rtr && rtl === rbr && rtl === rbl) {
+      cardRadiusCounts.set(rtl, (cardRadiusCounts.get(rtl) || 0) + 1);
+    }
+  }
+  let maxIdenticalRadiusCards = 0;
+  for (const cnt of cardRadiusCounts.values()) {
+    if (cnt > maxIdenticalRadiusCards) maxIdenticalRadiusCards = cnt;
+  }
+  const borderedCardRatio =
+    cardCount > 0 ? Math.round((maxIdenticalRadiusCards / cardCount) * 100) / 100 : 0;
+
+  let largeEmojiCount = 0;
+  try {
+    const hasEmojiRe = /[\\p{Extended_Pictographic}\\p{Regional_Indicator}]/u;
+    const emojiOnlyRe = /^(?:[\\p{Extended_Pictographic}\\p{Regional_Indicator}\\p{Emoji_Modifier}]|\\uFE0F|\\uFE0E|\\u200D|\\s)+$/u;
+    const allEls = document.body ? Array.from(document.body.querySelectorAll('*')).slice(0, 1200) : [];
+    for (const el of allEls) {
+      if (el.children && el.children.length > 0) continue;
+      const tag = el.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'PATH') continue;
+      const rawText = (el.textContent || '').trim();
+      if (!rawText || rawText.length > 16) continue;
+      const chars = Array.from(rawText);
+      if (chars.length === 0 || chars.length > 4) continue;
+      if (!hasEmojiRe.test(rawText) || !emojiOnlyRe.test(rawText)) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+      if (parseFloat(cs.fontSize || '0') < 24) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) continue;
+      largeEmojiCount += 1;
+    }
+  } catch (_) {}
+
+  const pageHeightRatio = Math.round((rootHeight / Math.max(1, window.innerHeight)) * 10) / 10;
+  const designHealthSignals = {
+    cardCount,
+    borderedCardRatio,
+    largeEmojiCount,
+    pageHeightRatio,
+  };
+
   return {
     url: location.href,
     rootHeight,
@@ -666,6 +783,10 @@ const COLLECT_DOM_AND_REFS_EXPR = `
     canvases,
     brokenImages: brokenImages.slice(0, 10),
     interactiveRefs,
+    loadedFontFamilies,
+    computedBodyFont,
+    computedHeadingFont,
+    designHealthSignals,
   };
 })()
 `;
@@ -756,6 +877,10 @@ async function collectViewportSnapshot(
     canvases: BrowserCanvasTelemetry[];
     brokenImages: Array<{ src: string; alt: string }>;
     interactiveRefs: BrowserInteractiveRef[];
+    loadedFontFamilies: string[];
+    computedBodyFont: string;
+    computedHeadingFont: string;
+    designHealthSignals: LiveDesignHealthSignals;
   }>(COLLECT_DOM_AND_REFS_EXPR, sess.pageSessionId, 10_000);
 
   let axeViolations: CriticAxeViolation[] = [];
@@ -800,6 +925,10 @@ async function collectViewportSnapshot(
     interactiveRefs: dom.interactiveRefs,
     screenshotBase64: shot.base64,
     screenshotMimeType: shot.mimeType,
+    loadedFontFamilies: Array.isArray(dom.loadedFontFamilies) ? dom.loadedFontFamilies : [],
+    computedBodyFont: typeof dom.computedBodyFont === 'string' ? dom.computedBodyFont : '',
+    computedHeadingFont: typeof dom.computedHeadingFont === 'string' ? dom.computedHeadingFont : '',
+    designHealthSignals: dom.designHealthSignals,
   };
 }
 
@@ -1152,52 +1281,82 @@ async function runDomainAgnosticVisionCritique(params: {
 }): Promise<CriticVisionAssessment | null> {
   const startedAt = Date.now();
   const images: LLMAttachmentImage[] = [];
+  const desktopMime = params.desktop.screenshotMimeType || 'image/jpeg';
   if (params.desktop.screenshotBase64) {
     images.push({
-      id: 'live-desktop',
-      name: `desktop-${params.desktop.width}x${params.desktop.height}.jpg`,
-      mimeType: params.desktop.screenshotMimeType || 'image/jpeg',
+      id: 'live-desktop-hero',
+      name: `desktop-hero-${params.desktop.width}x${params.desktop.height}.jpg`,
+      mimeType: desktopMime,
       base64: params.desktop.screenshotBase64,
     });
   }
-  if (params.tablet?.screenshotBase64) {
+  if (params.desktop.midPageScreenshotBase64) {
     images.push({
-      id: 'live-tablet',
-      name: 'tablet-768x1024.jpg',
-      mimeType: params.tablet.screenshotMimeType || 'image/jpeg',
-      base64: params.tablet.screenshotBase64,
+      id: 'live-desktop-mid',
+      name: `desktop-mid-${params.desktop.width}x${params.desktop.height}.jpg`,
+      mimeType: desktopMime,
+      base64: params.desktop.midPageScreenshotBase64,
     });
   }
-  if (params.mobile?.screenshotBase64) {
+  if (params.desktop.bottomPageScreenshotBase64) {
+    images.push({
+      id: 'live-desktop-bottom',
+      name: `desktop-bottom-${params.desktop.width}x${params.desktop.height}.jpg`,
+      mimeType: desktopMime,
+      base64: params.desktop.bottomPageScreenshotBase64,
+    });
+  }
+  if (params.mobile?.screenshotBase64 && images.length < 4) {
     images.push({
       id: 'live-mobile',
-      name: 'mobile-390x844.jpg',
+      name: `mobile-${params.mobile.width}x${params.mobile.height}.jpg`,
       mimeType: params.mobile.screenshotMimeType || 'image/jpeg',
       base64: params.mobile.screenshotBase64,
     });
   }
+  // 无中段/底段滚动截屏时回退附带平板端截图，确保最多 4 张高价值视角
+  if (
+    !params.desktop.midPageScreenshotBase64 &&
+    !params.desktop.bottomPageScreenshotBase64 &&
+    params.tablet?.screenshotBase64 &&
+    images.length < 4
+  ) {
+    images.push({
+      id: 'live-tablet',
+      name: `tablet-${params.tablet.width}x${params.tablet.height}.jpg`,
+      mimeType: params.tablet.screenshotMimeType || 'image/jpeg',
+      base64: params.tablet.screenshotBase64,
+    });
+  }
   if (images.length === 0) return null;
 
-  const systemPrompt = [
-    '你是通用跨端视觉与交互可用性评审员。请严格对照用户原始需求与真实浏览器多视口截图输出一个 JSON 对象：',
-    '{"score":4.3,"summary":"一句话中文总评","blockingIssues":["真实可见硬伤"],"patchInstructions":["精确可执行的源码修补建议"]}',
-    '仅针对真实可见问题扣分：白屏/未兑现需求、元素重叠或裁切、破图/资源 404/渲染错误、文字对比度不足或移动端布局错乱。',
-  ].join('\n');
+  const systemPrompt = buildAestheticVisionCritiquePrompt();
 
   const userContent = [
     params.userPrompt ? `【用户需求】${params.userPrompt.slice(0, 600)}` : '',
-    `【确定性浏览器检查事实】${JSON.stringify({
+    `【本次提交截图清单】${images.map((img) => img.name).join('、')}`,
+    `【确定性浏览器与设计健康检查事实】${JSON.stringify({
       p0Issues: params.p0Issues,
       desktop: {
+        viewport: `${params.desktop.width}x${params.desktop.height}`,
+        rootHeight: params.desktop.rootHeight,
         overflowPx: params.desktop.horizontalOverflowPx,
         brokenImages: params.desktop.brokenImages.length,
+        loadedFontFamilies: params.desktop.loadedFontFamilies ?? [],
+        computedHeadingFont: params.desktop.computedHeadingFont ?? '',
+        computedBodyFont: params.desktop.computedBodyFont ?? '',
+        designHealthSignals: params.desktop.designHealthSignals ?? null,
+        axeViolations: params.desktop.axeViolations,
         consoleErrors: params.desktop.consoleErrors.slice(0, 4),
         networkErrors: params.desktop.networkErrors.slice(0, 4),
       },
       mobile: params.mobile
         ? {
+            viewport: `${params.mobile.width}x${params.mobile.height}`,
+            rootHeight: params.mobile.rootHeight,
             overflowPx: params.mobile.horizontalOverflowPx,
             brokenImages: params.mobile.brokenImages.length,
+            axeViolations: params.mobile.axeViolations,
           }
         : null,
     })}`,
@@ -1527,7 +1686,7 @@ export async function inspectLivePreviewUrl(params: {
     const desktop = await navigateAndInspect('desktop', 1280, 800, true);
     if (desktop.screenshotBase64) {
       screenshots.push({
-        label: `desktop-${desktop.width}x${desktop.height}`,
+        label: `desktop-hero-${desktop.width}x${desktop.height}`,
         mimeType: desktop.screenshotMimeType,
         base64: desktop.screenshotBase64,
       });
@@ -1560,11 +1719,63 @@ export async function inspectLivePreviewUrl(params: {
           });
         } else {
           screenshots[0] = {
-            label: `desktop-${desktop.width}x${desktop.height}-after`,
+            label: `desktop-hero-${desktop.width}x${desktop.height}-after`,
             mimeType: afterShot.mimeType,
             base64: afterShot.base64,
           };
         }
+      }
+    }
+
+    // 长页面桌面端多段滚动巡检（中段 45% + 底段/页脚 92%），让首屏之外的空洞、破图与动画未触发无处遁形
+    if (desktop.rootHeight > desktop.height + 280) {
+      const maxScroll = Math.max(0, desktop.rootHeight - desktop.height);
+      try {
+        const midY = Math.round(maxScroll * 0.45);
+        await sess.cdp.evaluate(
+          `window.scrollTo({ top: ${midY}, behavior: 'instant' });`,
+          sess.pageSessionId,
+          3000,
+        );
+        await new Promise((r) => setTimeout(r, 260));
+        const midShot = await capturePageScreenshot(sess.cdp, sess.pageSessionId);
+        if (midShot.base64) {
+          desktop.midPageScreenshotBase64 = midShot.base64;
+          if (screenshots.length < MAX_SCREENSHOTS_PER_CALL) {
+            screenshots.push({
+              label: `desktop-mid-${desktop.width}x${desktop.height}`,
+              mimeType: midShot.mimeType,
+              base64: midShot.base64,
+            });
+          }
+        }
+
+        if (maxScroll > desktop.height * 0.75) {
+          const bottomY = Math.round(maxScroll * 0.92);
+          await sess.cdp.evaluate(
+            `window.scrollTo({ top: ${bottomY}, behavior: 'instant' });`,
+            sess.pageSessionId,
+            3000,
+          );
+          await new Promise((r) => setTimeout(r, 260));
+          const bottomShot = await capturePageScreenshot(sess.cdp, sess.pageSessionId);
+          if (bottomShot.base64) {
+            desktop.bottomPageScreenshotBase64 = bottomShot.base64;
+            if (screenshots.length < MAX_SCREENSHOTS_PER_CALL) {
+              screenshots.push({
+                label: `desktop-bottom-${desktop.width}x${desktop.height}`,
+                mimeType: bottomShot.mimeType,
+                base64: bottomShot.base64,
+              });
+            }
+          }
+        }
+      } catch {
+        // 中段/底段滚动截屏偶发失败不阻断主审计链路
+      } finally {
+        await sess.cdp
+          .evaluate(`window.scrollTo({ top: 0, behavior: 'instant' });`, sess.pageSessionId, 3000)
+          .catch(() => {});
       }
     }
 
@@ -1577,12 +1788,36 @@ export async function inspectLivePreviewUrl(params: {
         ? await navigateAndInspect('mobile', 390, 844, true)
         : null;
 
-    if (mobile?.screenshotBase64 && screenshots.length < MAX_SCREENSHOTS_PER_CALL) {
-      screenshots.push({
+    // 移动端截屏必保：若 5 个槽位已满，优先腾出 tablet 或非 hero/mid/bottom 附加截图再塞入 mobile
+    if (mobile?.screenshotBase64) {
+      const mobileShot: CapturedBrowserScreenshot = {
         label: `mobile-${mobile.width}x${mobile.height}`,
         mimeType: mobile.screenshotMimeType,
         base64: mobile.screenshotBase64,
-      });
+      };
+      if (screenshots.length < MAX_SCREENSHOTS_PER_CALL) {
+        screenshots.push(mobileShot);
+      } else {
+        const tabletIdx = screenshots.findIndex((s) => s.label.startsWith('tablet-'));
+        if (tabletIdx >= 0) {
+          screenshots.splice(tabletIdx, 1);
+        } else {
+          const extraIdx = [...screenshots]
+            .reverse()
+            .findIndex(
+              (s) =>
+                !s.label.startsWith('desktop-hero-') &&
+                !s.label.startsWith('desktop-mid-') &&
+                !s.label.startsWith('desktop-bottom-'),
+            );
+          if (extraIdx >= 0) {
+            screenshots.splice(screenshots.length - 1 - extraIdx, 1);
+          } else {
+            screenshots.pop();
+          }
+        }
+        screenshots.push(mobileShot);
+      }
     }
     if (tablet?.screenshotBase64 && screenshots.length < MAX_SCREENSHOTS_PER_CALL) {
       screenshots.push({
@@ -1620,7 +1855,8 @@ export async function inspectLivePreviewUrl(params: {
       });
     }
 
-    const passed = p0Issues.length === 0 && (vision === null || vision.score >= 4.0);
+    const passed =
+      p0Issues.length === 0 && (vision === null || vision.score >= AESTHETIC_VISION_PASS_THRESHOLD);
 
     return {
       passed,
