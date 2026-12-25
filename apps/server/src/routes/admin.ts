@@ -201,6 +201,8 @@ const siteOpsPatchSchema = z.object({
   enableRenderCritic: z.boolean().optional(),
   enableRenderCriticVision: z.boolean().optional(),
   enableFullstackRuntime: z.boolean().optional(),
+  enableNewPortal: z.boolean().optional(),
+  enableChristmasEffects: z.boolean().optional(),
 });
 
 const updateAdminUserSchema = z.object({

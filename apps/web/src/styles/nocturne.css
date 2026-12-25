@@ -1,0 +1,98 @@
+/* SnapBuild Nocturne Portal — 对标 COMPUTE / Optimus 克制暗夜实景与暖石极性视觉系统 */
+
+/* 极细暗夜建筑格网（仅在 Hero 暗空极低透明度浮现，绝不抢戏） */
+.nocturne-subtle-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+  background-size: 112px 112px;
+}
+
+/* 暗夜细斜纹（对标 Optimus 深色流程区极简建筑肌理） */
+.nocturne-pinstripe-dark {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.018) 0px,
+    rgba(255, 255, 255, 0.018) 1px,
+    transparent 1px,
+    transparent 14px
+  );
+}
+
+/* 首屏静谧烟熏玻璃指令栏（克制无金边，纯粹通透融入暗夜实景） */
+.nocturne-command-bar {
+  background: rgba(8, 8, 10, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 24px 72px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  transition: border-color 0.25s ease, background-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.nocturne-command-bar:focus-within {
+  background: rgba(10, 10, 13, 0.72);
+  border-color: rgba(255, 255, 255, 0.30);
+  box-shadow:
+    0 28px 88px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+@keyframes nocturneFadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.nocturne-stage-reveal {
+  animation: nocturneFadeSlide 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes nocturneWarmBreath {
+  0% {
+    opacity: 0.28;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.56;
+    transform: translate3d(-10px, -6px, 0) scale(1.04);
+  }
+  100% {
+    opacity: 0.28;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.nocturne-warm-breath {
+  animation: nocturneWarmBreath 11s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes nocturneFairyTwinkle {
+  0%, 100% {
+    opacity: 0.35;
+    transform: translate(-50%, -50%) scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.22);
+  }
+}
+
+.nocturne-fairy-twinkle {
+  animation: nocturneFairyTwinkle 3.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nocturne-warm-breath,
+  .nocturne-fairy-twinkle {
+    animation: none !important;
+  }
+}

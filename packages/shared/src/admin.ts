@@ -51,6 +51,8 @@ export interface SiteOpsConfig {
   enableRenderCritic: boolean;
   enableRenderCriticVision: boolean;
   enableFullstackRuntime: boolean;
+  enableNewPortal: boolean;
+  enableChristmasEffects: boolean;
 }
 
 export interface PublicSiteConfigResponse {
@@ -67,6 +69,8 @@ export interface PublicSiteConfigResponse {
   enableSandboxCjkFonts?: boolean;
   enableRenderCritic?: boolean;
   enableFullstackRuntime?: boolean;
+  enableNewPortal?: boolean;
+  enableChristmasEffects?: boolean;
 }
 
 export interface AdminAuthStatusResponse {
