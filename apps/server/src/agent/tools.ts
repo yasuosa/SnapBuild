@@ -626,7 +626,7 @@ export async function executeAgentTool(
             ? `真实工具链构建通过（tsc + vite build${ctx.backendStack !== 'none' ? ' + backend' : ''}）${formattedHint}（${realCheck.durationMs}ms）`
             : `真实工具链构建发现 ${realCheck.errors.length} 处错误（${realCheck.durationMs}ms）`;
           const llmOutput = realCheck.ok
-            ? `verify_build 通过（真实 tsc + vite build 校验零错误，耗时 ${realCheck.durationMs}ms）。`
+            ? `verify_build 通过（真实 tsc + vite build 校验零错误，耗时 ${realCheck.durationMs}ms）。\n提示：若验收无误准备收尾交付，请在最终中文总结末尾附带 <snap_suggestions>["建议1","建议2","建议3"]</snap_suggestions>（3 条贴合本项目的简短追问）。`
             : `verify_build 失败，真实工具链报错如下，请定位根因修复后重新验证：\n${realCheck.errors.join('\n\n')}`;
           return {
             ok: realCheck.ok,
@@ -680,7 +680,7 @@ export async function executeAgentTool(
             : '';
 
         const llmOutput = result.ok
-          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${formattedBlock}${warningsBlock}`
+          ? `verify_build 通过！入口文件：${result.entryFile}，耗时 ${result.durationMs}ms${formattedBlock}${warningsBlock}\n提示：若验收无误准备收尾交付，请在最终中文总结末尾附带 <snap_suggestions>["建议1","建议2","建议3"]</snap_suggestions>（3 条贴合本项目的简短追问）。`
           : `verify_build 失败，共 ${result.errors.length} 处阻塞错误，请立刻定位修复后重新调用 verify_build：\n${result.errors
               .slice(0, 12)
               .map((e, i) => `${i + 1}. ${e}`)

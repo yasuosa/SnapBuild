@@ -893,7 +893,7 @@ export function extractAndStripInlineSuggestions(rawText: string): {
   suggestions: string[];
 } {
   if (!rawText) return { cleanedText: '', suggestions: [] };
-  const re = /<snap_suggestions>\s*([\s\S]*?)\s*<\/snap_suggestions>/gi;
+  const re = /(?:```[a-zA-Z0-9_-]*\s*)?<snap_suggestions>\s*([\s\S]*?)\s*<\/snap_suggestions>(?:\s*```)?/gi;
   let suggestions: string[] = [];
   let match: RegExpExecArray | null;
   while ((match = re.exec(rawText)) !== null) {
@@ -919,6 +919,124 @@ export function extractAndStripInlineSuggestions(rawText: string): {
   }
   const cleanedText = rawText.replace(re, '').trim();
   return { cleanedText, suggestions };
+}
+
+/**
+ * 依据项目源码与需求特征生成 3 条克制、可直接点击执行的兜底追问建议（<= 22 字），
+ * 防止长工具链收尾时模型漏吐 <snap_suggestions> 导致前端推荐胶囊消失。
+ */
+export function buildFallbackFollowUpSuggestions(params: {
+  prompt: string;
+  title?: string;
+  files: Array<{ path: string; content: string }>;
+  backendStack: BackendStack;
+}): string[] {
+  const promptNorm = `${params.title ?? ''} ${params.prompt}`.toLowerCase();
+  const sampleCode = params.files
+    .filter((f) => !f.path.includes('components/ui/'))
+    .slice(0, 12)
+    .map((f) => `${f.path}\n${f.content.slice(0, 1600)}`)
+    .join('\n')
+    .toLowerCase();
+  const corpus = `${promptNorm}\n${sampleCode}`;
+
+  let candidates: string[];
+  if (/(?:three|webgl|orbitcontrols|shader|地球|3d|球体|glb|gltf)/i.test(corpus)) {
+    candidates = [
+      '增加常用镜头预设视角与快捷键',
+      '补充环境光影与材质参数微调面板',
+      '支持当前画面一键高清截图导出',
+      '优化移动端双指缩放与触控手感',
+    ];
+  } else if (/(?:<canvas|getcontext\(['"]2d|画布|宣纸|水墨|画笔|笔触|涂鸦|手绘)/i.test(corpus)) {
+    candidates = [
+      '增加一键导出高清作品图功能',
+      '补充更多笔触预设与落笔音效反馈',
+      '支持重做与画作历史记录保存',
+      '优化移动端触控绘画与工具栏排版',
+    ];
+  } else if (/(?:老虎机|slot|游戏|game|得分|关卡|排行榜|音效|audio)/i.test(corpus)) {
+    candidates = [
+      '增加音效开关与连击动效反馈',
+      '补充历史战绩统计与本地排行榜',
+      '新增不同难度或主题皮肤切换',
+      '优化移动端单手触控操作布局',
+    ];
+  } else if (/(?:recharts|echarts|dashboard|看板|仪表盘|指标|统计|图表|analytics)/i.test(corpus)) {
+    candidates = [
+      '增加多条件筛选与 CSV 数据导出',
+      '补充自定义时间范围与趋势对比',
+      '支持深浅色主题切换与暗色适配',
+      '优化窄屏卡片堆叠与表格横向滚动',
+    ];
+  } else if (params.backendStack !== 'none') {
+    candidates = [
+      '补充列表搜索、分页与批量操作',
+      '增加表单细粒度校验与操作日志',
+      '加入深浅色主题切换与快捷键支持',
+      '优化加载骨架屏与移动端交互体验',
+    ];
+  } else if (/(?:购票|票务|商品|购物车|商城|菜单|预约|预订|coffee|ticket|shop|store)/i.test(corpus)) {
+    candidates = [
+      '补充商品筛选排序与收藏清单',
+      '增加订单明细弹窗与优惠券试算',
+      '加入深浅色主题一键切换功能',
+      '优化移动端底部操作栏与卡片密度',
+    ];
+  } else {
+    candidates = [
+      '增加深浅色主题一键切换功能',
+      '补充细节交互动效与键盘快捷键',
+      '优化移动端首屏排版与导航体验',
+      '增加内容检索与分类筛选能力',
+    ];
+  }
+
+  const cleanPrompt = params.prompt.trim().toLowerCase();
+  const result: string[] = [];
+  for (const item of candidates) {
+    if (result.length >= 3) break;
+    if (cleanPrompt && cleanPrompt.includes(item.toLowerCase())) continue;
+    result.push(item);
+  }
+  return result.slice(0, 3);
+}
+
+/**
+ * 合并模型产出的追问建议与服务端兜底建议：模型给出 >= 2 条时直接采纳，不足时按项目特征补足至 3 条并去重。
+ */
+export function ensureFollowUpSuggestions(
+  parsedSuggestions: string[],
+  fallbackParams: {
+    prompt: string;
+    title?: string;
+    files: Array<{ path: string; content: string }>;
+    backendStack: BackendStack;
+  },
+): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  const pushClean = (raw: string) => {
+    const clean = raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64);
+    if (clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    unique.push(clean);
+  };
+
+  for (const item of parsedSuggestions) {
+    if (unique.length >= 3) break;
+    pushClean(item);
+  }
+  if (unique.length >= 2) {
+    return unique.slice(0, 3);
+  }
+  for (const fb of buildFallbackFollowUpSuggestions(fallbackParams)) {
+    if (unique.length >= 3) break;
+    pushClean(fb);
+  }
+  return unique.slice(0, 3);
 }
 
 export function serializeSuggestionsComment(suggestions: string[]): string {

@@ -2,6 +2,12 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.29.1
+
+- **修复长步数构建后对话下方「追问推荐胶囊」偶发缺失问题**：
+  - `prompts.ts` 将收尾 `<snap_suggestions>` 规范由“可附带”收紧为“新建或更新代码时必须附带”，`tools.ts` 在 `verify_build` 通过后的返回信息中补充轻量收尾提醒，避免多轮长工具调用后模型淡忘。
+  - `promptHelpers.ts` 增强 `extractAndStripInlineSuggestions` 兼容被代码块包裹的 `<snap_suggestions>` 标签，并新增 `buildFallbackFollowUpSuggestions` 与 `ensureFollowUpSuggestions`，同步接入 `generationService.ts` 与 `fastFallback.ts`：若模型仍漏吐标签，服务端按项目源码特征（3D/WebGL、Canvas 绘画、游戏、数据看板、全栈、电商/票务与展示站）自动补齐 3 条贴合项目的简短追问建议，确保 Agent 与快速模式出版本后稳定呈现推荐胶囊。
+
 ## v0.29.0
 
 - **离线精品字体直供 `Vite 实时`、Docker 容器与公开分享（根除中文退化为默认宋体）**：

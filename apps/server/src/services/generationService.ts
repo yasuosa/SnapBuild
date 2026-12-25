@@ -174,6 +174,7 @@ import {
   buildThinkerBriefRequest,
   buildVisionBridgeRequest,
   computeEffectiveBillableTokens,
+  ensureFollowUpSuggestions,
   estimateAgentContextTokens,
   extractAndStripInlineSuggestions,
   extractRelevantFilesForConsult,
@@ -5363,11 +5364,17 @@ export async function executeGenerationStream(
     const rawAccumulatedExplanation = getAccumulatedExplanation();
     const {
       cleanedText: accumulatedExplanation,
-      suggestions: followUpSuggestions,
+      suggestions: parsedFollowUpSuggestions,
     } = extractAndStripInlineSuggestions(rawAccumulatedExplanation);
     const versionTitle =
       artifactTitleHint ||
       (shouldAutoTitle ? buildAutoSessionTitle(request.prompt) : session.title);
+    const followUpSuggestions = ensureFollowUpSuggestions(parsedFollowUpSuggestions, {
+      prompt: request.prompt,
+      title: versionTitle,
+      files: mergedFiles,
+      backendStack,
+    });
     const versionSummary =
       artifactSummaryHint ||
       (accumulatedExplanation
