@@ -40,6 +40,8 @@ const MIME_MAP: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -315,7 +317,50 @@ export function createApp(): Hono {
         return new Response(null, { status: 304, headers: baseHeaders });
       }
 
-      baseHeaders['Content-Length'] = String(matched.stat.size);
+      const fileSize = matched.stat.size;
+      baseHeaders['Accept-Ranges'] = 'bytes';
+
+      // 支持标准单段 HTTP Range（Safari / iOS 播放 <video> 必需）
+      const rangeHeader = c.req.header('range');
+      if (rangeHeader && fileSize > 0) {
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (rangeMatch) {
+          const rawStart = rangeMatch[1];
+          const rawEnd = rangeMatch[2];
+          let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
+          let end = rawEnd ? Number.parseInt(rawEnd, 10) : fileSize - 1;
+          if (!rawStart && rawEnd) {
+            const suffix = Number.parseInt(rawEnd, 10);
+            start = Math.max(0, fileSize - suffix);
+            end = fileSize - 1;
+          }
+          if (
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            start < 0 ||
+            start >= fileSize ||
+            end < start
+          ) {
+            return new Response(null, {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${fileSize}` },
+            });
+          }
+          end = Math.min(end, fileSize - 1);
+          baseHeaders['Content-Range'] = `bytes ${start}-${end}/${fileSize}`;
+          baseHeaders['Content-Length'] = String(end - start + 1);
+          if (c.req.method.toUpperCase() === 'HEAD') {
+            return new Response(null, { status: 206, headers: baseHeaders });
+          }
+          const rangeStream = createSafeFileWebStream(matched.filePath, c.req.raw.signal, {
+            start,
+            end,
+          });
+          return new Response(rangeStream, { status: 206, headers: baseHeaders });
+        }
+      }
+
+      baseHeaders['Content-Length'] = String(fileSize);
       if (c.req.method.toUpperCase() === 'HEAD') {
         return new Response(null, { status: 200, headers: baseHeaders });
       }

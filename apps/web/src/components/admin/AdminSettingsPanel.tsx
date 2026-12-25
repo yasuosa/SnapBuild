@@ -80,6 +80,8 @@ const DEFAULT_CONFIG: SiteOpsConfig = {
   enableRenderCritic: true,
   enableRenderCriticVision: true,
   enableFullstackRuntime: true,
+  enableNewPortal: true,
+  enableChristmasEffects: true,
 };
 
 const AUTO_CONTINUATION_OPTIONS = [0, 1, 2, 3] as const;
@@ -298,6 +300,12 @@ function normalizeSiteConfig(raw: Partial<SiteOpsConfig> | undefined): SiteOpsCo
       merged.enableFullstackRuntime === undefined
         ? true
         : Boolean(merged.enableFullstackRuntime),
+    enableNewPortal:
+      merged.enableNewPortal === undefined ? true : Boolean(merged.enableNewPortal),
+    enableChristmasEffects:
+      merged.enableChristmasEffects === undefined
+        ? true
+        : Boolean(merged.enableChristmasEffects),
   };
 }
 
@@ -331,7 +339,9 @@ function configsEqual(a: SiteOpsConfig, b: SiteOpsConfig): boolean {
     a.enableSandboxCjkFonts === b.enableSandboxCjkFonts &&
     a.enableRenderCritic === b.enableRenderCritic &&
     a.enableRenderCriticVision === b.enableRenderCriticVision &&
-    a.enableFullstackRuntime === b.enableFullstackRuntime
+    a.enableFullstackRuntime === b.enableFullstackRuntime &&
+    a.enableNewPortal === b.enableNewPortal &&
+    a.enableChristmasEffects === b.enableChristmasEffects
   );
 }
 
@@ -814,6 +824,8 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
       enableRenderCritic: Boolean(draft.enableRenderCritic),
       enableRenderCriticVision: Boolean(draft.enableRenderCriticVision),
       enableFullstackRuntime: Boolean(draft.enableFullstackRuntime),
+      enableNewPortal: Boolean(draft.enableNewPortal),
+      enableChristmasEffects: Boolean(draft.enableChristmasEffects),
     };
 
     setSavingSettings(true);
@@ -1127,6 +1139,65 @@ export function AdminSettingsPanel({ onUnauthorized }: AdminSettingsPanelProps) 
                   <span className="truncate font-medium">预览：{draft.announcement.text}</span>
                 </div>
               )}
+            </div>
+
+            {/* 1.5 门户首页版本与节日特效热开关 */}
+            <div className="space-y-3 p-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent-focus)]" />
+                  <span>门户首页与节日特效</span>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  保存后访问首页即刻切换，无需重新构建
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      启用新版暗夜门户首页
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      开启后访客与未选会话态默认展示全新全画幅门户首页；关闭后自动切回原版经典工作台首页（URL 附加{' '}
+                      <code className="font-mono">?ui=new</code> 或{' '}
+                      <code className="font-mono">?ui=classic</code> 可临时强制预览）。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关启用新版暗夜门户首页"
+                    checked={draft.enableNewPortal}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableNewPortal: !prev.enableNewPortal,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                      启用圣诞节雪花与星芒特效
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      开启后在新版门户叠加强清晰多景深晶体飘雪、暖香槟金圣诞星芒与节日徽标；节后可随时一键热关闭。
+                    </p>
+                  </div>
+                  <SwitchToggle
+                    ariaLabel="开关启用圣诞节雪花与星芒特效"
+                    checked={draft.enableChristmasEffects}
+                    onToggle={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        enableChristmasEffects: !prev.enableChristmasEffects,
+                      }))
+                    }
+                  />
+                </div>
+              </div>
             </div>
 
             {/* 2. C 端账号准入策略 */}

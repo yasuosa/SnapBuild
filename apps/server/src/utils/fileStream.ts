@@ -8,6 +8,7 @@ import fs from 'node:fs';
 export function createSafeFileWebStream(
   filePath: string,
   signal?: AbortSignal,
+  range?: { start: number; end: number },
 ): ReadableStream<Uint8Array> {
   if (signal?.aborted) {
     return new ReadableStream<Uint8Array>({
@@ -45,7 +46,9 @@ export function createSafeFileWebStream(
         return;
       }
 
-      const stream = fs.createReadStream(filePath);
+      const stream = range
+        ? fs.createReadStream(filePath, { start: range.start, end: range.end })
+        : fs.createReadStream(filePath);
       nodeStream = stream;
 
       onAbort = () => {

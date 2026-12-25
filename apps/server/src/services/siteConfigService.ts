@@ -63,6 +63,8 @@ export const DEFAULT_SITE_OPS_CONFIG: SiteOpsConfig = {
   enableRenderCritic: true,
   enableRenderCriticVision: true,
   enableFullstackRuntime: true,
+  enableNewPortal: true,
+  enableChristmasEffects: true,
 };
 
 function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
@@ -98,6 +100,8 @@ function cloneConfig(cfg: SiteOpsConfig): SiteOpsConfig {
     enableRenderCritic: cfg.enableRenderCritic,
     enableRenderCriticVision: cfg.enableRenderCriticVision,
     enableFullstackRuntime: cfg.enableFullstackRuntime,
+    enableNewPortal: cfg.enableNewPortal,
+    enableChristmasEffects: cfg.enableChristmasEffects,
   };
 }
 
@@ -258,6 +262,12 @@ function normalizeStoredConfig(raw: unknown): SiteOpsConfig {
   if (typeof obj.enableFullstackRuntime === 'boolean') {
     base.enableFullstackRuntime = obj.enableFullstackRuntime;
   }
+  if (typeof obj.enableNewPortal === 'boolean') {
+    base.enableNewPortal = obj.enableNewPortal;
+  }
+  if (typeof obj.enableChristmasEffects === 'boolean') {
+    base.enableChristmasEffects = obj.enableChristmasEffects;
+  }
 
   return base;
 }
@@ -294,6 +304,8 @@ export interface SiteOpsConfigPatch {
   enableRenderCritic?: boolean;
   enableRenderCriticVision?: boolean;
   enableFullstackRuntime?: boolean;
+  enableNewPortal?: boolean;
+  enableChristmasEffects?: boolean;
 }
 
 class SiteConfigService {
@@ -328,6 +340,8 @@ class SiteConfigService {
       enableSandboxCjkFonts: cfg.enableSandboxCjkFonts,
       enableRenderCritic: cfg.enableRenderCritic,
       enableFullstackRuntime: cfg.enableFullstackRuntime,
+      enableNewPortal: cfg.enableNewPortal,
+      enableChristmasEffects: cfg.enableChristmasEffects,
     };
   }
 
@@ -587,6 +601,12 @@ class SiteConfigService {
     }
     if (patch.enableFullstackRuntime !== undefined) {
       next.enableFullstackRuntime = Boolean(patch.enableFullstackRuntime);
+    }
+    if (patch.enableNewPortal !== undefined) {
+      next.enableNewPortal = Boolean(patch.enableNewPortal);
+    }
+    if (patch.enableChristmasEffects !== undefined) {
+      next.enableChristmasEffects = Boolean(patch.enableChristmasEffects);
     }
 
     setAppSetting(db, SITE_OPS_CONFIG_KEY, next);
