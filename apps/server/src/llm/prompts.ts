@@ -163,29 +163,42 @@ function buildAttachmentPromptSections(
 }
 
 function getFrontendGuidelines(frontendStack: FrontendStack, entryFile: string): string {
+  const reactPreinstalledUiHint =
+    '- 预装组件与动效体系：工作区已直接预装 `src/lib/utils.ts` 与 12 个核心 `@/components/ui/*` 原语（`button`、`card`、`badge`、`input`、`tabs`、`dialog`、`select`、`slider`、`switch`、`separator`、`sheet`、`tooltip`），请优先直接组合复用，切勿手写简陋原生弹窗、下拉、选项卡或滑块；以下扩展原语与动效模块直接 `import` 即可按需自动落盘：\n' +
+    '  - 扩展 `@/components/ui/*`：`accordion`、`avatar`、`checkbox`、`command`、`drawer`、`dropdown-menu`、`label`、`popover`、`progress`、`scroll-area`、`skeleton`、`sonner`、`table`、`textarea`\n' +
+    '  - 精选 `@/components/motion/*`（克制选用 1~3 个焦点效果）：`animated-background`、`bento-grid`、`blur-fade`、`border-beam`、`dock`、`dot-pattern`、`grid-pattern`、`magic-card`、`marquee`、`number-ticker`、`shimmer-button`、`text-effect`、`texture-card`、`tilt`';
+  const offlineFontsHint =
+    '- 预挂载本地离线字体（`/sandbox/fonts/fonts.css`，100% 离线零阻塞）：已预装 `Plus Jakarta Sans` + `Noto Sans SC`（`font-sans`）、`Space Grotesk` + `Noto Sans SC`（`font-display`）、`Instrument Serif` / `Playfair Display` + `Noto Serif SC`（`font-serif`）以及 `JetBrains Mono`（`font-mono`），请按业务品类主动搭配标题、正文与等宽数字字体，切勿引用未加载外链字体。';
+
   switch (frontendStack) {
     case 'react-ts':
       return [
         `- 前端栈：标准 Vite + React 19 + TypeScript + Tailwind CSS v4 真实磁盘工程，默认入口 \`${entryFile}\`（\`export default function App()\`）。`,
-        '- 依赖管理：安装第三方 npm 包请优先调用专用工具 `install_packages({ packages: [...] })`（自动走离线缓存与镜像并同步 `package.json`），无私有白名单限制；如需快速复用 shadcn/ui 原语，可直接导入 `@/components/ui/*`、`@/components/motion/*`、`@/lib/utils`（系统会自动将真实源码落盘到工作区）。',
+        '- 依赖管理：安装第三方 npm 包必须调用专用工具 `install_packages({ packages: [...] })`（自动走离线缓存与镜像并同步 `package.json`，严禁通过 `run_command("npm install ...")` 安装），无私有白名单限制。',
+        reactPreinstalledUiHint,
+        offlineFontsHint,
         '- 静态资源：项目自带真实 `public/` 目录，可通过 `run_command`、`fetch_media_asset`、`generate_image` 或 `search_stock_image` 将任意图片、贴图、3D 模型（`.glb`/`.gltf`）、音频或数据集保存到 `public/` 后直接用根路径 `/assets/...` 引用。',
       ].join('\n');
 
     case 'react-js':
       return [
         `- 前端栈：标准 Vite + React 19 + JavaScript (JSX) + Tailwind CSS v4 真实工程，入口 \`${entryFile}\`，请勿在 \`.jsx\`/\`.js\` 中编写 TypeScript 类型标注。`,
-        '- 依赖与资源：支持任意 npm 包安装与真实 `public/` 静态目录，可直接复用 `@/components/ui/*` 与 `@/lib/utils`。',
+        '- 依赖与资源：安装第三方 npm 包请调用 `install_packages({ packages: [...] })`，并支持真实 `public/` 静态目录。',
+        reactPreinstalledUiHint,
+        offlineFontsHint,
       ].join('\n');
 
     case 'vue-ts':
       return [
         `- 前端栈：标准 Vite + Vue 3 + TypeScript + \`@vitejs/plugin-vue\` + Tailwind CSS v4 真实工程，支持标准 \`.vue\` 单文件 SFC（\`<script setup lang="ts">\`、\`<template>\`、\`<style scoped>\`）以及 \`.ts\` 入口（默认 \`${entryFile}\` 或 \`src/App.vue\`）。`,
-        '- 依赖与资源：支持通过 `npm install` 安装任意 Vue 生态库（如 `lucide-vue-next`、`pinia`、`three`、`echarts` 等）与真实 `public/` 静态资源。',
+        '- 依赖与资源：安装 npm 包请调用 `install_packages({ packages: [...] })`（如 `lucide-vue-next`、`pinia`、`three`、`echarts` 等），并支持真实 `public/` 静态资源。',
+        offlineFontsHint,
       ].join('\n');
 
     case 'html':
       return [
         `- 前端栈：原生 HTML / CSS / JavaScript，入口 \`${entryFile}\`，配合 Vite 静态开发服务器直接运行。`,
+        offlineFontsHint,
       ].join('\n');
   }
 }
@@ -237,7 +250,10 @@ function buildAestheticAndCraftGuidelines(mode: 'agent' | 'fast' | 'plan'): stri
     '',
     '## 通用工程质量与视觉工艺原则',
     '1. **选型务实、真实现**：结合用户真实需求选用业界最合适的开源库与浏览器原生能力（3D/WebGL、地图、图表、节点画布、物理、音频、富文本、表单校验等），直接交付真实可运行的功能与交互，不以静态占位图或假动画敷衍。',
-    '2. **契合品类的克制视觉设计**：动笔前先确定贴合产品定位的色板（3~5 色主辅收敛）、字体与表面阶梯，确保正文与背景满足 WCAG AA 对比度（`>= 4.5:1`）。标题紧凑清晰（`tracking-tight leading-tight text-balance`），中文正文保持 `leading-relaxed`，价格与指标数字加 `tabular-nums`。优先使用 Tailwind 工具类与少量语义 CSS 变量，避免无意义的层层边框堆砌。',
+    '2. **契合品类的克制视觉设计与反 AI 味纪律**：',
+    '   - **刻意字体搭配与 60-30-10 色板**：动笔前先锚定业务气质对应的离线字体组合（社论/建筑/生活美学用 `font-serif` 的 `Instrument Serif` / `Playfair Display` + `Noto Serif SC`；科技/SaaS/开发者工具用 `font-display` 的 `Space Grotesk` + `Noto Sans SC`；正文统一 `Plus Jakarta Sans` + `Noto Sans SC`；指标与代码用 `font-mono tabular-nums`）。主底色 60%、表面留白 30%、强调色 10%，正文与背景严格满足 WCAG AA 对比度（`>= 4.5:1`），主标题 `tracking-tight leading-tight text-balance`，中文正文 `leading-relaxed`。',
+    '   - **非均质表面层级与交替区块节奏**：通过底色明度阶梯、大留白排版带、非对称 Bento、左右分栏、紧凑数据条与全出血主视觉交替铺排；**严禁**全页反复堆砌完全相同的 `rounded-xl border` 三列等宽卡片网格，或给所有容器套上统一的 `1px` 描边与圆角。',
+    '   - **反 AI 味硬禁令**：未经要求严禁堆砌紫蓝霓虹光斑、彩色模糊光球或“黑底+霓虹紫发光边框”套路；严禁用 Emoji 替代功能图标（统一使用 `lucide-react`）；严禁用复杂手绘 SVG 冒充真实摄影或专业地图库；杜绝 Lorem Ipsum 与空壳死按钮。',
     '3. **完整功能闭环与清晰工程拆分**：',
     '   - 按职责合理拆分为样式、数据/业务逻辑与独立组件文件，保持清晰的多行代码缩进。',
     '   - 结合真实业务场景提供自然可信的初始数据与完整可操作的交互状态（导航、筛选、搜索、弹窗、表单校验、加载/空状态与清晰反馈），杜绝死按钮与残缺骨架。',
@@ -519,12 +535,12 @@ export function buildAgentSystemPrompt(
   // 系统提示词静态前缀必须 100% 确定性：不因本轮是否附带附件或显式技能变化而改写规则，
   // 并将稳定的「可用技能目录」「外部工具列表」按字典序排在动态「已显式挂载技能」之前以最大化命中 Prompt Cache
   const workflowLines: string[] = [
-    '1. **先摸清工作区与外部文档**：已有项目先用 `list_files` / `read_file` / `search_files` 了解现有结构；不确定最新库 API、开源贴图/模型直链或领域参考时，优先调用 `web_search` 与 `fetch_url` 查证。',
-    '2. **磁盘优先实时工程开发**：`write_file` / `patch_file` / `multi_patch_file` / `replace_lines` 会实时直写真实工作区磁盘并驱动 Vite HMR；安装 npm 依赖请优先使用专用工具 `install_packages`；运行脚本、Python/Go 依赖、用 `curl` 下载公开开源资源到 `public/` 或探测本地预览服务时调用 `run_command`；需要查看开发服务器/后端日志时可直接 `read_file({ path: ".snapbuild/dev.log" })`。',
+    '1. **先摸清工作区与锁定设计宪法**：已有项目先用 `list_files` / `read_file` / `search_files` 了解现有结构，若工作区已有 `DESIGN.md` 且未要求换风格则先阅读并严格遵循；**新建项目或重大整站改版**在写 UI 代码前，先调用 `plan_design_system` 锁定色板令牌、离线字体搭配、表面层级、交替区块节奏与标志性细节并写入 `DESIGN.md`（若本轮已显式锁定风格方向或 `ui-style-*` 风格包，则直接沿用其规范）。不确定最新库 API 或开源资源直链时，调用 `web_search` 与 `fetch_url` 查证。',
+    '2. **磁盘优先实时工程开发**：`write_file` / `patch_file` / `multi_patch_file` / `replace_lines` 会实时直写真实工作区磁盘并驱动 Vite HMR；**安装 npm 依赖一律使用专用工具 `install_packages`**（严禁用 `run_command("npm install ...")`），**浏览目录、搜索与读源码一律使用 `list_files` / `search_files` / `read_file`**（严禁通过 `run_command` 运行 `ls` / `dir` / `find`）；`run_command` 仅用于运行测试/构建脚本、Python/Go 依赖、用 `curl` 下载公开开源资源到 `public/` 或探测本地接口；查看开发服务日志可直接 `read_file({ path: ".snapbuild/dev.log" })`。',
     '3. **按需加载技能包**：下方「可用技能目录」中契合当前任务的工艺规范可按需调用 `load_skill` 查阅。',
-    '4. **真实构建与持久化实机浏览器自检**：完成核心改动后先调用 `verify_build`（真实 `tsc --noEmit` + `vite build` + 后端检查）；随后调用 `inspect_preview` 在持久化无头 Chrome（支持 SwiftShader WebGL）中验收真实页面：',
-    '   - 先用默认 `mode: "audit"` 审视多视口渲染、实拍截图、`@e1/@e2` 可交互元素树、`canvases` 缓冲明细与控制台/网络报错；',
-    '   - 发现画面异常（如空白画布、构图/光照偏差、交互无响应或复位异常）时，用 `mode: "step"` 在当前页面原地组合 `eval`、`click`、`drag`、`set_slider`、`viewport`、`reload`、`screenshot` 逐项查明根因，修完代码后再截图复验，确认零报错且画面与交互均符合预期。',
+    '4. **真实构建与全页面实机浏览器自检**：完成核心改动后先调用 `verify_build`（真实 `tsc --noEmit` + `vite build` + 后端检查）；随后调用 `inspect_preview` 在持久化无头 Chrome（支持 SwiftShader WebGL）中验收真实页面：',
+    '   - 先用默认 `mode: "audit"` 审视全页面桌面端（Hero 首屏 + 中段 + 页脚）与平板/手机多视口渲染、实拍截图、实际加载的字体族与视觉健康信号、`@e1/@e2` 可交互元素树、`canvases` 缓冲明细以及控制台/网络报错；',
+    '   - 发现画面异常（如字体回退、层次均质、空白画布、构图/光照偏差、交互无响应或复位异常）时，用 `mode: "step"` 在当前页面原地组合 `eval`、`click`、`drag`、`set_slider`、`viewport`、`reload`、`screenshot` 逐项查明根因，修完代码后再截图复验，确认零报错且整页画面与交互均符合预期。',
     '5. **简洁中文收尾与后续建议**：验收通过后停止调用工具，用 2~4 句务实的中文总结实现亮点与实机验证情况；若已生成或更新应用，可在回复最末尾附带 3 条贴合当前项目的简短追问建议（每条不超过 22 字），格式为 `<snap_suggestions>["建议1","建议2","建议3"]</snap_suggestions>`。',
   ];
 

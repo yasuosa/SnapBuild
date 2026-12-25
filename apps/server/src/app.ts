@@ -39,6 +39,7 @@ const MIME_MAP: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -281,7 +282,11 @@ export function createApp(): Hono {
     const reqPath = c.req.path;
     const isSandboxAsset = reqPath.startsWith('/sandbox/');
 
-    const matched = await resolveSafeStaticFile(webDistDir, reqPath);
+    let matched = await resolveSafeStaticFile(webDistDir, reqPath);
+    if (!matched && isSandboxAsset) {
+      // 仅执行 build:sandbox 尚未重建 apps/web/dist 时，回退读取 apps/web/public/sandbox/*
+      matched = await resolveSafeStaticFile(path.resolve(webDistDir, '..', 'public'), reqPath);
+    }
     if (matched) {
       const etag = computeWeakEtag(matched.stat);
       const baseHeaders: Record<string, string> = {
@@ -289,10 +294,17 @@ export function createApp(): Hono {
         ETag: etag,
       };
       if (isSandboxAsset) {
-        // 离线沙箱 iframe 禁用 allow-same-origin，需允许 null 源跨域加载 wasm 与运行时脚本
+        // 离线沙箱 iframe 禁用 allow-same-origin，需允许 null 源跨域加载 wasm 与运行时脚本；
+        // WOFF2/WOFF 字体文件本身内容稳定，启用长效 immutable 缓存，fonts.css 保持 1 小时缓存便于迭代
         baseHeaders['Access-Control-Allow-Origin'] = '*';
         baseHeaders['Cross-Origin-Resource-Policy'] = 'cross-origin';
-        baseHeaders['Cache-Control'] = 'public, max-age=3600';
+        const lowerReqPath = reqPath.toLowerCase();
+        const isImmutableSandboxFont =
+          reqPath.startsWith('/sandbox/fonts/') &&
+          (lowerReqPath.endsWith('.woff2') || lowerReqPath.endsWith('.woff'));
+        baseHeaders['Cache-Control'] = isImmutableSandboxFont
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=3600';
       } else if (reqPath.startsWith('/assets/')) {
         baseHeaders['Cache-Control'] = 'public, max-age=31536000, immutable';
       } else if (matched.isIndexHtml) {

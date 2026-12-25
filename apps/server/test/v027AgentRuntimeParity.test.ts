@@ -270,7 +270,8 @@ export default function App() {
       };
       assert.equal(tsconfig.compilerOptions.strict, true);
       const indexHtml = fs.readFileSync(path.join(workDir, 'index.html'), 'utf8');
-      assert.ok(indexHtml.includes('Noto+Sans+SC'));
+      assert.ok(indexHtml.includes('/sandbox/fonts/fonts.css'));
+      assert.ok(indexHtml.includes('data-snapbuild-fonts'));
       assert.ok(indexHtml.includes('data-snapbuild-scrollbar-base'));
       const indexCss = fs.readFileSync(path.join(workDir, 'src/index.css'), 'utf8');
       assert.ok(indexCss.includes('color-scheme: dark'));

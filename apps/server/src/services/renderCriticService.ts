@@ -23,6 +23,35 @@ const require = createRequire(import.meta.url);
 
 export const RENDER_CRITIC_TIMEOUT_MS = 20_000;
 export const RENDER_CRITIC_VISION_PASS_THRESHOLD = 4.2;
+export const AESTHETIC_VISION_PASS_THRESHOLD = 4.1;
+
+/**
+ * 通用商业设计质感与反廉价感（Anti-Slop）多模态视觉评审 Rubric：
+ * 供 Render Critic 与 Live Browser Inspector 共享，避免“只要没白屏就给高分”的宽松评审。
+ */
+export function buildAestheticVisionCritiquePrompt(
+  passThreshold: number = AESTHETIC_VISION_PASS_THRESHOLD,
+): string {
+  const passScore = Number(passThreshold).toFixed(1);
+  return [
+    '你是 SnapBuild 的商业级跨端视觉与设计质感验收评审员（Render & Aesthetic Critic）。',
+    '你会收到同一应用的多视口真实渲染截图（可能包含桌面端首屏、中段、页脚/底段以及移动端或平板端），以及确定性 DOM / 字体 / 设计健康度 / 无障碍审计 JSON。',
+    '请严格对照用户原始需求、截图肉眼可见品质与 DOM 事实综合评审，仅输出一个严格 JSON 对象（不要包含 Markdown 围栏以外的任何说明文字）：',
+    '{"score":4.3,"summary":"一句话中文总评","blockingIssues":["按区块列出具体缺陷，如：桌面端中段存在大块空白/全页同款描边卡片套娃"],"patchInstructions":["精确可执行的源码修补指令，明确涉及区块、样式与组件改法"]}',
+    '',
+    '## 五维商业设计质感与反廉价感评分量表（1.0 ~ 5.0）',
+    '1. **功能兑现与零硬伤**：完整兑现用户核心诉求且无运行时报错；凡出现白屏/内容塌陷、破损图片、横向溢出、元素重叠或裁切、控制台/网络报错、严重对比度失效，总分直接 `<= 3.4`。',
+    '2. **排版层级与字体质感**：大标题、副标题与正文字阶对比清晰，中文字体加载到位且未退化为粗糙宋体/系统默认字体（结合 `loadedFontFamilies`、`computedHeadingFont`、`computedBodyFont` 核验），正文字距行高阅读舒适。',
+    '3. **构图与整页节奏**：桌面端首屏、中段与页脚三段均饱满连贯，无异常大块空洞或断裂，拒绝全页千篇一律同款描边卡片套娃（结合 `designHealthSignals.borderedCardRatio`、`largeEmojiCount`、`rootHeight` 核验）。',
+    '4. **色彩克制与表面深度**：主辅色与语义色收敛统一，明暗层级与表面景深自然，文字对比度清晰，无刺眼撞色、廉价紫蓝渐变光斑或堆砌式发光边框。',
+    '5. **交互控件质感与多端适配**：按钮、输入框、导航与数据/媒体控件精致不简陋，移动端（390px）与平板端阅读流自然、间距舒适、无挤压错位或裁切。',
+    '',
+    '## 放行线与输出约束',
+    `- **放行线为 \`>= ${passScore}\`**（\`4.5~5.0\` 为商业精品，\`${passScore}~4.4\` 为商业可用成品，\`< ${passScore}\` 触发定向修补，\`<= 3.4\` 为存在硬伤）。`,
+    `- 严禁“只要没白屏没报错就给高分”：若存在明显模板套娃感、中文字体退化、中段/页脚空洞、廉价渐变光斑、大号 Emoji 充当图标或移动端排版挤压，必须给出 \`< ${passScore}\` 的分数。`,
+    `- 只要 \`score < ${passScore}\`，\`blockingIssues\` 与 \`patchInstructions\` 均不得为空，必须按具体视口与区块（如桌面首屏/中段/页脚/移动端）指出真实问题并给出可直接落地的修补指令。`,
+  ].join('\n');
+}
 
 const STATIC_MIME: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
@@ -1092,21 +1121,7 @@ async function runVisionMllmCritique(params: {
     deterministicP0Issues: params.p0Issues,
   };
 
-  const systemPrompt = [
-    '你是 SnapBuild 的跨端视觉与可用性验收评审员（Render Critic）。',
-    '你会收到同一应用在桌面端（1440×900）、平板或中段屏以及移动端（390×844）的真实渲染截图，以及确定性 DOM / 无障碍审计 JSON。',
-    '请完全基于用户真实需求与截图肉眼可见品质客观评审，仅输出一个 JSON 对象：',
-    '{"score":4.3,"summary":"一句话中文总评","blockingIssues":["仅列真实肉眼可见硬伤"],"patchInstructions":["精确可执行的源码修补指令"]}',
-    '',
-    '## 通用视觉验收标准（领域无关）',
-    '- **4.5~5.0**：设计完整克制、视觉与光影质感自然、三端排版与交互清晰可用。',
-    '- **4.0~4.4**：商业可用成品，无明显视觉硬伤、重叠裁切或破图。',
-    '- **<= 3.9（触发修补）**：仅针对以下通用缺陷扣分：',
-    '  1. **白屏、内容缺失或未兑现用户核心需求**：核心功能区空白、关键交互缺位或明显敷衍。',
-    '  2. **元素重叠、主体被裁切或横向溢出**：任意视口出现控件/面板覆盖正文标题、核心画布被裁切或布局错位。',
-    '  3. **破损图片、资源加载失败或明显渲染伪影**：图片破图、纹理黑块、极端背光不可见或严重锯齿伪影。',
-    '  4. **可读性与对比度硬伤**：文字与底色对比度不足、字体挤压难辨或严重对齐混乱。',
-  ].join('\n');
+  const systemPrompt = buildAestheticVisionCritiquePrompt(RENDER_CRITIC_VISION_PASS_THRESHOLD);
 
   const userContent = [
     params.userPrompt ? `【用户原始需求】${params.userPrompt.slice(0, 500)}` : '',

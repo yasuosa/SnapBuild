@@ -2,6 +2,21 @@
 
 本文件记录 SnapBuild 各版本的开发与变更内容，按版本从新到旧排列。产品功能介绍见 [README.md](./README.md)。
 
+## v0.29.0
+
+- **离线精品字体直供 `Vite 实时`、Docker 容器与公开分享（根除中文退化为默认宋体）**：
+  - `apps/sandbox-runtime/build.mjs` 生成统一相对路径样式表 `apps/web/public/sandbox/fonts/fonts.css`，集成 7 套拉丁变量 WOFF2（`Plus Jakarta Sans`、`Space Grotesk`、`Instrument Serif`、`Playfair Display`、`JetBrains Mono`）与 202 片按需加载 CJK 切片（`Noto Sans SC`、`Noto Serif SC`）。
+  - `workspaceTemplates.ts`、`workspaceSandboxManager.ts` 与 `app.ts` 全面打通 `/sandbox/fonts/*` 直供（支持 Vite 开发中间件、Docker 只读卷 `/snapbuild-fonts`、同源反代与公开分享静态产物补注、`.woff2` 强缓存与路径穿越防护），国内环境零阻塞加载；`zipScaffold.ts` 导出独立工程时自动改写为标准 Google Fonts 链接。
+- **核心 shadcn/ui 预物化显式可见 + 视觉设计宪法工具 `plan_design_system` + 反 AI 味技能升级**：
+  - `ensureWorkspaceScaffold` 为新建 React 工作区直接预物化 `src/lib/utils.ts` 与 12 个高频 `@/components/ui/*` 组件（`button`、`card`、`badge`、`input`、`tabs`、`dialog`、`select`、`slider`、`switch`、`separator`、`sheet`、`tooltip`）并补齐基础模板 Radix/CVA 依赖缓存，`workspaceRecoveryService.ts` 精准识别未改动脚手架不误报可恢复代码。
+  - 重写 `skills/ui-design-system/SKILL.md` 与 `prompts.ts`，补充离线字体配对表、60-30-10 表面层级、反 AI 味硬禁令以及预装组件目录索引；新增内置工具 `plan_design_system`（`toolDefinitions.ts` + `tools.ts`），支持新建或重大改版前将视觉方案落盘为 `DESIGN.md` 供多轮迭代持续遵守。
+- **全页三段滚动实机巡检与真实审美评审闭环**：
+  - `liveBrowserInspector.ts` 升级 `audit` 模式：长页面自动在桌面端滚动采集 **首屏 + 中段（45%）+ 底部页脚（92%）** 三段截图并优先保留移动端视口，新增真实加载字体（`loadedFontFamilies`）、计算字体与反套娃 DOM 健康信号（`designHealthSignals`）。
+  - `renderCriticService.ts` 与 `liveBrowserInspector.ts` 统一升级为 5 维商业设计质感与反 AI 味视觉评审标准（`AESTHETIC_VISION_PASS_THRESHOLD = 4.1`）；`generationService.ts` 修复 `inspect_preview` 通过技术检查后绕过独立审美评审的问题，非局部微调构建在开启 Vision 评审时稳定触发 1 轮全页审美验收。
+- **生图自动压缩与 Agent 工具链路止损提速**：
+  - 新增 `imageOptimizer.ts`（基于 `sharp`）：AI 生图落盘前自动按长边 1600px 等比缩放并转码为高画质 WebP（实测 6.5MB 大 PNG 压至 ~92KB，缩减 95%+，小图直通与异常安全回退），大幅加速公网预览与公开分享加载。
+  - `generationService.ts` + `toolDefinitions.ts` 在未配置图库检索或 AI 生图时自动隐藏对应工具，彻底杜绝模型白耗轮次调用未配置工具；`run_command` 失败时自动附带 `install_packages` / `list_files` / `read_file` 纠偏提示。
+
 ## v0.28.2
 
 - **对齐前后端 Agent 轮次与耗时配置上限并升级默认值**：

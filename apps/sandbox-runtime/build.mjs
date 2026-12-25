@@ -22,41 +22,65 @@ fs.mkdirSync(cjkFontsOutDir, { recursive: true });
 fs.mkdirSync(extOutDir, { recursive: true });
 
 // 精选 5 组高质量离线拉丁字体（共 7 个 latin WOFF2，约 205 KB），覆盖几何无衬线、科技展示、编辑衬线与代码等宽
+const LATIN_UNICODE_RANGE =
+  'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD';
+
 const BUNDLED_FONTS = [
   {
     pkg: '@fontsource-variable/plus-jakarta-sans',
     srcFile: 'files/plus-jakarta-sans-latin-wght-normal.woff2',
     destFile: 'plus-jakarta-sans.woff2',
+    family: 'Plus Jakarta Sans',
+    weight: '200 800',
+    style: 'normal',
   },
   {
     pkg: '@fontsource-variable/space-grotesk',
     srcFile: 'files/space-grotesk-latin-wght-normal.woff2',
     destFile: 'space-grotesk.woff2',
+    family: 'Space Grotesk',
+    weight: '300 700',
+    style: 'normal',
   },
   {
     pkg: '@fontsource/instrument-serif',
     srcFile: 'files/instrument-serif-latin-400-normal.woff2',
     destFile: 'instrument-serif.woff2',
+    family: 'Instrument Serif',
+    weight: '400',
+    style: 'normal',
   },
   {
     pkg: '@fontsource/instrument-serif',
     srcFile: 'files/instrument-serif-latin-400-italic.woff2',
     destFile: 'instrument-serif-italic.woff2',
+    family: 'Instrument Serif',
+    weight: '400',
+    style: 'italic',
   },
   {
     pkg: '@fontsource-variable/playfair-display',
     srcFile: 'files/playfair-display-latin-wght-normal.woff2',
     destFile: 'playfair-display.woff2',
+    family: 'Playfair Display',
+    weight: '400 900',
+    style: 'normal',
   },
   {
     pkg: '@fontsource-variable/playfair-display',
     srcFile: 'files/playfair-display-latin-wght-italic.woff2',
     destFile: 'playfair-display-italic.woff2',
+    family: 'Playfair Display',
+    weight: '400 900',
+    style: 'italic',
   },
   {
     pkg: '@fontsource-variable/jetbrains-mono',
     srcFile: 'files/jetbrains-mono-latin-wght-normal.woff2',
     destFile: 'jetbrains-mono.woff2',
+    family: 'JetBrains Mono',
+    weight: '100 800',
+    style: 'normal',
   },
 ];
 
@@ -325,6 +349,21 @@ module.exports.default = fn;
     .join('\n');
   fs.writeFileSync(path.join(cjkFontsOutDir, 'faces.css'), cjkFacesTemplate, 'utf8');
 
+  // 生成统一相对路径样式表 fonts/fonts.css，供实时 Vite 沙箱、无头浏览器与公开分享页零外网延迟加载拉丁+CJK 字体
+  const latinFacesCss = BUNDLED_FONTS.map(
+    (font) =>
+      `@font-face{font-family:"${font.family}";font-style:${font.style};font-weight:${font.weight};font-display:swap;src:url("./${font.destFile}") format("woff2");unicode-range:${LATIN_UNICODE_RANGE};}`,
+  ).join('\n');
+  const cjkRelativeFacesCss = allCjkSlices
+    .map(
+      (s) =>
+        `@font-face{font-family:"${s.family}";font-style:normal;font-weight:${s.weight};font-display:swap;src:url("./cjk/${s.file}") format("woff2");unicode-range:${s.unicodeRange};}`,
+    )
+    .join('\n');
+  const unifiedFontsCss = `/* 自动生成自 apps/sandbox-runtime/build.mjs，请勿手动编辑 */\n${latinFacesCss}\n${cjkRelativeFacesCss}\n`;
+  const unifiedFontsCssPath = path.join(fontsOutDir, 'fonts.css');
+  fs.writeFileSync(unifiedFontsCssPath, unifiedFontsCss, 'utf8');
+
   // 7. 预打包按需懒加载二级扩展库（echarts / d3 / three / leaflet）到 apps/web/public/sandbox/ext/
   const SECONDARY_PACKAGES = ['echarts', 'd3', 'three', 'leaflet'];
   let totalExtBytes = 0;
@@ -367,6 +406,7 @@ window.__SNAP_EXT__[${JSON.stringify(pkgName)}] = resolved;`,
   });
   report.push(`fonts/${BUNDLED_FONTS.length} latin woff2 (${(totalFontBytes / 1024).toFixed(1)} KB)`);
   report.push(`fonts/cjk/${allCjkSlices.length} slices (${(totalCjkBytes / 1024 / 1024).toFixed(2)} MB)`);
+  report.push(`fonts/fonts.css (${(fs.statSync(unifiedFontsCssPath).size / 1024).toFixed(1)} KB)`);
   report.push(`ext/${SECONDARY_PACKAGES.length} lazy libs (${(totalExtBytes / 1024 / 1024).toFixed(2)} MB)`);
 
   console.log(`[sandbox-runtime] 离线底座构建完成 (${Date.now() - startTime}ms): ${report.join(', ')}`);

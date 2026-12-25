@@ -34,6 +34,7 @@ import {
   getSandboxCacheDir,
   getWorkspacesDir,
   isPathInsideDir,
+  resolveProjectRoot,
 } from '../../utils/paths.js';
 import {
   buildSafeSandboxEnv,
@@ -52,6 +53,7 @@ import {
   buildLivePreviewInspectBridgeScript,
   buildPreviewBasePathShimScript,
   DEFAULT_HTML_SCROLLBAR_STYLE_TAG,
+  DEFAULT_LOCAL_FONTS_LINK_TAG,
   ensureWorkspaceScaffold,
   getBaseTemplatePackageJson,
 } from './workspaceTemplates.js';
@@ -344,6 +346,33 @@ export function buildDockerUserAndEnvArgs(options?: {
     args.push('-e', `npm_config_registry=${registry}`);
   }
   return args;
+}
+
+/**
+ * 定位本地离线字体目录（优先命中含 fonts.css 的构建产物目录，兼顾生产 dist 与开发 public 目录），
+ * 供本地 Vite 中间件与 Docker 只读挂载零延迟服务 `/sandbox/fonts/*`。
+ */
+export function resolveLocalSandboxFontsDir(): string | null {
+  const root = resolveProjectRoot();
+  const candidates = [
+    path.join(root, 'apps', 'web', 'dist', 'sandbox', 'fonts'),
+    path.join(root, 'apps', 'web', 'public', 'sandbox', 'fonts'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'fonts.css'))) {
+      return dir;
+    }
+  }
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return dir;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
 }
 
 function escapeHtmlText(text: string): string {
@@ -930,8 +959,10 @@ class LocalProcessSandboxProvider implements SandboxProvider {
         ? params.basePath
         : `${params.basePath}/`
       : '/';
+    const fontsDir = resolveLocalSandboxFontsDir();
     const viteEnv = buildSafeSandboxEnv({
       SNAPBUILD_BASE_PATH: normalizedBase,
+      ...(fontsDir ? { SNAPBUILD_FONTS_DIR: fontsDir } : {}),
       ...(params.backendPort ? { SNAPBUILD_API_TARGET: `http://127.0.0.1:${params.backendPort}` } : {}),
     });
 
@@ -1167,6 +1198,15 @@ class DockerSandboxProvider implements SandboxProvider {
         ? params.basePath
         : `${params.basePath}/`
       : '/';
+    const fontsDir = resolveLocalSandboxFontsDir();
+    const fontsDockerArgs = fontsDir
+      ? [
+          '-v',
+          `${path.resolve(fontsDir)}:/snapbuild-fonts:ro`,
+          '-e',
+          'SNAPBUILD_FONTS_DIR=/snapbuild-fonts',
+        ]
+      : [];
     const userAndEnvArgs = buildDockerUserAndEnvArgs({
       npmRegistry: getConfiguredRegistries()[0],
     });
@@ -1206,6 +1246,7 @@ class DockerSandboxProvider implements SandboxProvider {
         `127.0.0.1:${params.vitePort}:${params.vitePort}`,
         '-e',
         `SNAPBUILD_BASE_PATH=${normalizedBase}`,
+        ...fontsDockerArgs,
         ...apiEnvArgs,
         ...workspaceUserEnvArgs,
         '-v',
@@ -1336,13 +1377,15 @@ export function formatRunCommandShellHint(
   providerKind: WorkspaceSandboxProviderKind,
   platform: NodeJS.Platform = process.platform,
 ): string {
+  const toolReminder =
+    '安装 npm 依赖优先调用 install_packages，查目录/读文件优先调用 list_files / read_file / search_files。';
   if (providerKind === 'docker') {
-    return '当前命令在 Linux Docker 容器（/bin/sh -c）中执行，请使用标准 POSIX Shell 语法（如 ls、mkdir -p、curl -sL）。';
+    return `当前命令在 Linux Docker 容器（/bin/sh -c）中执行，请使用标准 POSIX Shell 语法（如 ls、mkdir -p、curl -sL）。${toolReminder}`;
   }
   if (platform === 'win32') {
-    return '当前命令在 Windows cmd.exe（/d /s /c）中执行，请勿使用 ls、rm、mkdir -p、Get-ChildItem 等 Linux 或 PowerShell 语法；查文件/列目录请优先调用 list_files、read_file、search_files 或使用 cmd 的 dir 命令。';
+    return `当前命令在 Windows cmd.exe（/d /s /c）中执行，请勿使用 ls、rm、mkdir -p、Get-ChildItem 等 Linux 或 PowerShell 语法；${toolReminder}`;
   }
-  return '当前命令在 POSIX Shell（/bin/sh -c）中执行，可使用标准 Shell 语法。';
+  return `当前命令在 POSIX Shell（/bin/sh -c）中执行，可使用标准 Shell 语法。${toolReminder}`;
 }
 
 /**
@@ -2234,6 +2277,9 @@ export class WorkspaceSandboxManager {
           const shim = buildPreviewBasePathShimScript(normalizedBase);
           if (shim) tags.push(`<script data-snapbuild-base-shim="1">${shim}</script>`);
         }
+        if (!html.includes('data-snapbuild-fonts') && !html.includes('/sandbox/fonts/fonts.css')) {
+          tags.push(DEFAULT_LOCAL_FONTS_LINK_TAG.trim());
+        }
         if (!html.includes('data-snapbuild-scrollbar-base')) {
           tags.push(DEFAULT_HTML_SCROLLBAR_STYLE_TAG.trim());
         }
@@ -2868,6 +2914,9 @@ export class WorkspaceSandboxManager {
         if (inspectBridge) {
           injectTags.push(`<script data-snapbuild-inspect-bridge="1">${inspectBridge}</script>`);
         }
+      }
+      if (!html.includes('data-snapbuild-fonts') && !html.includes('/sandbox/fonts/fonts.css')) {
+        injectTags.push(DEFAULT_LOCAL_FONTS_LINK_TAG.trim());
       }
       if (!html.includes('data-snapbuild-scrollbar-base')) {
         injectTags.push(DEFAULT_HTML_SCROLLBAR_STYLE_TAG.trim());

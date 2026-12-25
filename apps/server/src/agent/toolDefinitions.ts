@@ -390,6 +390,107 @@ export const AGENT_TOOLS: LLMToolDefinition[] = [
     },
   },
   {
+    name: 'plan_design_system',
+    description:
+      '新建项目或重大改版写 UI 代码前调用，确立项目视觉设计宪法（色板令牌、字体搭配、表面层级、区块节奏、预选组件与反 AI 味约束）并写入工作区 DESIGN.md，确保首版与多轮迭代审美统一。',
+    parameters: {
+      type: 'object',
+      properties: {
+        aesthetic_direction: {
+          type: 'string',
+          description:
+            '简明美学定位（如“温润杂志社论风”、“克制深空仪器盘”、“京都纸墨建筑档案”）',
+        },
+        theme_mode: {
+          type: 'string',
+          enum: ['light', 'dark'],
+          description: '页面明暗主题基调：light 或 dark',
+        },
+        palette: {
+          type: 'object',
+          description: '7 个核心语义色值（Hex 字符串，严格满足 60-30-10 与 WCAG AA 对比度）',
+          properties: {
+            background: { type: 'string', description: '主页面底色（Hex），如 #FAF9F6' },
+            surface: { type: 'string', description: '次级表面/容器底色（Hex），如 #F2F0EB' },
+            foreground: { type: 'string', description: '主正文与标题文字色（Hex），如 #18181B' },
+            muted_foreground: {
+              type: 'string',
+              description: '辅助说明与元信息文字色（Hex），如 #52525B',
+            },
+            primary: { type: 'string', description: '主强调与核心行动色（Hex），如 #1C1917' },
+            accent: { type: 'string', description: '次级高亮与焦点强调色（Hex），如 #B45309' },
+            border: { type: 'string', description: '克制分割线与结构边界色（Hex），如 #E4E2DC' },
+          },
+          required: [
+            'background',
+            'surface',
+            'foreground',
+            'muted_foreground',
+            'primary',
+            'accent',
+            'border',
+          ],
+          additionalProperties: false,
+        },
+        typography: {
+          type: 'object',
+          description:
+            '优先选用工作区预挂载的本地离线字体（Plus Jakarta Sans / Space Grotesk / Instrument Serif / Playfair Display / JetBrains Mono / Noto Sans SC / Noto Serif SC）',
+          properties: {
+            display: {
+              type: 'string',
+              description: '标题与展示字体栈，如 "Instrument Serif", "Noto Serif SC", serif',
+            },
+            body: {
+              type: 'string',
+              description: '正文字体栈，如 "Plus Jakarta Sans", "Noto Sans SC", sans-serif',
+            },
+            mono: {
+              type: 'string',
+              description: '可选等宽数字/代码字体栈，默认 "JetBrains Mono", monospace',
+            },
+          },
+          required: ['display', 'body'],
+          additionalProperties: false,
+        },
+        surface_strategy: {
+          type: 'string',
+          description: '表面区分、海拔阶梯与圆角策略（明确避免全页统一 1px 描边套娃）',
+        },
+        section_rhythm: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '3~7 个交替节奏的页面区块规划（含构图形式与表面切换）',
+        },
+        ui_components: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '可选：拟组合复用的 @/components/ui/* 与 @/components/motion/* 组件名（如 button、tabs、sheet、blur-fade）',
+        },
+        signature_detail: {
+          type: 'string',
+          description: '1~2 处让页面令人记住的标志性视觉或交互细节',
+        },
+        anti_slop_rules: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：针对本品类的额外反 AI 味避坑禁令',
+        },
+      },
+      required: [
+        'aesthetic_direction',
+        'theme_mode',
+        'palette',
+        'typography',
+        'surface_strategy',
+        'section_rhythm',
+        'signature_detail',
+      ],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'ask_user_question',
     description:
       '当需求存在会导致高返工成本的关键歧义（如产品形态、核心工作流、风格定位或数据范围不明）时，向用户发起 1~3 个结构化选择题以澄清细节；常规微调、明确需求、点选元素、按计划构建或续跑时禁止调用',
@@ -790,10 +891,19 @@ export const PLAN_MODE_READONLY_TOOLS = new Set<string>([
 export function getBuiltinAgentTools(options?: {
   allowAskUserQuestion?: boolean;
   runCommandShellHint?: string;
+  stockSearchEnabled?: boolean;
+  imageGenerationEnabled?: boolean;
 }): LLMToolDefinition[] {
   const allowAsk = options?.allowAskUserQuestion !== false;
+  const stockSearchEnabled = options?.stockSearchEnabled !== false;
+  const imageGenerationEnabled = options?.imageGenerationEnabled !== false;
   const shellHint = options?.runCommandShellHint?.trim();
-  return AGENT_TOOLS.filter((t) => allowAsk || t.name !== 'ask_user_question').map((t) => {
+  return AGENT_TOOLS.filter((t) => {
+    if (!allowAsk && t.name === 'ask_user_question') return false;
+    if (!stockSearchEnabled && t.name === 'search_stock_image') return false;
+    if (!imageGenerationEnabled && t.name === 'generate_image') return false;
+    return true;
+  }).map((t) => {
     if (t.name === 'run_command' && shellHint) {
       return {
         ...t,
@@ -1017,6 +1127,43 @@ export function sanitizeArgsPreview(
   toolName: string,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
+  if (toolName === 'plan_design_system') {
+    const direction =
+      typeof args?.aesthetic_direction === 'string'
+        ? args.aesthetic_direction
+        : typeof args?.aestheticDirection === 'string'
+          ? args.aestheticDirection
+          : '';
+    const themeMode =
+      typeof args?.theme_mode === 'string'
+        ? args.theme_mode
+        : typeof args?.themeMode === 'string'
+          ? args.themeMode
+          : '';
+    const sections = Array.isArray(args?.section_rhythm)
+      ? args.section_rhythm
+      : Array.isArray(args?.sectionRhythm)
+        ? args.sectionRhythm
+        : [];
+    const components = Array.isArray(args?.ui_components)
+      ? args.ui_components
+      : Array.isArray(args?.uiComponents)
+        ? args.uiComponents
+        : [];
+    const signature =
+      typeof args?.signature_detail === 'string'
+        ? args.signature_detail
+        : typeof args?.signatureDetail === 'string'
+          ? args.signatureDetail
+          : '';
+    return {
+      aesthetic_direction: truncatePreview(direction, 120),
+      theme_mode: themeMode,
+      sectionCount: sections.length,
+      ...(components.length > 0 ? { ui_components: components.slice(0, 12) } : {}),
+      ...(signature ? { signature_detail: truncatePreview(signature, 140) } : {}),
+    };
+  }
   if (toolName === 'ask_user_question') {
     const normalized = normalizeAskUserQuestions(args);
     if (normalized.ok) {

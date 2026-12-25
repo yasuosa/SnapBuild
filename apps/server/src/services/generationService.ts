@@ -1610,6 +1610,8 @@ export async function executeGenerationStream(
     const builtinAgentTools = getBuiltinAgentTools({
       allowAskUserQuestion,
       runCommandShellHint,
+      stockSearchEnabled: mediaCapabilities.stockSearchEnabled,
+      imageGenerationEnabled: mediaCapabilities.imageGenerationEnabled,
     });
 
     const {
@@ -2104,7 +2106,11 @@ export async function executeGenerationStream(
     const MAX_RENDER_CRITIC_AUTOFIX_ROUNDS = 2;
     const mediaMissingGateState = { blockedOnce: false };
     const techAuthenticityGateState = { blockedOnce: false };
-    const inspectPreviewState = { calls: 0, passedSinceLastEdit: false };
+    const inspectPreviewState = {
+      calls: 0,
+      passedSinceLastEdit: false,
+      visionScoredSinceLastEdit: false,
+    };
     const activeVisionTargetForTools: RenderCriticVisionTarget | null =
       siteConfig.enableRenderCriticVision
         ? visionTarget &&
@@ -3178,35 +3184,44 @@ export async function executeGenerationStream(
           } else if (
             workspace.hasChanges() &&
             progress.lastVerifyOk === true &&
-            !inspectPreviewState.passedSinceLastEdit &&
             renderCriticRounds <= MAX_RENDER_CRITIC_AUTOFIX_ROUNDS &&
             !abortController.signal.aborted &&
             (!isFastLocalEditTurn || renderCriticRounds > 0)
           ) {
-            // 服务端无头双视口视觉自审（Render Critic + axe-core + 可选 Vision MLLM），最多静默自修 1 轮
+            // 服务端无头全页面视觉自审（Render Critic + axe-core + 独立 Vision MLLM 审美复核）：
+            // 即使 inspect_preview 已通过技术 P0，非局部微调构建在开启 Vision 时仍触发 1 次独立全页面审美验收
             const latestSiteOps = siteConfigService.getConfig(db);
-            if (latestSiteOps.enableRenderCritic) {
-              const criticVisionTarget: RenderCriticVisionTarget | null =
-                latestSiteOps.enableRenderCriticVision
-                  ? visionTarget &&
-                    visionTarget.runtime.isConfigured &&
-                    visionTarget.summary.supportsVision !== false
+            const criticVisionTarget: RenderCriticVisionTarget | null =
+              latestSiteOps.enableRenderCritic && latestSiteOps.enableRenderCriticVision
+                ? visionTarget &&
+                  visionTarget.runtime.isConfigured &&
+                  visionTarget.summary.supportsVision !== false
+                  ? {
+                      providerId: visionTarget.providerId,
+                      providerName: visionTarget.summary.providerName,
+                      model: visionTarget.model,
+                      runtime: visionTarget.runtime,
+                    }
+                  : executionTarget.summary.supportsVision !== false
                     ? {
-                        providerId: visionTarget.providerId,
-                        providerName: visionTarget.summary.providerName,
-                        model: visionTarget.model,
-                        runtime: visionTarget.runtime,
+                        providerId: executionTarget.providerId,
+                        providerName: executionTarget.summary.providerName,
+                        model: executionTarget.model,
+                        runtime: executionTarget.runtime,
                       }
-                    : executionTarget.summary.supportsVision !== false
-                      ? {
-                          providerId: executionTarget.providerId,
-                          providerName: executionTarget.summary.providerName,
-                          model: executionTarget.model,
-                          runtime: executionTarget.runtime,
-                        }
-                      : null
-                  : null;
+                    : null
+                : null;
+            const needsTechnicalCritic = !inspectPreviewState.passedSinceLastEdit;
+            const needsVisionAestheticCritic =
+              !isFastLocalEditTurn &&
+              latestSiteOps.enableRenderCriticVision &&
+              !inspectPreviewState.visionScoredSinceLastEdit &&
+              criticVisionTarget !== null;
+            const needsPostBuildCritic =
+              latestSiteOps.enableRenderCritic &&
+              (needsTechnicalCritic || needsVisionAestheticCritic);
 
+            if (needsPostBuildCritic) {
               const criticRoundIndex = renderCriticRounds + 1;
               renderCriticRounds = criticRoundIndex;
 
@@ -3220,7 +3235,7 @@ export async function executeGenerationStream(
                     providerId: criticVisionTarget.providerId,
                     providerName: criticVisionTarget.providerName,
                     model: criticVisionTarget.model,
-                    reason: `正在执行双视口真机渲染与视觉验收（第 ${criticRoundIndex} 轮）`,
+                    reason: `正在执行全页面真机渲染与视觉审美验收（第 ${criticRoundIndex} 轮）`,
                   },
                 });
               }
@@ -3247,13 +3262,14 @@ export async function executeGenerationStream(
                     includeTablet: true,
                     includeMobile: true,
                     visionTarget: latestSiteOps.enableRenderCriticVision ? criticVisionTarget : null,
+                    skipExternalVisionWhenDirect: false,
                     userPrompt: request.prompt,
                     signal: abortController.signal,
                   });
                   if (mainLoopSupportsVision && live.screenshots.length > 0) {
                     liveCriticImages = live.screenshots
                       .filter((s) => Boolean(s.base64))
-                      .slice(0, 3)
+                      .slice(0, 4)
                       .map((s, idx) => ({
                         id: `critic-r${criticRoundIndex}-${idx}`,
                         name: `${s.label}.jpg`,
@@ -3275,16 +3291,19 @@ export async function executeGenerationStream(
                           textLength: vp.textLength,
                           horizontalOverflowPx: vp.horizontalOverflowPx,
                           brokenImages: vp.brokenImages,
-                          loadedFontsCount: 0,
-                          loadedFontFamilies: [],
+                          loadedFontsCount: vp.loadedFontFamilies?.length ?? 0,
+                          loadedFontFamilies: vp.loadedFontFamilies ?? [],
                           canvasCount: vp.canvasCount,
-                          largeEmojiNodesCount: 0,
+                          largeEmojiNodesCount: vp.designHealthSignals?.largeEmojiCount ?? 0,
                           nestedBorderDepth3PlusCount: 0,
                           runtimeErrors: vp.consoleErrors,
                           consoleWarnings: vp.consoleWarnings,
                           cspViolations: [],
                           axeViolations: vp.axeViolations,
                           screenshotBase64: vp.screenshotBase64,
+                          ...(vp.midPageScreenshotBase64
+                            ? { midPageScreenshotBase64: vp.midPageScreenshotBase64 }
+                            : {}),
                         }
                       : null;
                   const axeCount =
@@ -3336,6 +3355,9 @@ export async function executeGenerationStream(
                   signal: abortController.signal,
                 });
               }
+
+              inspectPreviewState.passedSinceLastEdit = criticRes.passed || criticRes.skipped;
+              inspectPreviewState.visionScoredSinceLastEdit = true;
 
               if (criticRes.vision?.usage && addTokenUsage(mergedUsage, criticRes.vision.usage)) {
                 hasUsage = true;
@@ -4278,6 +4300,7 @@ export async function executeGenerationStream(
             if (toolRes.fileEvent) {
               hasRunVerifySinceLastEdit = false;
               inspectPreviewState.passedSinceLastEdit = false;
+              inspectPreviewState.visionScoredSinceLastEdit = false;
               stepRanVerifyOk = false;
               // 新建项目首次写出可执行前端入口文件时后台预热 Vite Dev Server，后续自检与 curl 免等待冷启
               if (
@@ -4777,7 +4800,8 @@ export async function executeGenerationStream(
             call.name === 'multi_patch_file' ||
             call.name === 'replace_lines' ||
             call.name === 'delete_file' ||
-            call.name === 'install_packages',
+            call.name === 'install_packages' ||
+            call.name === 'plan_design_system',
         );
         if (stepMutatedWorkspace) {
           writeStepsSinceLastCheckpoint += 1;
