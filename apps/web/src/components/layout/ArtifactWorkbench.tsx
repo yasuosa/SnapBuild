@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Code2,
   Crosshair,
@@ -23,11 +23,20 @@ import { cn } from '../../lib/cn';
 import { toast } from '../../stores/useToastStore';
 import { useStreamStore } from '../../stores/useStreamStore';
 import { useWorkspaceStore, type PreviewViewport } from '../../stores/useWorkspaceStore';
-import { CodeViewer } from '../code/CodeViewer';
-import { DiffViewer } from '../code/DiffViewer';
-import { DeployExportModal } from '../preview/DeployExportModal';
 import { SandboxPreviewStage } from '../preview/SandboxPreviewStage';
 import { HistoryReadonlyBanner } from '../version/HistoryReadonlyBanner';
+
+const CodeViewer = lazy(() =>
+  import('../code/CodeViewer').then((m) => ({ default: m.CodeViewer })),
+);
+const DiffViewer = lazy(() =>
+  import('../code/DiffViewer').then((m) => ({ default: m.DiffViewer })),
+);
+const DeployExportModal = lazy(() =>
+  import('../preview/DeployExportModal').then((m) => ({
+    default: m.DeployExportModal,
+  })),
+);
 
 const POLISH_TO_V0_PROMPT = [
   '请对当前版本执行一次【商用成品级视觉与交互精修】，在不推翻现有业务主题的前提下全面升级到旗舰质感：',
@@ -136,16 +145,7 @@ export function ArtifactWorkbench() {
         fetchingParentIdsRef.current.delete(parentId);
       });
 
-    const handlePolishVersion = () => {
-    if (!currentSession || !viewingVersionId || isGenerating) return;
-    void sendPrompt(POLISH_TO_V0_PROMPT, {
-      baseVersionId: viewingVersionId,
-      ignoreDraftAttachments: true,
-      modeOverride: 'agent',
-    });
-  };
-
-  return () => {
+    return () => {
       cancelled = true;
     };
   }, [
@@ -282,16 +282,7 @@ export function ArtifactWorkbench() {
             {VIEWPORT_OPTIONS.map((opt) => {
               const Icon = opt.icon;
               const active = viewport === opt.id;
-              const handlePolishVersion = () => {
-    if (!currentSession || !viewingVersionId || isGenerating) return;
-    void sendPrompt(POLISH_TO_V0_PROMPT, {
-      baseVersionId: viewingVersionId,
-      ignoreDraftAttachments: true,
-      modeOverride: 'agent',
-    });
-  };
-
-  return (
+              return (
                 <button
                   key={opt.id}
                   type="button"
@@ -476,28 +467,48 @@ export function ArtifactWorkbench() {
         </div>
         {rightTab === 'code' && (
           <div className="flex h-full w-full">
-            <CodeViewer />
+            <Suspense
+              fallback={
+                <div className="flex h-full w-full items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
+                  <span>正在载入代码视图…</span>
+                </div>
+              }
+            >
+              <CodeViewer />
+            </Suspense>
           </div>
         )}
         {rightTab === 'diff' && (
           <div className="flex h-full w-full">
-            <DiffViewer />
+            <Suspense
+              fallback={
+                <div className="flex h-full w-full items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
+                  <span>正在载入变更对比…</span>
+                </div>
+              }
+            >
+              <DiffViewer />
+            </Suspense>
           </div>
         )}
       </div>
 
-      {currentSession && viewingVersion && (
-        <DeployExportModal
-          open={deployModalOpen}
-          onClose={() => setDeployModalOpen(false)}
-          sessionId={currentSession.id}
-          sessionTitle={currentSession.title}
-          versionId={viewingVersion.id}
-          versionNumber={viewingVersion.versionNumber}
-          frontendStack={viewingVersion.frontendStack}
-          backendStack={viewingVersion.backendStack}
-          allowPublicShares={allowPublicShares}
-        />
+      {deployModalOpen && currentSession && viewingVersion && (
+        <Suspense fallback={null}>
+          <DeployExportModal
+            open={deployModalOpen}
+            onClose={() => setDeployModalOpen(false)}
+            sessionId={currentSession.id}
+            sessionTitle={currentSession.title}
+            versionId={viewingVersion.id}
+            versionNumber={viewingVersion.versionNumber}
+            frontendStack={viewingVersion.frontendStack}
+            backendStack={viewingVersion.backendStack}
+            allowPublicShares={allowPublicShares}
+          />
+        </Suspense>
       )}
     </section>
   );
