@@ -52,6 +52,7 @@ import {
 } from '../lib/attachmentFiles';
 import type { FileDiffSummary } from '../lib/fileDiff';
 import { isStyleSkillSlug } from '../lib/styleSkills';
+import { getPreloadedSiteConfig } from '../lib/preloadedSiteConfig';
 import type { SandboxVisualHealthReport } from '../components/preview/sandboxCompiler';
 import { createRunStreamProcessor, type RunStreamMeta } from './runStreamProcessor';
 import { isAuthBlockingError, savePendingAction, useAuthStore } from './useAuthStore';
@@ -960,7 +961,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   draftAttachments: [],
   uploadingAttachments: false,
   attachmentNotice: null,
-  siteConfig: null,
+  siteConfig: getPreloadedSiteConfig(),
   dismissedAnnouncementText: readDismissedAnnouncement(),
 
   sidebarOpen: getDefaultSidebarOpen(),

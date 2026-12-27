@@ -4,14 +4,30 @@ import { cn } from '../../lib/cn';
 export type NocturneSceneVariant = 'tree' | 'cliff' | 'horizon';
 
 export interface NocturneLivingSceneProps {
-  /** 1080p 电影实景视频路径；留空时自动切换为零抖动高清微动模式（静态锁帧高清底图 + 清晰流光星尘） */
+  /** 1080p 电影实景视频路径；留空或处于弱网省流模式时自动切换为零抖动高清微动模式 */
   videoSrc?: string;
-  /** 与视频首帧 1:1 像素对齐的 16:9 静态封面（首帧瞬开零黑屏、减少动态偏好兜底） */
+  /** 与视频首帧 1:1 像素对齐的 16:9 静态封面（首帧瞬开零黑屏、弱网与减少动态偏好兜底） */
   posterSrc: string;
   variant: NocturneSceneVariant;
   /** 首屏高优预加载，非首屏按需加载并在进入视口时自动播放、离开视口自动暂停 */
   priority?: boolean;
   className?: string;
+}
+
+interface NetworkInformationLike {
+  saveData?: boolean;
+  effectiveType?: string;
+  addEventListener?: (type: 'change', listener: () => void) => void;
+  removeEventListener?: (type: 'change', listener: () => void) => void;
+}
+
+function isConstrainedNetwork(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (navigator as Navigator & { connection?: NetworkInformationLike }).connection;
+  if (!conn) return false;
+  if (conn.saveData) return true;
+  // 仅在真正极慢网络（2g / slow-2g）或省流模式下停用首屏视频，避免 Chrome 冷启动把本地或常规网络误判为 3g
+  return conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g';
 }
 
 interface AmbientSpore {
@@ -64,6 +80,31 @@ function createSpore(
     };
   }
 
+  if (variant === 'tree') {
+    // 弱网降级时的首屏玉兰花树：轻柔樱粉与暖白微光花尘自右侧花冠向左下方夜空漂移
+    const x = scatter
+      ? width * (0.22 + Math.random() * 0.74)
+      : width * (0.52 + Math.random() * 0.44);
+    const y = scatter
+      ? height * (0.14 + Math.random() * 0.78)
+      : height * (0.14 + Math.random() * 0.42);
+    return {
+      x,
+      y,
+      r: star ? 2.1 + Math.random() * 1.6 : 1.3 + Math.random() * 1.8,
+      vx: -(12 + Math.random() * 14),
+      vy: 6 + Math.random() * 9,
+      swayAmp: 8 + Math.random() * 14,
+      swayFreq: 0.48 + Math.random() * 0.6,
+      phase: Math.random() * Math.PI * 2,
+      life: scatter ? Math.random() * maxLife : 0,
+      maxLife,
+      alpha: 0.58 + Math.random() * 0.34,
+      warmth: Math.random(),
+      star,
+    };
+  }
+
   // 终章石阶地平线：清晰暖香槟金流光孢子与星点从受光苔藓石阶清晰升腾入夜空
   const x = width * (0.2 + Math.random() * 0.78);
   const y = scatter
@@ -88,10 +129,10 @@ function createSpore(
 
 /**
  * 1080p 电影实景背景组件：
- * - 视频模式：双缓冲交替淡入淡出（Dual-Buffer Crossfade），消除循环尾帧接缝与浏览器回绕跳帧；
- *   根容器启用 isolate 独立层叠上下文，避免内部 z-index 越界遮挡前景内容。
- * - 高清零抖动微动模式（无 videoSrc）：底图 0px 像素锁死、去掉浑浊大雾斑并提升微反差清晰度，
- *   叠加清晰可辨的暖香槟金流光星点与四角星芒漂移。
+ * - 视频模式：双缓冲交替淡入淡出（Dual-Buffer Crossfade），主轨首播就绪后再挂载备用轨 src，
+ *   避免首屏并发抢占带宽，同时消除循环尾帧接缝与浏览器回绕跳帧。
+ * - 高清零抖动微动模式（无 videoSrc 或命中弱网/省流模式）：底图 0px 像素锁死，
+ *   仅叠加清晰可辨的流光星点与四角星芒漂移。
  */
 export function NocturneLivingScene({
   videoSrc,
@@ -105,6 +146,12 @@ export function NocturneLivingScene({
   const videoBRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [constrainedNet, setConstrainedNet] = useState<boolean>(() => isConstrainedNetwork());
+  const [videoFailed, setVideoFailed] = useState(false);
+  // 延迟挂载备用轨 B 的视频源，避免首屏加载时与主轨 A 同时拉取两份视频流
+  const [standbyArmed, setStandbyArmed] = useState(false);
+
+  const effectiveVideoSrc = videoSrc && !constrainedNet && !videoFailed ? videoSrc : undefined;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -115,12 +162,30 @@ export function NocturneLivingScene({
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return;
+    const conn = (navigator as Navigator & { connection?: NetworkInformationLike }).connection;
+    if (!conn?.addEventListener) return;
+    const onNetChange = () => setConstrainedNet(isConstrainedNetwork());
+    conn.addEventListener('change', onNetChange);
+    return () => conn.removeEventListener?.('change', onNetChange);
+  }, []);
+
+  useEffect(() => {
+    setVideoFailed(false);
+    setStandbyArmed(false);
+  }, [videoSrc]);
+
+  useEffect(() => {
+    setStandbyArmed(false);
+  }, [effectiveVideoSrc]);
+
   // 双缓冲视频无缝交叉淡入循环：彻底消除 8s 循环边界的硬切与解码回绕抖动
   useEffect(() => {
     const videoA = videoARef.current;
     const videoB = videoBRef.current;
     const container = containerRef.current;
-    if (!videoSrc || !videoA || !videoB || !container || reduceMotion) return;
+    if (!effectiveVideoSrc || !videoA || !videoB || !container || reduceMotion) return;
 
     const FADE_MS = 1100;
     const FADE_LEAD_SEC = 1.35;
@@ -185,6 +250,8 @@ export function NocturneLivingScene({
       firstFrameShown = true;
       videoA.style.transition = 'opacity 500ms ease';
       videoA.style.opacity = '1';
+      // 主轨首帧开始播放后再从本地 HTTP 强缓存武装备用轨
+      setStandbyArmed(true);
     };
 
     const triggerCrossfade = () => {
@@ -199,6 +266,10 @@ export function NocturneLivingScene({
       standby.style.zIndex = '2';
       standby.style.transition = 'none';
       standby.style.opacity = '0';
+
+      if (!standby.getAttribute('src')) {
+        standby.src = effectiveVideoSrc;
+      }
 
       try {
         standby.currentTime = 0;
@@ -327,13 +398,13 @@ export function NocturneLivingScene({
       videoA.pause();
       videoB.pause();
     };
-  }, [priority, reduceMotion, videoSrc]);
+  }, [priority, reduceMotion, effectiveVideoSrc]);
 
-  // 高清零抖动光学微动模式（悬崖垂蔓与终章石阶）：底图零像素位移，渲染清晰锐利的暖金流光星尘
+  // 高清零抖动光学微动模式（悬崖垂蔓、终章石阶以及弱网降级首屏）：底图零像素位移，渲染清晰锐利的流光星尘
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
-    if (videoSrc || !canvas || !container || reduceMotion) return;
+    if (effectiveVideoSrc || !canvas || !container || reduceMotion) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -389,8 +460,8 @@ export function NocturneLivingScene({
         const drawX = s.x + Math.sin(s.life * s.swayFreq + s.phase) * s.swayAmp;
 
         const rColor = 255;
-        const gColor = Math.round(236 + s.warmth * 14);
-        const bColor = Math.round(190 + s.warmth * 50);
+        const gColor = variant === 'tree' ? Math.round(218 + s.warmth * 22) : Math.round(236 + s.warmth * 14);
+        const bColor = variant === 'tree' ? Math.round(226 + s.warmth * 24) : Math.round(190 + s.warmth * 50);
 
         const glowRadius = s.r * 3.4;
         const grad = ctx.createRadialGradient(drawX, s.y, 0, drawX, s.y, glowRadius);
@@ -403,7 +474,6 @@ export function NocturneLivingScene({
         ctx.arc(drawX, s.y, glowRadius, 0, Math.PI * 2);
         ctx.fill();
 
-        // 亮点级微尘补加锐利四角星芒十字，提升清晰度与节日层次感
         if (s.star && alpha > 0.35) {
           const arm = s.r * 2.5;
           ctx.strokeStyle = `rgba(255, 250, 232, ${(alpha * 0.82).toFixed(3)})`;
@@ -452,7 +522,7 @@ export function NocturneLivingScene({
       io.disconnect();
       ro.disconnect();
     };
-  }, [reduceMotion, variant, videoSrc]);
+  }, [reduceMotion, variant, effectiveVideoSrc]);
 
   const objectPositionClass =
     variant === 'tree'
@@ -461,7 +531,6 @@ export function NocturneLivingScene({
         ? 'object-right'
         : 'object-bottom';
 
-  // 轻度提升暗夜微反差，避免高分辨率屏幕上看暗景显得发灰发闷
   const clarityClass =
     variant === 'tree'
       ? 'brightness-[1.04] contrast-[1.05]'
@@ -476,20 +545,22 @@ export function NocturneLivingScene({
       <img
         src={posterSrc}
         alt=""
+        fetchPriority={priority ? 'high' : undefined}
         className={cn('h-full w-full object-cover select-none', objectPositionClass, clarityClass)}
       />
 
-      {/* 视频模式：双缓冲 1080p 无缝交叉淡入循环 */}
-      {videoSrc && !reduceMotion && (
+      {/* 视频模式：双缓冲 1080p 无缝交叉淡入循环（备用轨 B 延后挂载，杜绝首屏重复拉流） */}
+      {effectiveVideoSrc && !reduceMotion && (
         <>
           <video
             ref={videoARef}
-            src={videoSrc}
+            src={effectiveVideoSrc}
             muted
             playsInline
             preload={priority ? 'auto' : 'metadata'}
             disablePictureInPicture
             aria-hidden="true"
+            onError={() => setVideoFailed(true)}
             className={cn(
               'pointer-events-none absolute inset-0 h-full w-full object-cover select-none',
               objectPositionClass,
@@ -498,12 +569,13 @@ export function NocturneLivingScene({
           />
           <video
             ref={videoBRef}
-            src={videoSrc}
+            src={standbyArmed ? effectiveVideoSrc : undefined}
             muted
             playsInline
-            preload={priority ? 'auto' : 'metadata'}
+            preload={standbyArmed ? 'metadata' : 'none'}
             disablePictureInPicture
             aria-hidden="true"
+            onError={() => setVideoFailed(true)}
             className={cn(
               'pointer-events-none absolute inset-0 h-full w-full object-cover select-none',
               objectPositionClass,
@@ -513,8 +585,8 @@ export function NocturneLivingScene({
         </>
       )}
 
-      {/* 高清光学微动模式（悬崖垂蔓与终章石阶）：移除大雾斑保持景物锐利，仅保留清晰暖金流光星尘 */}
-      {!videoSrc && !reduceMotion && (
+      {/* 高清光学微动模式：移除大雾斑保持景物锐利，仅保留清晰流光星尘 */}
+      {!effectiveVideoSrc && !reduceMotion && (
         <canvas
           ref={canvasRef}
           aria-hidden="true"

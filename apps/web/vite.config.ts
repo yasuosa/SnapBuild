@@ -36,6 +36,41 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (normalized.includes('/node_modules/')) {
+            if (
+              normalized.includes('/node_modules/react/') ||
+              normalized.includes('/node_modules/react-dom/') ||
+              normalized.includes('/node_modules/scheduler/') ||
+              normalized.includes('/node_modules/zustand/')
+            ) {
+              return 'vendor-react';
+            }
+            if (normalized.includes('/node_modules/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (normalized.includes('/node_modules/highlight.js/')) {
+              return 'vendor-highlight';
+            }
+            if (
+              normalized.includes('/node_modules/acorn/') ||
+              normalized.includes('/node_modules/esbuild-wasm/')
+            ) {
+              return 'vendor-sandbox-compiler';
+            }
+          }
+          if (normalized.endsWith('/components/preview/cjkFontManifest.ts')) {
+            return 'sandbox-cjk-manifest';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   optimizeDeps: {
     // esbuild-wasm 通过独立 worker + wasmURL 加载，避免 Vite 预构建破坏路径
     exclude: ['esbuild-wasm'],

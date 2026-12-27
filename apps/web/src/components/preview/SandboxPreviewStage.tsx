@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -37,15 +37,22 @@ import {
   updateElementClassNameInSource,
   updateElementDirectTextInSource,
 } from './designAstWriter';
-import {
-  DesignInspectorPanel,
-  type SelectedDesignElement,
-} from './DesignInspectorPanel';
-import { ThemeStudioPanel } from './ThemeStudioPanel';
-import { FullstackRuntimeDrawer } from './FullstackRuntimeDrawer';
-import { LiveGenerationStage } from './LiveGenerationStage';
+import type { SelectedDesignElement } from './DesignInspectorPanel';
 import { PreviewErrorOverlay } from './PreviewErrorOverlay';
 import { SandboxConsoleDrawer } from './SandboxConsoleDrawer';
+
+const DesignInspectorPanel = lazy(() =>
+  import('./DesignInspectorPanel').then((m) => ({ default: m.DesignInspectorPanel })),
+);
+const ThemeStudioPanel = lazy(() =>
+  import('./ThemeStudioPanel').then((m) => ({ default: m.ThemeStudioPanel })),
+);
+const FullstackRuntimeDrawer = lazy(() =>
+  import('./FullstackRuntimeDrawer').then((m) => ({ default: m.FullstackRuntimeDrawer })),
+);
+const LiveGenerationStage = lazy(() =>
+  import('./LiveGenerationStage').then((m) => ({ default: m.LiveGenerationStage })),
+);
 
 const DRAFT_DEBOUNCE_MS = 400;
 const AUTO_HEAL_RENDER_WINDOW_MS = 3_000;
@@ -1278,11 +1285,20 @@ export function SandboxPreviewStage({
     >
       {showLiveStage ? (
         <div className="relative z-20 flex h-full w-full">
-          <LiveGenerationStage
-            hasPreviousPreview={Boolean(srcdoc || activeLivePreviewUrl)}
-            previewToggleLabel={activeLivePreviewUrl ? '看实时预览' : '看上一版预览'}
-            onShowPreviousPreview={() => setLiveBuildOverlayMode('preview')}
-          />
+          <Suspense
+            fallback={
+              <div className="flex h-full w-full items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-focus)]" />
+                <span>正在载入实时写码视图…</span>
+              </div>
+            }
+          >
+            <LiveGenerationStage
+              hasPreviousPreview={Boolean(srcdoc || activeLivePreviewUrl)}
+              previewToggleLabel={activeLivePreviewUrl ? '看实时预览' : '看上一版预览'}
+              onShowPreviousPreview={() => setLiveBuildOverlayMode('preview')}
+            />
+          </Suspense>
           {isResizingPane && (
             <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" />
           )}
@@ -1630,28 +1646,32 @@ export function SandboxPreviewStage({
           </div>
 
           {!isFullscreenPreview && designMode && previewStatus === 'ready' && !isGenerating && (
-            <DesignInspectorPanel
-              selected={selectedDesignEl}
-              onClose={() => setDesignMode(false)}
-              onOpenThemeStudio={() => setThemeStudioOpen(true)}
-              onJumpToCode={handleJumpToCode}
-              onConvertToAiAnchor={handleConvertDesignToAiAnchor}
-              onPreviewLiveStyle={handlePreviewLiveStyle}
-              onApplyTailwindClasses={handleApplyDesignClasses}
-              onCommitDirectText={handleCommitDesignText}
-            />
+            <Suspense fallback={null}>
+              <DesignInspectorPanel
+                selected={selectedDesignEl}
+                onClose={() => setDesignMode(false)}
+                onOpenThemeStudio={() => setThemeStudioOpen(true)}
+                onJumpToCode={handleJumpToCode}
+                onConvertToAiAnchor={handleConvertDesignToAiAnchor}
+                onPreviewLiveStyle={handlePreviewLiveStyle}
+                onApplyTailwindClasses={handleApplyDesignClasses}
+                onCommitDirectText={handleCommitDesignText}
+              />
+            </Suspense>
           )}
 
           {!isFullscreenPreview &&
             themeStudioOpen &&
             previewStatus === 'ready' &&
             !isGenerating && (
-              <ThemeStudioPanel
-                currentTheme={theme}
-                onClose={() => setThemeStudioOpen(false)}
-                onPreviewThemeTokens={handlePreviewThemeTokens}
-                onCommitThemeTokens={handleCommitThemeTokens}
-              />
+              <Suspense fallback={null}>
+                <ThemeStudioPanel
+                  currentTheme={theme}
+                  onClose={() => setThemeStudioOpen(false)}
+                  onPreviewThemeTokens={handlePreviewThemeTokens}
+                  onCommitThemeTokens={handleCommitThemeTokens}
+                />
+              </Suspense>
             )}
           </div>
 
@@ -1660,16 +1680,18 @@ export function SandboxPreviewStage({
             currentSession &&
             viewingVersion &&
             viewingVersion.backendStack !== 'none' && (
-              <FullstackRuntimeDrawer
-                sessionId={currentSession.id}
-                versionId={viewingVersion.id}
-                backendStack={viewingVersion.backendStack}
-                enabledBySite={enableFullstackRuntime}
-                open={isRuntimeDrawerOpen}
-                onOpenChange={setRuntimeDrawerOpen}
-                onRuntimeProxyChange={setActiveRuntimeProxyUrl}
-                onRuntimeStatusChange={onRuntimeStatusChange}
-              />
+              <Suspense fallback={null}>
+                <FullstackRuntimeDrawer
+                  sessionId={currentSession.id}
+                  versionId={viewingVersion.id}
+                  backendStack={viewingVersion.backendStack}
+                  enabledBySite={enableFullstackRuntime}
+                  open={isRuntimeDrawerOpen}
+                  onOpenChange={setRuntimeDrawerOpen}
+                  onRuntimeProxyChange={setActiveRuntimeProxyUrl}
+                  onRuntimeStatusChange={onRuntimeStatusChange}
+                />
+              </Suspense>
             )}
 
           {/* 底部沙箱控制台、实时服务日志与交互终端抽屉（全屏预览时隐藏） */}

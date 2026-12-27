@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { PublicSiteConfigResponse } from '@snapbuild/shared';
-import { App } from './App';
-import { App2 } from './App2';
-import { useWorkspaceStore } from './stores/useWorkspaceStore';
+import { setPreloadedSiteConfig } from './lib/preloadedSiteConfig';
+
+const ClassicApp = lazy(() => import('./App'));
+const NocturneApp = lazy(() => import('./App2'));
 
 const SUB_ROUTE_REGEX = /^\/(?:admin|s\/[a-zA-Z0-9_-]{4,32}|profile|explore)(?:\/.*)?$/;
 
@@ -19,8 +20,8 @@ function getInitialForcedMode(): 'classic' | 'new' | null {
 }
 
 /**
- * 根入口路由器：读取后台站点配置 `enableNewPortal` 决定展示新版暗夜门户（App2）还是原版经典工作台（App）。
- * URL 参数 `?ui=classic` / `?ui=new` 始终拥有最高预览优先级；原版 App.tsx 保持完全未改动。
+ * 根入口路由器：读取后台站点配置 `enableNewPortal` 按需懒加载新版暗夜门户（App2）或原版经典工作台（App）。
+ * URL 参数 `?ui=classic` / `?ui=new` 始终拥有最高预览优先级；原版 App.tsx 保持完全未改动且不会混入新版首屏包。
  */
 export function PortalEntry() {
   const forced = getInitialForcedMode();
@@ -42,7 +43,7 @@ export function PortalEntry() {
       .then((cfg) => {
         if (cancelled) return;
         if (cfg) {
-          useWorkspaceStore.setState({ siteConfig: cfg });
+          setPreloadedSiteConfig(cfg);
           setMode(cfg.enableNewPortal === false ? 'classic' : 'new');
         } else {
           setMode('new');
@@ -68,5 +69,16 @@ export function PortalEntry() {
     return <div className="h-dvh w-full bg-black" aria-hidden="true" />;
   }
 
-  return mode === 'classic' ? <App /> : <App2 />;
+  const fallback = (
+    <div
+      className={mode === 'classic' ? 'h-dvh w-full bg-[var(--bg-canvas)]' : 'h-dvh w-full bg-black'}
+      aria-hidden="true"
+    />
+  );
+
+  return (
+    <Suspense fallback={fallback}>
+      {mode === 'classic' ? <ClassicApp /> : <NocturneApp />}
+    </Suspense>
+  );
 }
