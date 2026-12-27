@@ -173,6 +173,16 @@ function findOpeningTagAtLoc(
 
   if (candidates.length === 0) return null;
 
+  // 当列号精确命中目标标签起始位置（误差 <= 1，典型如 Babel AST 标注的 <Card> / <Button> 组件）时直接返回，
+  // 避免同行嵌套 <div><Card> 时因 DOM 实际渲染标签为 div 而误滤掉组件节点。
+  if (column !== null) {
+    const exactOffset = lineStart + Math.max(0, column - 1);
+    const exactHit = candidates.find((c) => Math.abs(c.start - exactOffset) <= 1);
+    if (exactHit) {
+      return exactHit;
+    }
+  }
+
   const normalizedHint = tagNameHint?.trim().toLowerCase();
   const filtered =
     normalizedHint && candidates.some((c) => c.tagName.toLowerCase() === normalizedHint)

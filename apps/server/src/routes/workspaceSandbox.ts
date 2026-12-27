@@ -25,6 +25,13 @@ const execSandboxSchema = z.object({
   timeoutMs: z.number().int().min(1000).max(120_000).optional(),
 });
 
+const syncDraftsSchema = z.object({
+  versionId: z.string().trim().max(80).optional(),
+  files: z.record(z.string().max(260), z.string().max(1_000_000)).optional(),
+  deletedPaths: z.array(z.string().max(260)).max(100).optional(),
+  restoreBaseVersion: z.boolean().optional(),
+});
+
 const updateEnvSchema = z.object({
   entries: z
     .array(
@@ -91,6 +98,35 @@ export function createWorkspaceSandboxRoutes(): Hono {
     }
     await workspaceSandboxManager.stopSession(sessionId);
     return c.json(workspaceSandboxManager.getStatus(sessionId, ownerId));
+  });
+
+  router.post('/sandbox/:sessionId/sync-drafts', async (c) => {
+    const db = getDb();
+    if (siteConfigService.getConfig(db).requireLogin) {
+      requireAuthenticatedUser(c);
+    }
+    const ownerId = getEffectiveOwnerId(c);
+    const sessionId = c.req.param('sessionId');
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      throw new AppError(400, 'INVALID_JSON', '请求体不是合法的 JSON 格式');
+    }
+    const body = syncDraftsSchema.parse(raw);
+    if (body.files && Object.keys(body.files).length > 100) {
+      throw new AppError(400, 'TOO_MANY_DRAFT_FILES', '单次草稿热同步最多支持 100 个文件');
+    }
+    const result = workspaceSandboxManager.syncDraftFilesToLiveWorkspace({
+      db,
+      sessionId,
+      ownerId,
+      versionId: body.versionId,
+      files: body.files,
+      deletedPaths: body.deletedPaths,
+      restoreBaseVersion: body.restoreBaseVersion,
+    });
+    return c.json(result);
   });
 
   router.post('/sandbox/:sessionId/exec', async (c) => {

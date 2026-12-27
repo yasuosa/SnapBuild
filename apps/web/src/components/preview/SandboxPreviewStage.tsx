@@ -55,6 +55,7 @@ const LiveGenerationStage = lazy(() =>
 );
 
 const DRAFT_DEBOUNCE_MS = 400;
+const LIVE_DRAFT_SYNC_DEBOUNCE_MS = 160;
 const AUTO_HEAL_RENDER_WINDOW_MS = 3_000;
 const AUTO_HEAL_VERSION_FRESH_MS = 30_000;
 
@@ -172,6 +173,9 @@ export function SandboxPreviewStage({
   const autoHealDispatchedRef = useRef<Set<string>>(new Set());
   const prevImmediateCompileKeyRef = useRef<string>('');
   const unsavedFileCountRef = useRef<number>(0);
+  const syncedLiveDraftVersionRef = useRef<string | null>(null);
+  const lastSyncedDraftSigRef = useRef<string>('');
+  const clearLiveOverrideTimerRef = useRef<number | null>(null);
 
   const [srcdoc, setSrcdoc] = useState<string>('');
   const [iframeKey, setIframeKey] = useState<number>(0);
@@ -263,14 +267,12 @@ export function SandboxPreviewStage({
     return versions.some((v) => v.versionNumber < viewingVersion.versionNumber);
   }, [versions, viewingVersion]);
 
-  // AI 点选（inspectMode）原生通过 /preview/ 反代注入的实时桥接脚本工作，无需退出 Vite 实时模式；
-  // 仅在需要源码级 AST 行号写回的「设计直调」或未保存本地草稿热预览时切入离线快照编译。
+  // AI 点选（inspectMode）、设计直调（designMode）、Theme Studio 与草稿编辑均原生运行于 Vite 实时模式：
+  // 后端开发插件注入源码行列坐标，桥接脚本同步选中态/原地改文案，草稿增量落盘直接触发毫秒级 Vite HMR。
   const shouldUseLiveSandbox =
     preferLiveSandbox &&
     Boolean(currentSession?.id) &&
     Boolean(viewingVersion?.id) &&
-    !designMode &&
-    unsavedFileCount === 0 &&
     !isGenerating;
 
   // 生成期间定期探测 Disk-First 后台预热的 Vite 实时沙箱，一旦就绪即可一键切看实时 HMR 画布
@@ -408,13 +410,14 @@ export function SandboxPreviewStage({
     );
   }, []);
 
-  // 全局快捷键：Alt+I 切换视觉点选，Esc 优先退出点选再退出全屏
+  // 全局快捷键：Alt+I 切换视觉点选，Esc 优先退出点选/设计直调再退出全屏
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (inspectMode) {
+        if (inspectMode || designMode) {
           e.preventDefault();
-          setInspectMode(false);
+          if (inspectMode) setInspectMode(false);
+          if (designMode) setDesignMode(false);
           return;
         }
         if (isFullscreenPreview) {
@@ -445,11 +448,13 @@ export function SandboxPreviewStage({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    designMode,
     inspectMode,
     isFullscreenPreview,
     isGenerating,
     previewStatus,
     rightTab,
+    setDesignMode,
     setFullscreenPreview,
     setInspectMode,
     toggleInspectMode,
@@ -489,9 +494,110 @@ export function SandboxPreviewStage({
       setDesignMode(false);
     }
     setSelectedDesignEl(null);
+    syncedLiveDraftVersionRef.current = null;
+    lastSyncedDraftSigRef.current = '';
     // 仅在切换查看版本时重置点选与设计选中态
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewingVersionId]);
+
+  useEffect(() => {
+    return () => {
+      if (clearLiveOverrideTimerRef.current !== null) {
+        window.clearTimeout(clearLiveOverrideTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Vite 实时模式下：将未保存草稿（设计直调 / Theme Studio / 代码编辑）增量落盘触发毫秒级 Vite HMR；
+  // 放弃草稿时自动恢复基准版本磁盘文件，并清理临时内联预览样式让 HMR 后的真实样式生效。
+  useEffect(() => {
+    if (
+      !activeLivePreviewUrl ||
+      liveSandboxStarting ||
+      !currentSession?.id ||
+      !viewingVersion?.id ||
+      isGenerating
+    ) {
+      if (!activeLivePreviewUrl) {
+        lastSyncedDraftSigRef.current = '';
+      }
+      return;
+    }
+
+    const sessionId = currentSession.id;
+    const versionId = viewingVersion.id;
+
+    const scheduleClearInlineOverrides = () => {
+      if (clearLiveOverrideTimerRef.current !== null) {
+        window.clearTimeout(clearLiveOverrideTimerRef.current);
+      }
+      clearLiveOverrideTimerRef.current = window.setTimeout(() => {
+        clearLiveOverrideTimerRef.current = null;
+        postToSandbox('design_clear_inline_style', {});
+        postToSandbox('design_clear_theme_tokens', {});
+      }, 180);
+    };
+
+    if (unsavedFileCount === 0) {
+      if (syncedLiveDraftVersionRef.current === versionId) {
+        syncedLiveDraftVersionRef.current = null;
+        lastSyncedDraftSigRef.current = '';
+        void api
+          .syncWorkspaceSandboxDrafts(sessionId, {
+            versionId,
+            restoreBaseVersion: true,
+          })
+          .then(() => {
+            scheduleClearInlineOverrides();
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    const sortedPaths = Object.keys(draftFiles).sort();
+    const sortedDeleted = [...draftDeletedPaths].sort();
+    const sig = `${versionId}|${sandboxRestartKey}|${JSON.stringify(sortedDeleted)}|${sortedPaths.map((p) => `${p}:${draftFiles[p]}`).join('\u0000')}`;
+    if (sig === lastSyncedDraftSigRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      void api
+        .syncWorkspaceSandboxDrafts(sessionId, {
+          versionId,
+          files: draftFiles,
+          deletedPaths: draftDeletedPaths,
+        })
+        .then(() => {
+          if (cancelled) return;
+          syncedLiveDraftVersionRef.current = versionId;
+          lastSyncedDraftSigRef.current = sig;
+          scheduleClearInlineOverrides();
+        })
+        .catch(() => {
+          // 忽略瞬时网络抖动，下一次草稿变更会自动重试
+        });
+    }, LIVE_DRAFT_SYNC_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [
+    activeLivePreviewUrl,
+    currentSession?.id,
+    draftDeletedPaths,
+    draftFiles,
+    isGenerating,
+    liveSandboxStarting,
+    postToSandbox,
+    sandboxRestartKey,
+    unsavedFileCount,
+    viewingVersion?.id,
+  ]);
 
   useEffect(() => {
     if (!designMode) {
@@ -1144,7 +1250,9 @@ export function SandboxPreviewStage({
       }
       const res = updateElementClassNameInSource(target.content, parsed, classes, {
         tagNameHint: selectedDesignEl.tagName,
-        isHtmlFile: target.path.toLowerCase().endsWith('.html'),
+        isHtmlFile:
+          target.path.toLowerCase().endsWith('.html') ||
+          target.path.toLowerCase().endsWith('.vue'),
       });
       if (!res.ok) {
         toast.warning('样式写回受限', res.reason);
@@ -1257,6 +1365,12 @@ export function SandboxPreviewStage({
     },
     [activeLivePreviewUrl, addressInput, postToSandbox, previewStatus],
   );
+
+  const handleDiscardDrafts = useCallback(() => {
+    discardDraftFiles();
+    postToSandbox('design_clear_inline_style', {});
+    postToSandbox('design_clear_theme_tokens', {});
+  }, [discardDraftFiles, postToSandbox]);
 
   const handleCommitDraft = async () => {
     if (committingDraft || isGenerating) return;
@@ -1478,7 +1592,7 @@ export function SandboxPreviewStage({
                 <button
                   type="button"
                   disabled={committingDraft || isGenerating}
-                  onClick={discardDraftFiles}
+                  onClick={handleDiscardDrafts}
                   className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   <Undo2 className="h-3 w-3" />

@@ -53,3 +53,17 @@ export interface WorkspaceSandboxStatusResponse {
   errorMessage: string | null;
   logs: WorkspaceSandboxLogEntry[];
 }
+
+export interface SyncWorkspaceDraftsRequest {
+  versionId?: string;
+  files?: Record<string, string>;
+  deletedPaths?: string[];
+  restoreBaseVersion?: boolean;
+}
+
+export interface SyncWorkspaceDraftsResponse {
+  ok: true;
+  appliedCount: number;
+  deletedCount: number;
+  restored: boolean;
+}

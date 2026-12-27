@@ -117,3 +117,38 @@ test('updateCssThemeTokensInSource updates existing :root/.dark variables and cr
   });
   assert.match(withDark, /\.dark\s*\{[\s\S]*--primary:\s*#38bdf8;/);
 });
+
+test('updateElementClassNameInSource prioritizes exact column for wrapped UI components and supports Vue class attribute', () => {
+  const jsxSource = [
+    'export default function App() {',
+    '  return (',
+    '    <div className="p-4"><Card className="bg-zinc-900">内容</Card></div>',
+    '  );',
+    '}',
+  ].join('\n');
+  const cardCol = jsxSource.split('\n')[2].indexOf('<Card') + 1;
+  const cardRes = updateElementClassNameInSource(
+    jsxSource,
+    { filePath: 'src/App.tsx', line: 3, column: cardCol },
+    ['bg-slate-950', 'rounded-2xl'],
+    { tagNameHint: 'div' },
+  );
+  assert.equal(cardRes.ok, true, cardRes.reason);
+  assert.match(cardRes.content, /<div className="p-4"><Card className="bg-slate-950 rounded-2xl">内容<\/Card><\/div>/);
+
+  const vueSource = [
+    '<template>',
+    '  <main>',
+    '    <h1>标题</h1>',
+    '  </main>',
+    '</template>',
+  ].join('\n');
+  const vueRes = updateElementClassNameInSource(
+    vueSource,
+    { filePath: 'src/App.vue', line: 3, column: 5 },
+    ['text-3xl', 'font-bold'],
+    { tagNameHint: 'h1', isHtmlFile: true },
+  );
+  assert.equal(vueRes.ok, true, vueRes.reason);
+  assert.match(vueRes.content, /<h1 class="text-3xl font-bold">标题<\/h1>/);
+});

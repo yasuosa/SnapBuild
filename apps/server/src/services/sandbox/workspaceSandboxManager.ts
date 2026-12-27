@@ -9,6 +9,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {
   BackendStack,
   FrontendStack,
+  SyncWorkspaceDraftsResponse,
   WorkspaceSandboxCapabilities,
   WorkspaceSandboxEngineMode,
   WorkspaceSandboxExecResult,
@@ -56,6 +57,7 @@ import {
   DEFAULT_LOCAL_FONTS_LINK_TAG,
   ensureWorkspaceScaffold,
   getBaseTemplatePackageJson,
+  getCanonicalScaffoldDefaultContent,
 } from './workspaceTemplates.js';
 import { readWorkspaceEnvRecord } from './workspaceOpsService.js';
 
@@ -1565,6 +1567,103 @@ export class WorkspaceSandboxManager {
   }
 
   /**
+   * 实时同步前端工作台未保存草稿（设计直调、Theme Studio、代码编辑器）到运行中的 Vite 工作区磁盘，
+   * 触发毫秒级 Vite HMR；当用户放弃草稿时（restoreBaseVersion=true）一键恢复基准版本文件。
+   */
+  syncDraftFilesToLiveWorkspace(params: {
+    db: DatabaseSync;
+    sessionId: string;
+    ownerId: string;
+    versionId?: string | null;
+    files?: Record<string, string>;
+    deletedPaths?: string[];
+    restoreBaseVersion?: boolean;
+  }): SyncWorkspaceDraftsResponse {
+    const session = getSession(params.db, params.sessionId, params.ownerId);
+    if (!session) {
+      throw new AppError(404, 'SESSION_NOT_FOUND', '会话不存在或无访问权限');
+    }
+
+    const inst = this.instances.get(params.sessionId);
+    if (inst && inst.ownerId === params.ownerId) {
+      inst.lastAccessAt = Date.now();
+      inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
+    }
+
+    if (params.restoreBaseVersion) {
+      const targetVerId = params.versionId || session.activeVersionId;
+      if (!targetVerId) {
+        return { ok: true, appliedCount: 0, deletedCount: 0, restored: true };
+      }
+      const ver = getVersion(params.db, session.id, targetVerId);
+      if (!ver) {
+        throw new AppError(404, 'VERSION_NOT_FOUND', '指定基准版本不存在');
+      }
+      const rows = getVersionFiles(params.db, ver.id);
+      this.syncWorkspaceFromFiles({
+        sessionId: params.sessionId,
+        files: new Map(rows.map((r) => [r.path, r.content])),
+        frontendStack: ver.frontendStack,
+        backendStack: ver.backendStack,
+        entryFile: ver.entryFile,
+        title: session.title,
+        pruneRemovedSources: true,
+        db: params.db,
+      });
+      return { ok: true, appliedCount: rows.length, deletedCount: 0, restored: true };
+    }
+
+    const workDir = this.getSessionWorkDir(params.sessionId);
+    let appliedCount = 0;
+    let deletedCount = 0;
+
+    for (const [rawPath, content] of Object.entries(params.files ?? {})) {
+      if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
+        continue;
+      }
+      let cleanRel: string;
+      try {
+        cleanRel = sanitizeFilePath(rawPath);
+      } catch {
+        continue;
+      }
+      const dest = path.resolve(workDir, cleanRel);
+      if (!isPathInsideDir(dest, workDir)) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const prev = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : null;
+      if (prev !== content) {
+        fs.writeFileSync(dest, content, 'utf8');
+        appliedCount++;
+      }
+      if (content.includes('/__snap_asset__/')) {
+        const feDir = cleanRel.startsWith('frontend/') ? path.join(workDir, 'frontend') : workDir;
+        this.materializeReferencedVirtualAssets(feDir, [content], params.db);
+      }
+    }
+
+    for (const rawPath of params.deletedPaths ?? []) {
+      let cleanRel: string;
+      try {
+        cleanRel = sanitizeFilePath(rawPath);
+      } catch {
+        continue;
+      }
+      const dest = path.resolve(workDir, cleanRel);
+      if (!isPathInsideDir(dest, workDir)) continue;
+      try {
+        if (fs.existsSync(dest)) {
+          fs.unlinkSync(dest);
+          deletedCount++;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return { ok: true, appliedCount, deletedCount, restored: false };
+  }
+
+  /**
    * 实时单文件磁盘直写（供 VirtualWorkspace Disk-First Write-Through 调用，立刻触发 Vite HMR）。
    */
   writeWorkspaceFileDirect(sessionId: string, relPath: string, content: string): void {
@@ -1778,7 +1877,13 @@ export class WorkspaceSandboxManager {
     title?: string;
     pruneRemovedSources?: boolean;
     db?: DatabaseSync;
-  }): { workDir: string; frontendDir: string; backendDir: string | null; frontendPrefix: string } {
+  }): {
+    workDir: string;
+    frontendDir: string;
+    backendDir: string | null;
+    frontendPrefix: string;
+    viteConfigUpgraded: boolean;
+  } {
     const workDir = this.getSessionWorkDir(params.sessionId);
     const fileEntries =
       params.files instanceof Map
@@ -1845,10 +1950,23 @@ export class WorkspaceSandboxManager {
             const ext = path.extname(ent.name).toLowerCase();
             if (!TEXT_SOURCE_EXTS.has(ext)) continue;
             if (!writtenPaths.has(rel) && !scaffoldKeep.has(rel)) {
-              try {
-                fs.unlinkSync(full);
-              } catch {
-                // ignore
+              const scaffoldDefault = getCanonicalScaffoldDefaultContent(rel);
+              if (scaffoldDefault !== null) {
+                // 预物化 UI Kit 组件与默认 src/index.css 保持原地比对恢复，避免先 unlink 再重建触发 Vite 整页刷新
+                try {
+                  const cur = fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+                  if (cur !== scaffoldDefault.replace(/\r\n/g, '\n')) {
+                    fs.writeFileSync(full, scaffoldDefault, 'utf8');
+                  }
+                } catch {
+                  // ignore
+                }
+              } else {
+                try {
+                  fs.unlinkSync(full);
+                } catch {
+                  // ignore
+                }
               }
             }
           }
@@ -2576,13 +2694,14 @@ export class WorkspaceSandboxManager {
       db: params.db,
     });
 
-    // 若同栈实时沙箱已在运行，直接增量同步文件触发 Vite HMR，零重启！
+    // 若同栈实时沙箱已在运行且 vite.config 未升级，直接增量同步文件触发 Vite HMR，零重启！
     if (
       existing &&
       existing.ownerId === params.ownerId &&
       existing.status === 'running' &&
       existing.frontendStack === frontendStack &&
       existing.backendStack === backendStack &&
+      !synced.viteConfigUpgraded &&
       existing.isViteAlive?.()
     ) {
       await this.ensureFrontendDependencies(

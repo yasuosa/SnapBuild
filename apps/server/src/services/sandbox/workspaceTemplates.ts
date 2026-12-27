@@ -314,6 +314,19 @@ function getPreMaterializedCanonicalByRelPath(): Map<string, string> {
 }
 
 /**
+ * 若某相对路径属于 SnapBuild 自动补齐的默认样式或预物化内置 UI 组件，返回其标准默认源码；
+ * 供工作区版本同步/放弃草稿时做原地比对恢复，避免先删后建触发不必要的 Vite 整页重载。
+ */
+export function getCanonicalScaffoldDefaultContent(relPath: string): string | null {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^frontend\//, '');
+  if (normalized === 'src/index.css') {
+    return DEFAULT_TAILWIND_INDEX_CSS;
+  }
+  const canonical = getPreMaterializedCanonicalByRelPath().get(normalized);
+  return canonical ?? null;
+}
+
+/**
  * 判断磁盘上的预物化 shadcn/ui 文件是否与内置源码完全一致（忽略 CRLF/LF 差异），
  * 防止空白工作区恢复探测把未改动预物化组件误判为未落库代码。
  */
@@ -390,8 +403,9 @@ export function buildPreviewBasePathShimScript(basePath: string): string {
  * 构造注入于 `/preview/<sessionId>/<token>/` 实时 Vite 预览 HTML 中的完整运行时桥接脚本：
  * - 仅在 iframe 嵌入态（window !== window.top）激活，独立新标签页或无头 Chrome 打开时零入侵直接退出；
  * - 复用与宿主工作台一致的 `snapbuild-host` / `snapbuild-sandbox` + `proxyToken` 令牌鉴权协议，
- *   统一补齐 AI 点选、锚点悬浮高亮、React/Vue 源码定位、Theme Studio 实时变量、
- *   浏览器 Console 捕获、运行时错误与视觉健康巡检上报、以及前进/后退/地址栏导航桥接。
+ *   统一补齐 AI 点选、设计直调（元素选中/实时样式预览/双击改文案/HMR 重绑定）、锚点悬浮高亮、
+ *   React/Vue/HTML 源码定位、Theme Studio 实时变量与清理、浏览器 Console 捕获、
+ *   运行时错误与视觉健康巡检上报、以及前进/后退/地址栏导航桥接。
  */
 export function buildLivePreviewInspectBridgeScript(proxyToken: string, basePath = '/'): string {
   const safeToken = proxyToken.trim();
@@ -404,12 +418,23 @@ window.__SNAP_LIVE_INSPECT_BRIDGE__=true;
 var TOKEN=${JSON.stringify(safeToken)};
 var BASE=${JSON.stringify(effectiveBase)};
 var inspectEnabled=false;
+var designModeEnabled=false;
 var hoveredEl=null;
+var selectedDesignEl=null;
+var selectedDesignLoc=null;
+var inlineEditingEl=null;
+var inlineEditingOrigText='';
+var trackedInlineEl=null;
+var trackedInlineProps={};
+var trackedThemeTokens={};
 var overlayBox=null;
 var overlayLabel=null;
 var styleEl=null;
 var isFlashing=false;
 var flashTimer=null;
+var hmrObserver=null;
+var hmrResyncTimer=null;
+var lastEmittedSignature='';
 
 function post(type,payload){
   try{window.parent.postMessage({source:'snapbuild-sandbox',renderToken:TOKEN,type:type,payload:payload||{}},'*');}catch(_){}
@@ -758,28 +783,222 @@ function paintOverlay(el,pulse){
   overlayLabel.style.left=leftPos+'px';
 }
 
+function isInteractiveCanvasMode(){
+  return inspectEnabled||designModeEnabled;
+}
+
+function findBySourceLoc(loc){
+  if(!loc)return null;
+  var escaped=String(loc).replace(/\\\\/g,'\\\\\\\\').replace(/"/g,'\\\\"');
+  try{return document.querySelector('[data-snap-loc="'+escaped+'"]');}catch(_){return null;}
+}
+
+function isDirectLeafTextElement(el){
+  if(!el||!el.childNodes)return false;
+  var tag=(el.tagName||'').toLowerCase();
+  if(tag==='input'||tag==='textarea'||tag==='select'||tag==='img'||tag==='svg'||tag==='video'||tag==='canvas'){
+    return false;
+  }
+  var hasText=false;
+  for(var idx=0;idx<el.childNodes.length;idx++){
+    var node=el.childNodes[idx];
+    if(node.nodeType===1)return false;
+    if(node.nodeType===3&&(node.nodeValue||'').trim().length>0)hasText=true;
+  }
+  return hasText;
+}
+
+function emitDesignSelect(el,silentPulse){
+  if(!el)return;
+  selectedDesignEl=el;
+  selectedDesignLoc=getSourceLoc(el);
+  paintOverlay(el,!silentPulse);
+  var cs=window.getComputedStyle?window.getComputedStyle(el):null;
+  var editable=isDirectLeafTextElement(el);
+  var directText=editable?(el.textContent||'').trim():'';
+  var cls=getClassString(el);
+  lastEmittedSignature=(selectedDesignLoc||'')+'|'+cls+'|'+directText.slice(0,120)+(cs?('|'+cs.fontSize+'|'+cs.color+'|'+cs.backgroundColor+'|'+cs.borderRadius+'|'+cs.paddingTop):'');
+  post('design_select',{
+    tagName:(el.tagName||'div').toLowerCase(),
+    sourceLoc:selectedDesignLoc,
+    selectorHint:buildSelectorHint(el),
+    className:cls,
+    directText:directText.slice(0,300),
+    isDirectTextEditable:editable,
+    computedStyles:cs?{
+      fontFamily:cs.fontFamily||'',
+      fontSize:cs.fontSize||'',
+      fontWeight:cs.fontWeight||'',
+      color:cs.color||'',
+      backgroundColor:cs.backgroundColor||'',
+      borderRadius:cs.borderRadius||'',
+      paddingTop:cs.paddingTop||'',
+      paddingRight:cs.paddingRight||'',
+      paddingBottom:cs.paddingBottom||'',
+      paddingLeft:cs.paddingLeft||'',
+      marginBottom:cs.marginBottom||'',
+      textAlign:cs.textAlign||'',
+      borderWidth:cs.borderTopWidth||''
+    }:{}
+  });
+}
+
+function finishInlineTextEdit(commit){
+  if(!inlineEditingEl)return;
+  var el=inlineEditingEl;
+  var origText=inlineEditingOrigText;
+  inlineEditingEl=null;
+  inlineEditingOrigText='';
+  el.removeAttribute('contenteditable');
+  el.style.outline='';
+  el.style.outlineOffset='';
+  if(!commit){
+    el.textContent=origText;
+    return;
+  }
+  var nextText=(el.textContent||'').replace(/\\s+/g,' ').trim();
+  if(nextText!==origText){
+    post('design_inline_text_commit',{
+      tagName:(el.tagName||'div').toLowerCase(),
+      sourceLoc:getSourceLoc(el),
+      selectorHint:buildSelectorHint(el),
+      oldText:origText,
+      newText:nextText
+    });
+  }
+  if(selectedDesignEl===el){
+    emitDesignSelect(el,true);
+  }
+}
+
+function onDesignDblClick(e){
+  if(!designModeEnabled)return;
+  var target=resolveInspectTarget(e.target)||selectedDesignEl;
+  if(!target||!isDirectLeafTextElement(target))return;
+  e.preventDefault();
+  e.stopPropagation();
+  if(e.stopImmediatePropagation)e.stopImmediatePropagation();
+  if(inlineEditingEl&&inlineEditingEl!==target){
+    finishInlineTextEdit(true);
+  }
+  inlineEditingEl=target;
+  inlineEditingOrigText=(target.textContent||'').trim();
+  target.setAttribute('contenteditable','true');
+  target.style.outline='2px solid #22c55e';
+  target.style.outlineOffset='2px';
+  try{target.focus();}catch(_){}
+  var onBlur=function(){
+    target.removeEventListener('blur',onBlur);
+    target.removeEventListener('keydown',onInlineKey);
+    finishInlineTextEdit(true);
+  };
+  var onInlineKey=function(ke){
+    if(ke.key==='Escape'){
+      ke.preventDefault();
+      ke.stopPropagation();
+      target.removeEventListener('blur',onBlur);
+      target.removeEventListener('keydown',onInlineKey);
+      finishInlineTextEdit(false);
+    }else if(ke.key==='Enter'&&!ke.shiftKey){
+      ke.preventDefault();
+      ke.stopPropagation();
+      target.removeEventListener('blur',onBlur);
+      target.removeEventListener('keydown',onInlineKey);
+      finishInlineTextEdit(true);
+    }
+  };
+  target.addEventListener('blur',onBlur);
+  target.addEventListener('keydown',onInlineKey);
+}
+
+function scheduleHmrResync(){
+  if(!designModeEnabled||!selectedDesignLoc||inlineEditingEl)return;
+  if(hmrResyncTimer)window.clearTimeout(hmrResyncTimer);
+  hmrResyncTimer=window.setTimeout(function(){
+    hmrResyncTimer=null;
+    if(!designModeEnabled||!selectedDesignLoc||inlineEditingEl)return;
+    var fresh=findBySourceLoc(selectedDesignLoc);
+    if(!fresh){
+      if(selectedDesignEl&&selectedDesignEl.isConnected){
+        paintOverlay(selectedDesignEl,false);
+      }
+      return;
+    }
+    var changedNode=fresh!==selectedDesignEl;
+    selectedDesignEl=fresh;
+    paintOverlay(fresh,false);
+    var cs=window.getComputedStyle?window.getComputedStyle(fresh):null;
+    var editable=isDirectLeafTextElement(fresh);
+    var directText=editable?(fresh.textContent||'').trim():'';
+    var sig=(selectedDesignLoc||'')+'|'+getClassString(fresh)+'|'+directText.slice(0,120)+(cs?('|'+cs.fontSize+'|'+cs.color+'|'+cs.backgroundColor+'|'+cs.borderRadius+'|'+cs.paddingTop):'');
+    if(changedNode||sig!==lastEmittedSignature){
+      emitDesignSelect(fresh,true);
+    }
+  },140);
+}
+
+function stopHmrObserver(){
+  if(hmrResyncTimer){window.clearTimeout(hmrResyncTimer);hmrResyncTimer=null;}
+  if(hmrObserver){
+    try{hmrObserver.disconnect();}catch(_){}
+    hmrObserver=null;
+  }
+}
+
+function startHmrObserver(){
+  stopHmrObserver();
+  if(typeof MutationObserver!=='function'||!document.body)return;
+  hmrObserver=new MutationObserver(function(records){
+    if(!designModeEnabled||!selectedDesignLoc||inlineEditingEl)return;
+    for(var i=0;i<records.length;i++){
+      var tgt=records[i].target;
+      if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest('[data-snap-inspect-ui]'))continue;
+      scheduleHmrResync();
+      return;
+    }
+  });
+  try{
+    hmrObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','data-snap-loc']});
+  }catch(_){}
+}
+
 function onPointerMove(e){
-  if(!inspectEnabled)return;
+  if(!isInteractiveCanvasMode()||inlineEditingEl)return;
   e.stopPropagation();
   var target=resolveInspectTarget(e.target);
   hoveredEl=target;
-  if(target){paintOverlay(target,false);}else if(!isFlashing){hideOverlay();}
+  if(target){
+    paintOverlay(target,false);
+  }else if(designModeEnabled&&selectedDesignEl&&selectedDesignEl.isConnected){
+    paintOverlay(selectedDesignEl,false);
+  }else if(!isFlashing){
+    hideOverlay();
+  }
 }
 
 function onBlockPointer(e){
-  if(!inspectEnabled)return;
+  if(!isInteractiveCanvasMode())return;
+  if(inlineEditingEl&&(e.target===inlineEditingEl||inlineEditingEl.contains(e.target)))return;
   e.preventDefault();
   e.stopPropagation();
   if(e.stopImmediatePropagation)e.stopImmediatePropagation();
 }
 
 function onInspectClick(e){
-  if(!inspectEnabled)return;
+  if(!isInteractiveCanvasMode())return;
+  if(inlineEditingEl&&(e.target===inlineEditingEl||inlineEditingEl.contains(e.target)))return;
+  if(inlineEditingEl){
+    finishInlineTextEdit(true);
+  }
   e.preventDefault();
   e.stopPropagation();
   if(e.stopImmediatePropagation)e.stopImmediatePropagation();
   var target=resolveInspectTarget(e.target)||hoveredEl;
   if(!target)return;
+  if(designModeEnabled){
+    emitDesignSelect(target,false);
+    return;
+  }
   var tagName=(target.tagName||'div').toLowerCase();
   var sourceLoc=getSourceLoc(target);
   var rawText=(typeof target.innerText==='string'&&target.innerText)||target.textContent||'';
@@ -798,65 +1017,151 @@ function onInspectClick(e){
 }
 
 function onScrollOrResize(){
-  if(inspectEnabled&&hoveredEl&&hoveredEl.isConnected&&!isFlashing){paintOverlay(hoveredEl,false);}
+  if(designModeEnabled&&selectedDesignEl&&selectedDesignEl.isConnected){
+    paintOverlay(selectedDesignEl,false);
+  }else if(inspectEnabled&&hoveredEl&&hoveredEl.isConnected&&!isFlashing){
+    paintOverlay(hoveredEl,false);
+  }
 }
 
 function onPointerLeave(){
-  if(inspectEnabled&&!isFlashing){hoveredEl=null;hideOverlay();}
+  if(designModeEnabled&&selectedDesignEl&&selectedDesignEl.isConnected){
+    paintOverlay(selectedDesignEl,false);
+  }else if(inspectEnabled&&!isFlashing){
+    hoveredEl=null;
+    hideOverlay();
+  }
 }
 
-function setInspectEnabled(next){
-  var enabled=Boolean(next);
-  if(inspectEnabled===enabled)return;
-  inspectEnabled=enabled;
+function syncCanvasModeListeners(){
+  var active=isInteractiveCanvasMode();
   var docEl=document.documentElement;
-  if(enabled){
+  if(active){
     ensureOverlay();
     if(docEl)docEl.setAttribute('data-snap-inspect-active','1');
     window.addEventListener('pointermove',onPointerMove,true);
     window.addEventListener('pointerdown',onBlockPointer,true);
     window.addEventListener('mousedown',onBlockPointer,true);
     window.addEventListener('click',onInspectClick,true);
+    window.addEventListener('dblclick',onDesignDblClick,true);
     window.addEventListener('scroll',onScrollOrResize,true);
     window.addEventListener('resize',onScrollOrResize,true);
     document.addEventListener('pointerleave',onPointerLeave,true);
+    if(designModeEnabled){startHmrObserver();}else{stopHmrObserver();}
   }else{
+    if(inlineEditingEl)finishInlineTextEdit(true);
+    stopHmrObserver();
     if(docEl)docEl.removeAttribute('data-snap-inspect-active');
     window.removeEventListener('pointermove',onPointerMove,true);
     window.removeEventListener('pointerdown',onBlockPointer,true);
     window.removeEventListener('mousedown',onBlockPointer,true);
     window.removeEventListener('click',onInspectClick,true);
+    window.removeEventListener('dblclick',onDesignDblClick,true);
     window.removeEventListener('scroll',onScrollOrResize,true);
     window.removeEventListener('resize',onScrollOrResize,true);
     document.removeEventListener('pointerleave',onPointerLeave,true);
     hoveredEl=null;
+    selectedDesignEl=null;
+    selectedDesignLoc=null;
+    lastEmittedSignature='';
     if(!isFlashing)hideOverlay();
   }
+}
+
+function setInspectEnabled(next){
+  var enabled=Boolean(next);
+  if(inspectEnabled===enabled)return;
+  inspectEnabled=enabled;
+  if(enabled)designModeEnabled=false;
+  syncCanvasModeListeners();
+}
+
+function setDesignModeEnabled(next){
+  var enabled=Boolean(next);
+  if(designModeEnabled===enabled)return;
+  designModeEnabled=enabled;
+  if(enabled)inspectEnabled=false;
+  if(!enabled){
+    selectedDesignEl=null;
+    selectedDesignLoc=null;
+    lastEmittedSignature='';
+  }
+  syncCanvasModeListeners();
+}
+
+function clearTrackedInlineStyles(){
+  if(trackedInlineEl){
+    var keys=Object.keys(trackedInlineProps);
+    for(var i=0;i<keys.length;i++){
+      try{trackedInlineEl.style[keys[i]]=trackedInlineProps[keys[i]];}catch(_){}
+    }
+  }
+  trackedInlineEl=null;
+  trackedInlineProps={};
+  if(designModeEnabled&&selectedDesignLoc){
+    var fresh=findBySourceLoc(selectedDesignLoc)||selectedDesignEl;
+    if(fresh&&fresh.isConnected){
+      emitDesignSelect(fresh,true);
+    }
+  }
+}
+
+function applyDesignLiveStyle(payload){
+  if(!payload||typeof payload!=='object')return;
+  var el=(selectedDesignEl&&selectedDesignEl.isConnected)?selectedDesignEl:null;
+  if(!el&&payload.sourceLoc){
+    el=findBySourceLoc(payload.sourceLoc);
+  }
+  if(!el)return;
+  if(trackedInlineEl&&trackedInlineEl!==el){
+    clearTrackedInlineStyles();
+  }
+  trackedInlineEl=el;
+  var styles=payload.styles||{};
+  var keys=Object.keys(styles);
+  for(var k=0;k<keys.length;k++){
+    var prop=keys[k];
+    if(!Object.prototype.hasOwnProperty.call(trackedInlineProps,prop)){
+      try{trackedInlineProps[prop]=el.style[prop]||'';}catch(_){trackedInlineProps[prop]='';}
+    }
+    try{el.style[prop]=String(styles[prop]);}catch(_){}
+  }
+  if(typeof payload.directText==='string'&&isDirectLeafTextElement(el)){
+    el.textContent=payload.directText;
+  }
+  paintOverlay(el,false);
 }
 
 function highlightAnchor(payload){
   if(flashTimer){window.clearTimeout(flashTimer);flashTimer=null;}
   isFlashing=false;
   if(!payload||(!payload.sourceLoc&&!payload.selectorHint)){
-    if(!inspectEnabled)hideOverlay();
+    if(!isInteractiveCanvasMode())hideOverlay();
     return;
   }
   var target=null;
   if(payload.selectorHint){
-    try{target=document.querySelector(payload.selectorHint);}catch(_){}
+    try{
+      var bySel=document.querySelector(payload.selectorHint);
+      if(bySel&&(!payload.sourceLoc||getSourceLoc(bySel)===payload.sourceLoc)){target=bySel;}
+    }catch(_){}
   }
   if(!target&&payload.sourceLoc){
-    var escapedLoc=String(payload.sourceLoc).replace(/\\\\/g,'\\\\\\\\').replace(/"/g,'\\\\"');
-    try{target=document.querySelector('[data-snap-loc="'+escapedLoc+'"]');}catch(_){}
+    target=findBySourceLoc(payload.sourceLoc);
   }
-  if(!target){if(!inspectEnabled)hideOverlay();return;}
+  if(!target&&payload.selectorHint){
+    try{target=document.querySelector(payload.selectorHint);}catch(_){}
+  }
+  if(!target){if(!isInteractiveCanvasMode())hideOverlay();return;}
   try{target.scrollIntoView({behavior:'smooth',block:'nearest',inline:'nearest'});}catch(_){}
   isFlashing=true;
   paintOverlay(target,true);
   flashTimer=window.setTimeout(function(){
     flashTimer=null;
     isFlashing=false;
-    if(inspectEnabled&&hoveredEl&&hoveredEl.isConnected){paintOverlay(hoveredEl,false);}else{hideOverlay();}
+    if(designModeEnabled&&selectedDesignEl&&selectedDesignEl.isConnected){paintOverlay(selectedDesignEl,false);}
+    else if(inspectEnabled&&hoveredEl&&hoveredEl.isConnected){paintOverlay(hoveredEl,false);}
+    else{hideOverlay();}
   },900);
 }
 
@@ -867,12 +1172,34 @@ function applyLiveThemeTokens(payload){
   if(!rootEl)return;
   var keys=Object.keys(tokens);
   for(var k=0;k<keys.length;k++){
-    if(keys[k].indexOf('--')===0){try{rootEl.style.setProperty(keys[k],String(tokens[keys[k]]));}catch(_){}}
+    var key=keys[k];
+    if(key.indexOf('--')===0){
+      if(!Object.prototype.hasOwnProperty.call(trackedThemeTokens,key)){
+        try{trackedThemeTokens[key]=rootEl.style.getPropertyValue(key)||'';}catch(_){trackedThemeTokens[key]='';}
+      }
+      try{rootEl.style.setProperty(key,String(tokens[key]));}catch(_){}
+    }
   }
 }
 
+function clearLiveThemeTokens(){
+  var rootEl=document.documentElement;
+  if(rootEl){
+    var keys=Object.keys(trackedThemeTokens);
+    for(var k=0;k<keys.length;k++){
+      var key=keys[k];
+      var orig=trackedThemeTokens[key];
+      try{
+        if(orig){rootEl.style.setProperty(key,orig);}
+        else{rootEl.style.removeProperty(key);}
+      }catch(_){}
+    }
+  }
+  trackedThemeTokens={};
+}
+
 window.addEventListener('keydown',function(e){
-  if(e.key==='Escape'&&inspectEnabled){
+  if(e.key==='Escape'&&(inspectEnabled||designModeEnabled)&&!inlineEditingEl){
     e.preventDefault();
     post('inspect_escape',{});
   }else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&(e.key==='i'||e.key==='I'||e.code==='KeyI')){
@@ -888,10 +1215,23 @@ window.addEventListener('message',function(event){
   if(d.source!=='snapbuild-host'||d.renderToken!==TOKEN)return;
   if(d.type==='toggle_inspect'){
     setInspectEnabled(Boolean(d.payload&&d.payload.enabled));
+  }else if(d.type==='toggle_design_mode'){
+    setDesignModeEnabled(Boolean(d.payload&&d.payload.enabled));
+  }else if(d.type==='design_live_style'){
+    applyDesignLiveStyle(d.payload);
+  }else if(d.type==='design_clear_inline_style'){
+    clearTrackedInlineStyles();
+  }else if(d.type==='design_clear_selection'){
+    selectedDesignEl=null;
+    selectedDesignLoc=null;
+    lastEmittedSignature='';
+    if(!isFlashing)hideOverlay();
   }else if(d.type==='highlight_anchor'){
     highlightAnchor(d.payload||null);
   }else if(d.type==='design_live_theme_tokens'){
     applyLiveThemeTokens(d.payload);
+  }else if(d.type==='design_clear_theme_tokens'){
+    clearLiveThemeTokens();
   }else if(d.type==='nav_back'){
     if(navIndex>0){navIndex--;suppressNavRecord=true;try{history.back();}catch(_){suppressNavRecord=false;}emitNavState();}
   }else if(d.type==='nav_forward'){
@@ -914,8 +1254,182 @@ window.addEventListener('load',function(){
 })();`;
 }
 
+const SNAPBUILD_VITE_CONFIG_LOC_MARKER = 'snapbuildSourceLocPlugin-v1';
+
 function buildViteConfigSource(frontendStack: FrontendStack): string {
   const isTs = frontendStack === 'react-ts' || frontendStack === 'vue-ts';
+  const sourceLocHelperBlock = `// ${SNAPBUILD_VITE_CONFIG_LOC_MARKER}
+const SNAP_HTML_LOC_TAGS = new Set([
+  'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'button', 'section', 'article',
+  'header', 'footer', 'main', 'nav', 'aside', 'ul', 'ol', 'li', 'form', 'label', 'input',
+  'textarea', 'select', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'figure', 'figcaption',
+  'blockquote', 'code', 'pre', 'img', 'svg', 'hr', 'small', 'strong', 'em', 'dl', 'dt', 'dd',
+  'canvas', 'video', 'audio',
+]);`;
+
+  const reactBabelLocPluginBlock = `const SNAP_UI_PASSTHROUGH_TAGS = new Set([
+  'Button', 'Card', 'CardHeader', 'CardTitle', 'CardDescription', 'CardContent', 'CardFooter',
+  'CardAction', 'Badge', 'Input', 'Label', 'TabsTrigger', 'TabsContent',
+]);
+
+// 仅在 vite serve 阶段通过 Babel AST 注入源码行列坐标；vite build 生产构建零残留。
+// 使用 unshift 而非 push，使内置 UI 组件末尾的 {...props} 允许调用侧 data-snap-loc 覆盖组件内部坐标。
+function snapbuildJsxLocBabelPlugin({ types: t }) {
+  return {
+    name: 'snapbuild-jsx-source-loc',
+    visitor: {
+      JSXOpeningElement(nodePath, state) {
+        const rawFile = state && state.filename ? String(state.filename).split('?')[0] : '';
+        if (!rawFile || rawFile.includes('node_modules')) return;
+        const nameNode = nodePath.node.name;
+        if (!nameNode || nameNode.type !== 'JSXIdentifier') return;
+        const tag = nameNode.name;
+        if (!SNAP_HTML_LOC_TAGS.has(tag) && !SNAP_UI_PASSTHROUGH_TAGS.has(tag)) return;
+        const loc = nodePath.node.loc && nodePath.node.loc.start;
+        if (!loc || typeof loc.line !== 'number') return;
+        const attrs = nodePath.node.attributes || [];
+        for (let i = 0; i < attrs.length; i++) {
+          const a = attrs[i];
+          if (a && a.type === 'JSXAttribute' && a.name && a.name.name === 'data-snap-loc') {
+            return;
+          }
+        }
+        const rel = path.relative(__dirname, rawFile).replace(/\\\\/g, '/');
+        if (!rel || rel.startsWith('..') || rel.includes('node_modules/')) return;
+        const col = (typeof loc.column === 'number' ? loc.column : 0) + 1;
+        attrs.unshift(
+          t.jsxAttribute(
+            t.jsxIdentifier('data-snap-loc'),
+            t.stringLiteral(rel + ':' + loc.line + ':' + col),
+          ),
+        );
+      },
+    },
+  };
+}`;
+
+  const htmlVueSourceLocPluginBlock = `function injectHtmlSourceLocs(source, relPath, lineOffset, colOffset) {
+  let out = '';
+  let i = 0;
+  let line = 1 + (lineOffset || 0);
+  let col = 1 + (colOffset || 0);
+  const len = source.length;
+  const advance = (endIdx) => {
+    for (let k = i; k < endIdx; k++) {
+      if (source.charCodeAt(k) === 10) {
+        line++;
+        col = 1;
+      } else {
+        col++;
+      }
+    }
+    out += source.slice(i, endIdx);
+    i = endIdx;
+  };
+  while (i < len) {
+    const lt = source.indexOf('<', i);
+    if (lt === -1) {
+      advance(len);
+      break;
+    }
+    advance(lt);
+    if (source.startsWith('<!--', i)) {
+      const endC = source.indexOf('-->', i + 4);
+      advance(endC === -1 ? len : endC + 3);
+      continue;
+    }
+    const nextCh = source[i + 1];
+    if (!nextCh || !/[A-Za-z]/.test(nextCh)) {
+      advance(i + 1);
+      continue;
+    }
+    let nameEnd = i + 2;
+    while (nameEnd < len && /[A-Za-z0-9_-]/.test(source[nameEnd])) nameEnd++;
+    const tagName = source.slice(i + 1, nameEnd);
+    const tagLower = tagName.toLowerCase();
+    const afterName = source[nameEnd];
+    if (afterName && !/[\\s/>]/.test(afterName)) {
+      advance(nameEnd);
+      continue;
+    }
+    const tagLine = line;
+    const tagCol = col;
+    let j = nameEnd;
+    let quote = null;
+    while (j < len) {
+      const ch = source[j];
+      if (quote) {
+        if (ch === quote) quote = null;
+        j++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        j++;
+        continue;
+      }
+      if (ch === '>') break;
+      j++;
+    }
+    if (j >= len) {
+      advance(len);
+      break;
+    }
+    const attrSlice = source.slice(nameEnd, j);
+    if (SNAP_HTML_LOC_TAGS.has(tagLower) && !attrSlice.includes('data-snap-loc')) {
+      advance(nameEnd);
+      out += ' data-snap-loc="' + relPath + ':' + tagLine + ':' + tagCol + '"';
+      advance(j + 1);
+    } else {
+      advance(j + 1);
+    }
+    if (tagLower === 'script' || tagLower === 'style') {
+      const closeRe = new RegExp('</' + tagLower + '\\\\s*>', 'i');
+      const m = closeRe.exec(source.slice(i));
+      if (m) advance(i + m.index + m[0].length);
+    }
+  }
+  return out;
+}
+
+function snapbuildSourceLocPlugin(mode) {
+  return {
+    name: 'snapbuild-source-loc',
+    apply: 'serve',
+    enforce: 'pre',
+    ...(mode === 'vue'
+      ? {
+          transform(code, id) {
+            const cleanId = String(id || '').split('?')[0];
+            if (!cleanId.endsWith('.vue') || cleanId.includes('node_modules')) return null;
+            const rel = path.relative(__dirname, cleanId).replace(/\\\\/g, '/');
+            if (!rel || rel.startsWith('..')) return null;
+            const m = /(<template(?:\\s[^>]*)?>)([\\s\\S]*)(<\\/template>)/.exec(code);
+            if (!m || m.index === undefined) return null;
+            const bodyStart = m.index + m[1].length;
+            const prefix = code.slice(0, bodyStart);
+            let nlCount = 0;
+            for (let k = 0; k < prefix.length; k++) {
+              if (prefix.charCodeAt(k) === 10) nlCount++;
+            }
+            const lastNl = prefix.lastIndexOf('\\n');
+            const colOffset = lastNl === -1 ? prefix.length : prefix.length - lastNl - 1;
+            const injected = injectHtmlSourceLocs(m[2], rel, nlCount, colOffset);
+            if (injected === m[2]) return null;
+            return {
+              code: code.slice(0, bodyStart) + injected + code.slice(bodyStart + m[2].length),
+              map: null,
+            };
+          },
+        }
+      : {
+          transformIndexHtml(html) {
+            return injectHtmlSourceLocs(html, 'index.html', 0, 0);
+          },
+        }),
+  };
+}`;
+
   const sharedHelpersBlock = `const rawBasePath = process.env.SNAPBUILD_BASE_PATH || '/';
 const normalizedBasePath = rawBasePath.endsWith('/') ? rawBasePath : rawBasePath + '/';
 const basePrefix = normalizedBasePath === '/' ? '' : normalizedBasePath.slice(0, -1);
@@ -1061,11 +1575,13 @@ import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+${sourceLocHelperBlock}
+${htmlVueSourceLocPluginBlock}
 ${sharedHelpersBlock}
 
-export default defineConfig({
+export default defineConfig(() => ({
   base: normalizedBasePath,
-  plugins: [vue(), tailwindcss(), snapbuildBaseShimPlugin()],
+  plugins: [snapbuildSourceLocPlugin('vue'), vue(), tailwindcss(), snapbuildBaseShimPlugin()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -1078,7 +1594,7 @@ export default defineConfig({
     cors: true,
     proxy: apiProxy,
   },
-});
+}));
 `;
   }
 
@@ -1089,18 +1605,20 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+${sourceLocHelperBlock}
+${htmlVueSourceLocPluginBlock}
 ${sharedHelpersBlock}
 
-export default defineConfig({
+export default defineConfig(() => ({
   base: normalizedBasePath,
-  plugins: [snapbuildBaseShimPlugin()],
+  plugins: [snapbuildSourceLocPlugin('html'), snapbuildBaseShimPlugin()],
   server: {
     host: '127.0.0.1',
     allowedHosts: true,
     cors: true,
     proxy: apiProxy,
   },
-});
+}));
 `;
   }
 
@@ -1112,11 +1630,25 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+${sourceLocHelperBlock}
+${reactBabelLocPluginBlock}
 ${sharedHelpersBlock}
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   base: normalizedBasePath,
-  plugins: [react(), tailwindcss(), snapbuildBaseShimPlugin()],
+  plugins: [
+    react(
+      command === 'serve'
+        ? {
+            babel: {
+              plugins: [snapbuildJsxLocBabelPlugin],
+            },
+          }
+        : undefined,
+    ),
+    tailwindcss(),
+    snapbuildBaseShimPlugin(),
+  ],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -1128,7 +1660,7 @@ export default defineConfig({
     cors: true,
     proxy: apiProxy,
   },
-});
+}));
 ${isTs ? '' : ''}`;
 }
 
@@ -1279,7 +1811,12 @@ export function ensureWorkspaceScaffold(params: {
   backendStack: BackendStack;
   entryFile?: string | null;
   title?: string;
-}): { frontendDir: string; backendDir: string | null; frontendPrefix: string } {
+}): {
+  frontendDir: string;
+  backendDir: string | null;
+  frontendPrefix: string;
+  viteConfigUpgraded: boolean;
+} {
   const { workDir, frontendStack, backendStack, title = 'SnapBuild App' } = params;
   const hasFrontendSubdir =
     backendStack !== 'none' ||
@@ -1300,6 +1837,31 @@ export function ensureWorkspaceScaffold(params: {
     if (!fs.existsSync(dest)) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, content, 'utf8');
+    }
+  };
+
+  let viteConfigUpgraded = false;
+  // 缺失时生成标准 SnapBuild vite.config；若已存在旧版由 SnapBuild 生成的配置（含 snapbuildBaseShimPlugin 但缺源码定位插件），
+  // 自动平滑升级以支持 Vite 实时可视化编辑，绝不覆写用户自定义 vite.config。
+  const ensureSnapbuildViteConfig = (preferredRel: string) => {
+    const candidates = ['vite.config.ts', 'vite.config.js', 'vite.config.mjs'];
+    const existingRel = candidates.find((c) => fs.existsSync(path.join(frontendDir, c)));
+    if (!existingRel) {
+      writeIfMissing(preferredRel, buildViteConfigSource(frontendStack));
+      return;
+    }
+    const existingPath = path.join(frontendDir, existingRel);
+    try {
+      const current = fs.readFileSync(existingPath, 'utf8');
+      if (
+        current.includes('snapbuildBaseShimPlugin') &&
+        !current.includes(SNAPBUILD_VITE_CONFIG_LOC_MARKER)
+      ) {
+        fs.writeFileSync(existingPath, buildViteConfigSource(frontendStack), 'utf8');
+        viteConfigUpgraded = true;
+      }
+    } catch {
+      // ignore unreadable vite config
     }
   };
 
@@ -1366,13 +1928,7 @@ export function ensureWorkspaceScaffold(params: {
       `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body class="font-sans antialiased">\n    <div id="root"></div>\n    <script type="module" src="/${mainRel}"></script>\n  </body>\n</html>\n`,
     );
 
-    if (
-      !fs.existsSync(path.join(frontendDir, 'vite.config.ts')) &&
-      !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&
-      !fs.existsSync(path.join(frontendDir, 'vite.config.mjs'))
-    ) {
-      writeIfMissing(viteCfgRel, buildViteConfigSource(frontendStack));
-    }
+    ensureSnapbuildViteConfig(viteCfgRel);
 
     if (isTs) {
       writeIfMissing(
@@ -1435,12 +1991,7 @@ export function ensureWorkspaceScaffold(params: {
       'index.html',
       `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body class="font-sans antialiased">\n    <div id="app"></div>\n    <script type="module" src="/src/main.ts"></script>\n  </body>\n</html>\n`,
     );
-    if (
-      !fs.existsSync(path.join(frontendDir, 'vite.config.ts')) &&
-      !fs.existsSync(path.join(frontendDir, 'vite.config.js'))
-    ) {
-      writeIfMissing('vite.config.ts', buildViteConfigSource('vue-ts'));
-    }
+    ensureSnapbuildViteConfig('vite.config.ts');
     writeIfMissing(
       'src/vite-env.d.ts',
       `/// <reference types="vite/client" />\ndeclare module '*.vue' {\n  import type { DefineComponent } from 'vue';\n  const component: DefineComponent<Record<string, unknown>, Record<string, unknown>, unknown>;\n  export default component;\n}\n`,
@@ -1474,12 +2025,7 @@ export function ensureWorkspaceScaffold(params: {
       'index.html',
       `<!doctype html>\n<html lang="zh-CN">\n  <head>\n    <meta charset="UTF-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>${safeTitle}</title>\n${DEFAULT_FONT_LINK_TAGS}\n  </head>\n  <body>\n    <main><h1>${safeTitle}</h1></main>\n  </body>\n</html>\n`,
     );
-    if (
-      !fs.existsSync(path.join(frontendDir, 'vite.config.js')) &&
-      !fs.existsSync(path.join(frontendDir, 'vite.config.ts'))
-    ) {
-      writeIfMissing('vite.config.js', buildViteConfigSource('html'));
-    }
+    ensureSnapbuildViteConfig('vite.config.js');
   }
 
   // 自动创建或增量补齐 package.json（保留 Agent 手动添加的依赖，仅补足源码 import 但尚未写入 package.json 的包）
@@ -1531,5 +2077,5 @@ export function ensureWorkspaceScaffold(params: {
     fs.writeFileSync(pkgPath, nextPkgStr, 'utf8');
   }
 
-  return { frontendDir, backendDir, frontendPrefix };
+  return { frontendDir, backendDir, frontendPrefix, viteConfigUpgraded };
 }

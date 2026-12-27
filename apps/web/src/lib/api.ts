@@ -91,6 +91,8 @@ import type {
   SubmitApprovalResponse,
   SubmitQuestionAnswerRequest,
   SubmitQuestionAnswerResponse,
+  SyncWorkspaceDraftsRequest,
+  SyncWorkspaceDraftsResponse,
   TestCustomProviderRequest,
   TestImageServiceConfigRequest,
   TestProviderResponse,
@@ -216,6 +218,19 @@ export const api = {
       `/api/sandbox/${encodeURIComponent(sessionId)}/stop`,
       {
         method: 'POST',
+      },
+    );
+  },
+
+  syncWorkspaceSandboxDrafts(
+    sessionId: string,
+    body: SyncWorkspaceDraftsRequest,
+  ): Promise<SyncWorkspaceDraftsResponse> {
+    return requestJson<SyncWorkspaceDraftsResponse>(
+      `/api/sandbox/${encodeURIComponent(sessionId)}/sync-drafts`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
       },
     );
   },
