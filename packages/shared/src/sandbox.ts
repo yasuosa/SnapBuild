@@ -48,6 +48,8 @@ export interface WorkspaceSandboxStatusResponse {
   vitePort: number | null;
   backendPort: number | null;
   backendRunning: boolean;
+  /** 工作区被版本快照整体重写的代数，用于丢弃过期的草稿同步。 */
+  workspaceEpoch?: number;
   startedAt: number | null;
   expiresAt: number | null;
   errorMessage: string | null;
@@ -59,6 +61,12 @@ export interface SyncWorkspaceDraftsRequest {
   files?: Record<string, string>;
   deletedPaths?: string[];
   restoreBaseVersion?: boolean;
+  /** 客户端实例内单调递增的同步序号；服务端丢弃同一客户端的过期序号。 */
+  syncSeq?: number;
+  /** 发起同步的客户端实例标识，页面刷新后会变化。 */
+  syncClientId?: string;
+  /** 发起同步时已知的工作区代数；与服务端当前代数不一致时丢弃该写入。 */
+  workspaceEpoch?: number;
 }
 
 export interface SyncWorkspaceDraftsResponse {
@@ -66,4 +74,7 @@ export interface SyncWorkspaceDraftsResponse {
   appliedCount: number;
   deletedCount: number;
   restored: boolean;
+  /** 请求因过期序号或过期工作区代数被丢弃。 */
+  skipped?: boolean;
+  workspaceEpoch?: number;
 }

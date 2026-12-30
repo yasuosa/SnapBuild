@@ -1399,6 +1399,17 @@ export function formatRunCommandShellHint(
  */
 export class WorkspaceSandboxManager {
   private readonly instances = new Map<string, ManagedWorkspaceSandbox>();
+  /**
+   * 每个会话最近一次草稿热同步写入过的路径（含被草稿删除的路径）。
+   * 下一次同步以「当前剩余草稿」为完整覆盖集，消失的路径恢复为基准版本状态，
+   * 从而统一处理修改、新建、删除、重命名及其撤销。
+   */
+  private readonly liveDraftOverlays = new Map<string, Set<string>>();
+  /** 每个会话最近一次已接受的草稿同步序号（按客户端实例区分，刷新页面后序号可重新开始）。 */
+  private readonly liveDraftSeq = new Map<string, { clientId: string; seq: number }>();
+  /** 工作区被版本快照整体重写的代数；草稿请求携带旧代数时视为过期写入并丢弃。 */
+  private readonly workspaceEpochs = new Map<string, number>();
+  private draftRestoreInProgress = false;
   private readonly localProvider = new LocalProcessSandboxProvider();
   private readonly dockerProvider = new DockerSandboxProvider();
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -1570,6 +1581,15 @@ export class WorkspaceSandboxManager {
    * 实时同步前端工作台未保存草稿（设计直调、Theme Studio、代码编辑器）到运行中的 Vite 工作区磁盘，
    * 触发毫秒级 Vite HMR；当用户放弃草稿时（restoreBaseVersion=true）一键恢复基准版本文件。
    */
+  getWorkspaceEpoch(sessionId: string): number {
+    return this.workspaceEpochs.get(sessionId) ?? 0;
+  }
+
+  private bumpWorkspaceEpoch(sessionId: string): void {
+    this.workspaceEpochs.set(sessionId, this.getWorkspaceEpoch(sessionId) + 1);
+    this.liveDraftOverlays.delete(sessionId);
+  }
+
   syncDraftFilesToLiveWorkspace(params: {
     db: DatabaseSync;
     sessionId: string;
@@ -1578,6 +1598,9 @@ export class WorkspaceSandboxManager {
     files?: Record<string, string>;
     deletedPaths?: string[];
     restoreBaseVersion?: boolean;
+    syncSeq?: number;
+    syncClientId?: string;
+    workspaceEpoch?: number;
   }): SyncWorkspaceDraftsResponse {
     const session = getSession(params.db, params.sessionId, params.ownerId);
     if (!session) {
@@ -1590,6 +1613,31 @@ export class WorkspaceSandboxManager {
       inst.expiresAt = inst.lastAccessAt + SANDBOX_IDLE_TTL_MS;
     }
 
+    const currentEpoch = this.getWorkspaceEpoch(params.sessionId);
+    const staleEpoch =
+      typeof params.workspaceEpoch === 'number' && params.workspaceEpoch !== currentEpoch;
+    const clientId = typeof params.syncClientId === 'string' ? params.syncClientId : '';
+    const seqState = this.liveDraftSeq.get(params.sessionId);
+    const staleSeq =
+      typeof params.syncSeq === 'number' &&
+      Boolean(clientId) &&
+      seqState !== undefined &&
+      seqState.clientId === clientId &&
+      params.syncSeq <= seqState.seq;
+    if (staleEpoch || staleSeq) {
+      return {
+        ok: true,
+        appliedCount: 0,
+        deletedCount: 0,
+        restored: false,
+        skipped: true,
+        workspaceEpoch: currentEpoch,
+      };
+    }
+    if (typeof params.syncSeq === 'number' && clientId) {
+      this.liveDraftSeq.set(params.sessionId, { clientId, seq: params.syncSeq });
+    }
+
     if (params.restoreBaseVersion) {
       const targetVerId = params.versionId || session.activeVersionId;
       if (!targetVerId) {
@@ -1600,6 +1648,8 @@ export class WorkspaceSandboxManager {
         throw new AppError(404, 'VERSION_NOT_FOUND', '指定基准版本不存在');
       }
       const rows = getVersionFiles(params.db, ver.id);
+      this.draftRestoreInProgress = true;
+      try {
       this.syncWorkspaceFromFiles({
         sessionId: params.sessionId,
         files: new Map(rows.map((r) => [r.path, r.content])),
@@ -1610,23 +1660,98 @@ export class WorkspaceSandboxManager {
         pruneRemovedSources: true,
         db: params.db,
       });
-      return { ok: true, appliedCount: rows.length, deletedCount: 0, restored: true };
+      } finally {
+        this.draftRestoreInProgress = false;
+      }
+      this.liveDraftOverlays.delete(params.sessionId);
+      return {
+        ok: true,
+        appliedCount: rows.length,
+        deletedCount: 0,
+        restored: true,
+        workspaceEpoch: this.getWorkspaceEpoch(params.sessionId),
+      };
     }
 
     const workDir = this.getSessionWorkDir(params.sessionId);
     let appliedCount = 0;
     let deletedCount = 0;
 
+    const normalizeDraftRel = (rawPath: string): string | null => {
+      try {
+        const cleanRel = sanitizeFilePath(rawPath);
+        const dest = path.resolve(workDir, cleanRel);
+        if (!isPathInsideDir(dest, workDir)) return null;
+        return cleanRel;
+      } catch {
+        return null;
+      }
+    };
+
+    const nextOverlay = new Set<string>();
+    const incomingFiles = new Map<string, string>();
     for (const [rawPath, content] of Object.entries(params.files ?? {})) {
       if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
         continue;
       }
-      let cleanRel: string;
-      try {
-        cleanRel = sanitizeFilePath(rawPath);
-      } catch {
-        continue;
+      const cleanRel = normalizeDraftRel(rawPath);
+      if (!cleanRel) continue;
+      incomingFiles.set(cleanRel, content);
+      nextOverlay.add(cleanRel);
+    }
+    const incomingDeleted = new Set<string>();
+    for (const rawPath of params.deletedPaths ?? []) {
+      const cleanRel = normalizeDraftRel(rawPath);
+      if (!cleanRel) continue;
+      incomingDeleted.add(cleanRel);
+      nextOverlay.add(cleanRel);
+    }
+
+    const previousOverlay = this.liveDraftOverlays.get(params.sessionId);
+    if (previousOverlay && previousOverlay.size > 0) {
+      const targetVerId = params.versionId || session.activeVersionId;
+      const ver = targetVerId ? getVersion(params.db, session.id, targetVerId) : null;
+      if (ver) {
+        const baseFiles = new Map<string, string>();
+        for (const row of getVersionFiles(params.db, ver.id)) {
+          try {
+            baseFiles.set(sanitizeFilePath(row.path), row.content);
+          } catch {
+            // 忽略无法规范化的历史路径
+          }
+        }
+        for (const prevPath of previousOverlay) {
+          if (nextOverlay.has(prevPath)) continue;
+          const dest = path.resolve(workDir, prevPath);
+          if (!isPathInsideDir(dest, workDir)) continue;
+          if (baseFiles.has(prevPath)) {
+            const baseContent = baseFiles.get(prevPath)!;
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            const prev =
+              fs.existsSync(dest) && fs.statSync(dest).isFile() ? fs.readFileSync(dest, 'utf8') : null;
+            if (prev !== baseContent) {
+              fs.writeFileSync(dest, baseContent, 'utf8');
+              appliedCount++;
+            }
+            if (baseContent.includes('/__snap_asset__/')) {
+              const feDir = prevPath.startsWith('frontend/') ? path.join(workDir, 'frontend') : workDir;
+              this.materializeReferencedVirtualAssets(feDir, [baseContent], params.db);
+            }
+          } else {
+            try {
+              if (fs.existsSync(dest) && fs.statSync(dest).isFile()) {
+                fs.unlinkSync(dest);
+                deletedCount++;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
       }
+    }
+
+    for (const [cleanRel, content] of incomingFiles) {
       const dest = path.resolve(workDir, cleanRel);
       if (!isPathInsideDir(dest, workDir)) continue;
       fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -1641,13 +1766,7 @@ export class WorkspaceSandboxManager {
       }
     }
 
-    for (const rawPath of params.deletedPaths ?? []) {
-      let cleanRel: string;
-      try {
-        cleanRel = sanitizeFilePath(rawPath);
-      } catch {
-        continue;
-      }
+    for (const cleanRel of incomingDeleted) {
       const dest = path.resolve(workDir, cleanRel);
       if (!isPathInsideDir(dest, workDir)) continue;
       try {
@@ -1660,7 +1779,14 @@ export class WorkspaceSandboxManager {
       }
     }
 
-    return { ok: true, appliedCount, deletedCount, restored: false };
+    this.liveDraftOverlays.set(params.sessionId, nextOverlay);
+    return {
+      ok: true,
+      appliedCount,
+      deletedCount,
+      restored: false,
+      workspaceEpoch: this.getWorkspaceEpoch(params.sessionId),
+    };
   }
 
   /**
@@ -1829,6 +1955,7 @@ export class WorkspaceSandboxManager {
       vitePort: inst.vitePort,
       backendPort: inst.backendPort,
       backendRunning: Boolean(inst.isBackendAlive?.()),
+      workspaceEpoch: this.getWorkspaceEpoch(inst.sessionId),
       startedAt: inst.startedAt,
       expiresAt: inst.expiresAt,
       errorMessage: inst.errorMessage,
@@ -1853,6 +1980,7 @@ export class WorkspaceSandboxManager {
         vitePort: null,
         backendPort: null,
         backendRunning: false,
+        workspaceEpoch: this.getWorkspaceEpoch(sessionId),
         startedAt: null,
         expiresAt: null,
         errorMessage: null,
@@ -1889,6 +2017,10 @@ export class WorkspaceSandboxManager {
       params.files instanceof Map
         ? Array.from(params.files.entries())
         : params.files.map((f) => [f.path, f.content] as const);
+
+    if (!this.draftRestoreInProgress) {
+      this.bumpWorkspaceEpoch(params.sessionId);
+    }
 
     const writtenPaths = new Set<string>();
     for (const [rawPath, content] of fileEntries) {

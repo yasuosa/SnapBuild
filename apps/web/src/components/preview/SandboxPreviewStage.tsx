@@ -175,6 +175,9 @@ export function SandboxPreviewStage({
   const unsavedFileCountRef = useRef<number>(0);
   const syncedLiveDraftVersionRef = useRef<string | null>(null);
   const lastSyncedDraftSigRef = useRef<string>('');
+  /** 已发出过草稿同步的「会话|版本」。在请求发出前记录，放弃草稿时即使同步尚未返回也必须恢复基准版本。 */
+  const issuedLiveDraftKeyRef = useRef<string | null>(null);
+  const liveDraftEpochRef = useRef<number | undefined>(undefined);
   const clearLiveOverrideTimerRef = useRef<number | null>(null);
 
   const [srcdoc, setSrcdoc] = useState<string>('');
@@ -496,6 +499,7 @@ export function SandboxPreviewStage({
     setSelectedDesignEl(null);
     syncedLiveDraftVersionRef.current = null;
     lastSyncedDraftSigRef.current = '';
+    issuedLiveDraftKeyRef.current = null;
     // 仅在切换查看版本时重置点选与设计选中态
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewingVersionId]);
@@ -510,7 +514,12 @@ export function SandboxPreviewStage({
 
   // Vite 实时模式下：将未保存草稿（设计直调 / Theme Studio / 代码编辑）增量落盘触发毫秒级 Vite HMR；
   // 放弃草稿时自动恢复基准版本磁盘文件，并清理临时内联预览样式让 HMR 后的真实样式生效。
+  // 每次同步发送当前剩余草稿的完整集合，服务端据此把已消失的草稿路径恢复为基准状态。
   useEffect(() => {
+    if (typeof liveSandbox?.workspaceEpoch === 'number') {
+      liveDraftEpochRef.current = liveSandbox.workspaceEpoch;
+    }
+
     if (
       !activeLivePreviewUrl ||
       liveSandboxStarting ||
@@ -526,6 +535,7 @@ export function SandboxPreviewStage({
 
     const sessionId = currentSession.id;
     const versionId = viewingVersion.id;
+    const draftKey = `${sessionId}|${versionId}`;
 
     const scheduleClearInlineOverrides = () => {
       if (clearLiveOverrideTimerRef.current !== null) {
@@ -539,18 +549,31 @@ export function SandboxPreviewStage({
     };
 
     if (unsavedFileCount === 0) {
-      if (syncedLiveDraftVersionRef.current === versionId) {
+      if (issuedLiveDraftKeyRef.current === draftKey) {
+        issuedLiveDraftKeyRef.current = null;
         syncedLiveDraftVersionRef.current = null;
         lastSyncedDraftSigRef.current = '';
+        const epoch = liveDraftEpochRef.current;
         void api
           .syncWorkspaceSandboxDrafts(sessionId, {
             versionId,
             restoreBaseVersion: true,
+            ...(typeof epoch === 'number' ? { workspaceEpoch: epoch } : {}),
           })
-          .then(() => {
+          .then((res) => {
+            if (typeof res.workspaceEpoch === 'number') {
+              liveDraftEpochRef.current = res.workspaceEpoch;
+            }
+            if (res.skipped) {
+              // 工作区已被版本快照整体重写，磁盘已是新的基准状态，无需再用旧恢复覆盖。
+              return;
+            }
             scheduleClearInlineOverrides();
           })
-          .catch(() => {});
+          .catch(() => {
+            // 恢复失败时保留“已发出同步”标记，后续草稿状态变化时仍会再次恢复。
+            issuedLiveDraftKeyRef.current = draftKey;
+          });
       }
       return;
     }
@@ -565,20 +588,30 @@ export function SandboxPreviewStage({
     let cancelled = false;
     const timerId = window.setTimeout(() => {
       if (cancelled) return;
+      issuedLiveDraftKeyRef.current = draftKey;
+      const epoch = liveDraftEpochRef.current;
       void api
         .syncWorkspaceSandboxDrafts(sessionId, {
           versionId,
           files: draftFiles,
           deletedPaths: draftDeletedPaths,
+          ...(typeof epoch === 'number' ? { workspaceEpoch: epoch } : {}),
         })
-        .then(() => {
+        .then((res) => {
+          if (typeof res.workspaceEpoch === 'number' && !res.skipped) {
+            liveDraftEpochRef.current = res.workspaceEpoch;
+          }
           if (cancelled) return;
+          if (res.skipped) {
+            // 过期写入被丢弃：不记为已同步，等待工作区代数更新后重新同步当前草稿。
+            return;
+          }
           syncedLiveDraftVersionRef.current = versionId;
           lastSyncedDraftSigRef.current = sig;
           scheduleClearInlineOverrides();
         })
         .catch(() => {
-          // 忽略瞬时网络抖动，下一次草稿变更会自动重试
+          // 同步失败不记为已同步，下一次草稿变更会自动重试
         });
     }, LIVE_DRAFT_SYNC_DEBOUNCE_MS);
 
@@ -592,6 +625,7 @@ export function SandboxPreviewStage({
     draftDeletedPaths,
     draftFiles,
     isGenerating,
+    liveSandbox?.workspaceEpoch,
     liveSandboxStarting,
     postToSandbox,
     sandboxRestartKey,

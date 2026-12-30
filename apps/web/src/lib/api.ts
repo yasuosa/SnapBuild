@@ -185,6 +185,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T;
 }
 
+let liveDraftSyncChain: Promise<void> = Promise.resolve();
+let liveDraftSyncSeq = 0;
+let liveDraftSyncClientId = '';
+
+function getLiveDraftSyncClientId(): string {
+  if (!liveDraftSyncClientId) {
+    liveDraftSyncClientId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+  return liveDraftSyncClientId;
+}
+
 export const api = {
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');
@@ -226,13 +240,27 @@ export const api = {
     sessionId: string,
     body: SyncWorkspaceDraftsRequest,
   ): Promise<SyncWorkspaceDraftsResponse> {
-    return requestJson<SyncWorkspaceDraftsResponse>(
-      `/api/sandbox/${encodeURIComponent(sessionId)}/sync-drafts`,
-      {
-        method: 'POST',
-        body: JSON.stringify(body),
-      },
+    // 同一页面内的草稿同步与恢复按发出顺序串行执行，避免旧请求最后落盘覆盖新状态。
+    const run = liveDraftSyncChain.then(() => {
+      liveDraftSyncSeq += 1;
+      const payload: SyncWorkspaceDraftsRequest = {
+        ...body,
+        syncSeq: liveDraftSyncSeq,
+        syncClientId: getLiveDraftSyncClientId(),
+      };
+      return requestJson<SyncWorkspaceDraftsResponse>(
+        `/api/sandbox/${encodeURIComponent(sessionId)}/sync-drafts`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    });
+    liveDraftSyncChain = run.then(
+      () => undefined,
+      () => undefined,
     );
+    return run;
   },
 
   execWorkspaceSandboxCommand(

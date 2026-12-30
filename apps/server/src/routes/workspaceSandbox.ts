@@ -30,6 +30,9 @@ const syncDraftsSchema = z.object({
   files: z.record(z.string().max(260), z.string().max(1_000_000)).optional(),
   deletedPaths: z.array(z.string().max(260)).max(100).optional(),
   restoreBaseVersion: z.boolean().optional(),
+  syncSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  syncClientId: z.string().trim().max(80).optional(),
+  workspaceEpoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
 });
 
 const updateEnvSchema = z.object({
@@ -125,6 +128,9 @@ export function createWorkspaceSandboxRoutes(): Hono {
       files: body.files,
       deletedPaths: body.deletedPaths,
       restoreBaseVersion: body.restoreBaseVersion,
+      syncSeq: body.syncSeq,
+      syncClientId: body.syncClientId,
+      workspaceEpoch: body.workspaceEpoch,
     });
     return c.json(result);
   });
